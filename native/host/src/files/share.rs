@@ -912,7 +912,7 @@ async fn far_piece_bin(
             });
         }
     }
-    let (bytes, size, etag) = far_piece(hub, link, thread, path, at, len).await?;
+    let (bytes, size, etag) = far_piece(hub, link, thread, path, at, len.min(crate::net::farwindow::JSON_PIECE)).await?;
     Ok(FarPieceReply {
         bytes,
         size,
@@ -921,12 +921,48 @@ async fn far_piece_bin(
     })
 }
 
+/// The largest piece the road open now carries: raw over the socket, else base64 in an HTTP answer.
+fn piece_cap(hub: &Arc<Hub>, link: &str) -> u64 {
+    if crate::net::peerws::supports_blob_rpc(&hub.cfg.home, link) { crate::net::farwindow::PIECE_MAX } else { crate::net::farwindow::JSON_PIECE }
+}
+
+/// The first piece of a file (its size is not known yet), inside the link's window. It may be shorter than `len`.
+async fn far_first(hub: &Arc<Hub>, link: &str, thread: &str, path: &str, at: u64, len: u64, if_etag: Option<&str>) -> Result<FarPieceReply, String> {
+    if len == 0 { return far_piece_bin(hub, link, thread, path, at, 0, if_etag).await }
+    let room = crate::net::farwindow::of(&hub.cfg.home, link).take(len, piece_cap(hub, link), true).await;
+    let r = far_piece_bin(hub, link, thread, path, at, room.len, if_etag).await?;
+    room.done(r.bytes.len() as u64);
+    Ok(r)
+}
+
+/// One later piece of a file, over whichever road is open.
+async fn far_next(hub: Arc<Hub>, link: String, thread: String, path: String, at: u64, len: u64) -> crate::net::farwindow::Ask {
+    use crate::net::farwindow::Ask;
+    if crate::net::peerws::supports_blob_rpc(&hub.cfg.home, &link) {
+        let q = json!({"thread": thread, "path": path, "at": at, "len": len});
+        return match crate::net::peerws::call_blob_rpc(&hub.cfg.home, &link, "file.piece", &q, &[]).await {
+            Some(Ok((m, bytes))) => Ask::Got { bytes, etag: m["etag"].as_str().unwrap_or("").to_string() },
+            Some(Err(e)) if e != "peer busy" => Ask::No(e),
+            _ => Ask::Again,
+        }
+    }
+    // (asked for as a raw piece just before the socket went: again, at the size this road takes)
+    if len > crate::net::farwindow::JSON_PIECE { return Ask::Again }
+    match far_piece(&hub, &link, &thread, &path, at, len).await {
+        Ok((bytes, _, etag)) => Ask::Got { bytes, etag },
+        Err(e) if e == AWAY => Ask::Again,
+        Err(e) => Ask::No(e),
+    }
+}
+
+const AWAY: &str = "That machine is away.";
 async fn far_piece(hub: &Arc<Hub>, link: &str, thread: &str, path: &str, at: u64, len: u64) -> Result<(Vec<u8>, u64, String), String> {
     use base64::Engine;
     let body = json!({"id": 0, "m": "file.piece", "p": {"thread": thread, "path": path, "at": at, "len": len}}).to_string();
     let (code, text) = crate::net::farfiles::ask(hub, link, &body).await.ok_or("This machine is not linked to others.")?;
     let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-    if code == 0 { return Err("That machine is away.".into()) }
+    // (502 to 504: the relay's own answer while the way there is down)
+    if crate::net::rpc::unavailable(code) { return Err(AWAY.into()) }
     if code != 200 || v["ok"] != true { return Err(v["error"].as_str().unwrap_or("That machine did not answer.").to_string()) }
     let b = base64::engine::general_purpose::STANDARD.decode(v["result"]["b64"].as_str().unwrap_or("")).map_err(|_| "the file came back unreadable".to_string())?;
     Ok((b, v["result"]["size"].as_u64().unwrap_or(0), v["result"]["etag"].as_str().unwrap_or("").to_string()))
@@ -1010,7 +1046,7 @@ async fn far_file<W: AsyncWrite + Unpin>(hub: &Arc<Hub>, w: &mut W, who: Who, re
             }
             if crate::net::peerws::supports_blob_rpc(&hub.cfg.home, link) {
                 let want_len = if req.method == "HEAD" { 0 } else { FAR_PIECE };
-                match far_piece_bin(hub, link, local, path, 0, want_len, Some(&entry.etag)).await {
+                match far_first(hub, link, local, path, 0, want_len, Some(&entry.etag)).await {
                     Ok(rep) if rep.not_modified => {
                         crate::net::farblob_cache::touch_path(&hub.cfg.home, link, local, path);
                         return write_cached_far(w, who, req, &name, &entry.etag, &cached_bytes).await;
@@ -1033,7 +1069,7 @@ async fn far_file<W: AsyncWrite + Unpin>(hub: &Arc<Hub>, w: &mut W, who: Who, re
             } else {
                 (0, FAR_PIECE)
             };
-            match far_piece_bin(hub, link, local, path, at, len, None).await {
+            match far_first(hub, link, local, path, at, len, None).await {
                 Ok(x) => (at, x),
                 Err(e) => return w.write_all(&refusal("502 Bad Gateway", &e)).await,
             }
@@ -1066,7 +1102,7 @@ async fn far_file<W: AsyncWrite + Unpin>(hub: &Arc<Hub>, w: &mut W, who: Who, re
         return w.flush().await;
     }
 
-    // Multi-chunk transfer: write any matching prefix from `first`, then pipeline remaining chunks (4-way).
+    // Multi-chunk transfer: write any matching prefix from `first`, then the rest through the link's window.
     let cache_whole = a == 0 && len == size && size <= CACHE_MAX;
     let mut whole: Vec<u8> = if cache_whole { Vec::with_capacity(size as usize) } else { Vec::new() };
     let mut at = a;
@@ -1076,33 +1112,14 @@ async fn far_file<W: AsyncWrite + Unpin>(hub: &Arc<Hub>, w: &mut W, who: Who, re
         if cache_whole { whole.extend_from_slice(&first.bytes[..take]); }
         at += take as u64;
     }
-    let mut offsets: Vec<(u64, u64)> = Vec::new();
-    let mut cur = at;
-    while cur < a + len {
-        let n = FAR_PIECE.min(a + len - cur);
-        offsets.push((cur, n));
-        cur += n;
-    }
+    let ask = { let (h, l, t, p) = (hub.clone(), link.to_string(), local.to_string(), path.to_string()); move |at, len| far_next(h.clone(), l.clone(), t.clone(), p.clone(), at, len) };
+    let cap = { let (h, l) = (hub.clone(), link.to_string()); move || piece_cap(&h, &l) };
+    let mut pull = crate::net::farwindow::Pull::new(crate::net::farwindow::of(&hub.cfg.home, link), at, a + len, tag.clone(), cap, ask);
     let mut intact = true;
-    for batch in offsets.chunks(4) {
-        let futs = batch.iter().map(|&(off, n)| far_piece_bin(hub, link, local, path, off, n, None));
-        match futures_util::future::try_join_all(futs).await {
-            Ok(replies) => {
-                for rep in replies {
-                    if rep.etag != tag || rep.bytes.is_empty() {
-                        intact = false;
-                        break;
-                    }
-                    w.write_all(&rep.bytes).await?;
-                    if cache_whole { whole.extend_from_slice(&rep.bytes); }
-                }
-                if !intact { break }
-            }
-            Err(_) => {
-                intact = false;
-                break;
-            }
-        }
+    while let Some(piece) = pull.next().await {
+        let Ok(bytes) = piece else { intact = false; break };
+        w.write_all(&bytes).await?;
+        if cache_whole { whole.extend_from_slice(&bytes); }
     }
     if intact && cache_whole && whole.len() as u64 == size {
         let sha = crate::net::farblob::sha256_hex(&whole);

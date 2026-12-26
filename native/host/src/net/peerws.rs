@@ -638,8 +638,12 @@ pub async fn call(home: &Path, link: &str, path: &str, body: &str) -> Option<(u1
         handle.pending.lock().unwrap().remove(&id);
         return None;
     }
+    let asked = tokio::time::Instant::now();
     match tokio::time::timeout(REQ_TIMEOUT, rx).await {
-        Ok(Ok(resp)) => Some(resp),
+        Ok(Ok(resp)) => {
+            super::farwindow::of(home, link).heard(asked.elapsed());
+            Some(resp)
+        }
         _ => {
             handle.pending.lock().unwrap().remove(&id);
             None
@@ -1077,6 +1081,7 @@ where
         pending_blob: pending_blob.clone(),
         shutdown_tx,
     });
+    super::farwindow::of(&hub.cfg.home, &link).fresh();
     // Immediately announce our version, commit, wire protocol range, log.read/log.write levels,
     // supported peer features, and current Uberbot ownership generation on the handshake.
     let log_write = crate::update::log_level::load(&hub.cfg.home)

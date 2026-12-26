@@ -36,6 +36,7 @@ const UUID_TEXT: u8 = 0x90;
 mod stream;
 const ZERO_RUNS: u8 = 0x70;
 const CAP: usize = 4 << 20;
+const BIG_RAW: usize = 64 << 10;
 const SLOTS: usize = 64;
 pub(super) const BATCH: usize = 32;
 
@@ -714,6 +715,8 @@ fn split(b: &[u8]) -> Option<(u8, Option<u64>, Vec<u8>)> {
         // dictionary budgets. The file offer operates before blob encoding.
         TAG_BLOB if looks_incompressible(b.get(57..)?) => None,
         TAG_BLOB_RPC if b.get(2)? & BLOB_RPC_FLAG_DEFLATE != 0 => None,
+        // (nor a large piece of a file, which v2 just tried to compress and could not: 12 ms of CPU a megabyte for nothing)
+        TAG_BLOB_RPC if b.len() > BIG_RAW => None,
         TAG_OPS if b.get(9)? == &OPS_FLAG_DEFLATE => None,
         TAG_VRAW | TAG_VJSON | TAG_BLOB | TAG_BLOB_RPC | TAG_OPS | TAG_EXEC_STREAM => {
             Some((RAW, None, b.to_vec()))
@@ -1099,6 +1102,16 @@ mod tests {
 
     fn reply(id: u64, body: &str) -> Vec<u8> {
         encode_json(&json!({"k":"rep","id":id,"code":200,"body":body}))
+    }
+
+    #[test]
+    fn a_large_piece_that_did_not_compress_goes_out_as_it_is() {
+        let mut x = 1u64;
+        let noise: Vec<u8> = (0..128 << 10).map(|_| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x as u8 }).collect();
+        let b = encode_blob_rpc(BLOB_RPC_REP, 7, &json!({"ok":true}), &noise);
+        let mut tx = History::default();
+        assert_eq!(tx.next(&mut [b.clone()]), (b, 1));
+        assert!(tx.recent.is_empty(), "it does not push the small records out");
     }
 
     #[test]

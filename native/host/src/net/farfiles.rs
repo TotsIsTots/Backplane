@@ -181,7 +181,9 @@ pub async fn fetch_file_bytes(
         }
     }
     if super::peerws::supports_blob_rpc(&hub.cfg.home, link) {
-        let mut q = json!({"thread": local, "path": rel, "at": 0, "len": BIN_CHUNK});
+        let win = super::farwindow::of(&hub.cfg.home, link);
+        let room = win.take(BIN_CHUNK, super::farwindow::PIECE_MAX, true).await;
+        let mut q = json!({"thread": local, "path": rel, "at": 0, "len": room.len});
         if let Some(ref c) = cached {
             if !c.etag.is_empty() {
                 q["if_etag"] = json!(c.etag);
@@ -189,6 +191,7 @@ pub async fn fetch_file_bytes(
         }
         if let Some(res) = super::peerws::call_blob_rpc(&hub.cfg.home, link, "files.get", &q, &[]).await {
             let (meta, chunk0) = res?;
+            room.done(chunk0.len() as u64);
             let size = meta["size"].as_u64().unwrap_or(chunk0.len() as u64);
             let tag = meta["etag"].as_str().unwrap_or("").to_string();
             if meta["not_modified"] == true {
@@ -199,8 +202,10 @@ pub async fn fetch_file_bytes(
                     }
                 }
                 // Cache evicted between check and revalidation: re-fetch without `if_etag`.
-                let q_full = json!({"thread": local, "path": rel, "at": 0, "len": BIN_CHUNK});
+                let room = win.take(BIN_CHUNK, super::farwindow::PIECE_MAX, true).await;
+                let q_full = json!({"thread": local, "path": rel, "at": 0, "len": room.len});
                 if let Some(Ok((m2, c0))) = super::peerws::call_blob_rpc(&hub.cfg.home, link, "files.get", &q_full, &[]).await {
+                    room.done(c0.len() as u64);
                     let s2 = m2["size"].as_u64().unwrap_or(c0.len() as u64);
                     let t2 = m2["etag"].as_str().unwrap_or("").to_string();
                     return assemble_and_cache_file(hub, link, local, rel, s2, t2, c0).await;
@@ -208,6 +213,8 @@ pub async fn fetch_file_bytes(
             } else {
                 return assemble_and_cache_file(hub, link, local, rel, size, tag, chunk0).await;
             }
+        } else {
+            room.lost();
         }
     }
     // Legacy fallback: base64-in-JSON `files.get` over `/far/rpc`.
@@ -246,30 +253,21 @@ async fn assemble_and_cache_file(
     }
     let mut out = chunk0;
     if (out.len() as u64) < size {
-        let mut offsets = Vec::new();
-        let mut at = out.len() as u64;
-        while at < size {
-            offsets.push(at);
-            at += BIN_CHUNK;
-        }
-        for batch in offsets.chunks(4) {
-            let futs = batch.iter().map(|&off| {
-                let q = json!({"thread": local, "path": rel, "at": off, "len": BIN_CHUNK});
-                async move {
-                    super::peerws::call_blob_rpc(&hub.cfg.home, link, "files.get", &q, &[])
-                        .await
-                        .ok_or_else(|| "That machine is away.".to_string())?
+        let (h, l, t, r) = (hub.clone(), link.to_string(), local.to_string(), rel.to_string());
+        let ask = move |at: u64, len: u64| {
+            let (h, l, q) = (h.clone(), l.clone(), json!({"thread": t, "path": r, "at": at, "len": len}));
+            async move {
+                use super::farwindow::Ask;
+                match super::peerws::call_blob_rpc(&h.cfg.home, &l, "files.get", &q, &[]).await {
+                    Some(Ok((m, bytes))) => Ask::Got { bytes, etag: m["etag"].as_str().unwrap_or("").to_string() },
+                    Some(Err(e)) if e != "peer busy" => Ask::No(e),
+                    _ => Ask::Again,
                 }
-            });
-            let replies = futures_util::future::try_join_all(futs).await?;
-            for (m, data) in replies {
-                let t = m["etag"].as_str().unwrap_or("");
-                if (!tag.is_empty() && t != tag) || data.is_empty() {
-                    return Err("file changed during sync".into());
-                }
-                out.extend_from_slice(&data);
             }
-        }
+        };
+        let win = super::farwindow::of(&hub.cfg.home, link);
+        let mut pull = super::farwindow::Pull::new(win, out.len() as u64, size, tag.clone(), || super::farwindow::PIECE_MAX, ask);
+        while let Some(piece) = pull.next().await { out.extend_from_slice(&piece?); }
     }
     let sha = super::farblob::sha256_hex(&out);
     let len = out.len() as u64;
