@@ -3839,9 +3839,11 @@ fn probe_budget() -> std::sync::Arc<crate::files::rv::ProbeBudget> {
     OP_BUDGET.with(|b| b.borrow().clone()).unwrap_or_else(|| std::sync::Arc::new(crate::files::rv::ProbeBudget::new(crate::files::rv::PROBE_BUDGET)))
 }
 /// Run `f` as one operation with one probe budget (nested, it joins the one already running).
-fn with_probe_budget<R>(f: impl FnOnce() -> R) -> R {
+fn with_probe_budget<R>(f: impl FnOnce() -> R) -> R { within_probe_budget(crate::files::rv::PROBE_BUDGET, f) }
+/// `with_probe_budget` of `total`; zero: no git is started.
+fn within_probe_budget<R>(total: std::time::Duration, f: impl FnOnce() -> R) -> R {
     let had = OP_BUDGET.with(|b| b.borrow().is_some());
-    if !had { OP_BUDGET.with(|b| *b.borrow_mut() = Some(std::sync::Arc::new(crate::files::rv::ProbeBudget::new(crate::files::rv::PROBE_BUDGET)))); }
+    if !had { OP_BUDGET.with(|b| *b.borrow_mut() = Some(std::sync::Arc::new(crate::files::rv::ProbeBudget::new(total)))); }
     let r = f();
     if !had { OP_BUDGET.with(|b| *b.borrow_mut() = None); }
     r
@@ -3921,6 +3923,36 @@ fn apply_memory_inner(st: &State, hub: &str, session: &Value, client_id: Option<
         }
     }
     Some(commit_checked(st, hub, session, sel, &root, &mem, false, client_id.unwrap_or(0), locale))
+}
+
+/// The tiles a window brought back over a lost connection or a hub restart, looked at once before they are drawn: a tile whose file or folder is gone meanwhile
+/// is closed; with fewer than two left the one open page stays. A tile of a version stays as it is (a revision does not go away, and the tile says its own
+/// error): nothing here starts git, which on a busy computer could hold up the first picture. None: nothing is known to be gone (also a linked machine's
+/// thread, whose files are not here, and a project folder that is not there at all, as on a disk not yet mounted).
+pub fn reopened(st: &State, hub: &str, session: &Value, client_id: Option<u64>, locale: &str) -> Option<ViewOut> {
+    within_probe_budget(std::time::Duration::ZERO, || {
+        let sel = s(session, "sel");
+        if sel.is_empty() || sel.contains('~') || !st.threads.contains_key(sel) { return None }
+        let was = parse_stored_layout(&session["drafts"], sel).filter(|l| l.tiles().len() >= 2)?;
+        let root = root_of(st, sel);
+        if root.is_empty() || !std::path::Path::new(&root).is_dir() { return None }
+        let (resolver, budget) = (project_version_resolver(&root), probe_budget());
+        let gone = |t: &super::layout::Tile| {
+            if t.version.is_some() || t.unresolved_version { return false }
+            let mut live = t.clone();
+            live.overlay = live.overlay.filter(|o| o.version.is_none());
+            !tile_resolvable(&root, &live, &resolver, &budget)
+        };
+        let gone: Vec<String> = was.tiles().iter().filter(|t| gone(t)).map(|t| t.id.clone()).collect();
+        if gone.is_empty() { return None }
+        if was.tiles().len() - gone.len() < 2 { return Some(ViewOut { patch: json!({"drafts": {format!("@view.layout:{sel}"): ""}}), before: vec![], boards_look: false }) }
+        let left = gone.iter().try_fold(was, |l, id| super::layout::close(&l, id, None)).ok()?;
+        match commit_checked(st, hub, session, sel, &root, &left, false, client_id.unwrap_or(0), locale) {
+            // (what the project remembers is written when a person changes the tiles, not here)
+            LayoutOut::Ok(mut o) => { o.before.retain(|c| !c["text"].as_str().is_some_and(|x| x.contains("\"m\":\"setting.set\""))); Some(o) }
+            LayoutOut::Refused { .. } => None,
+        }
+    })
 }
 
 /// `layout-forget`: the project's remembered layout is cleared.

@@ -305,7 +305,8 @@ impl CefPage {
         if k.key=="escape" && self.popup.take().is_some() { cx.stop_propagation(); cx.notify(); return }
         if self.bar_focus.is_focused(window) {
             // the address is selected when the field is entered: the first thing typed replaces it
-            if self.fresh && !matches!(k.key.as_str(), "enter" | "escape" | "left" | "right" | "tab") && !(m.control && k.key != "v" && k.key != "a") { self.bar_text.clear(); self.fresh = false; }
+            if (m.control || m.platform) && k.key == "l" { self.act(super::chrome::Act::FocusBar, window, cx); cx.stop_propagation(); return }
+            if self.fresh && !matches!(k.key.as_str(), "enter" | "escape" | "left" | "right" | "tab" | "home" | "end" | "pageup" | "pagedown") && !(m.control && k.key != "v" && k.key != "a") { self.bar_text.clear(); self.fresh = false; }
             match k.key.as_str() {
                 "enter" => self.go(cx),
                 "escape" => { self.bar_edit = false; window.focus(&self.focus); }
@@ -466,7 +467,7 @@ impl Render for CefPage {
                     .on_click(cx.listener(|this, _, _, cx| { this.status.clear(); cx.notify(); }))))
         });
         div().id("cef-page").size_full().flex().flex_col().bg(c("bg")).child(header).child(strip).child(self.tools.clone()).children(notice)
-            .child(div().id("cef-view").flex_1().relative().overflow_hidden().cursor(cursor_of(cursor)).track_focus(&focus).key_context("CefPage")
+            .child(div().id("cef-view").flex_1().relative().overflow_hidden().cursor(cursor_of(cursor)).track_focus(&focus)
                 .child(canvas(move |b, window, _| {
                     *bounds.lock().unwrap() = Some(b);
                     // windowed: where the pane is in this frame (after_frame puts Chromium's window there); a hitbox, so a cached replay keeps it
@@ -493,7 +494,7 @@ impl Render for CefPage {
                     let (dx, dy) = match e.delta { ScrollDelta::Pixels(p) => (f32::from(p.x), f32::from(p.y)), ScrollDelta::Lines(l) => (l.x * 40.0, l.y * 40.0) };
                     if let Some(t) = this.tab() { t.wheel(x, y, Self::mods(&e.modifiers, 0), dx as i32, dy as i32); }
                 }))
-                .key_context("Viewer").on_key_down(cx.listener(|this, e, w, cx| this.key_down(e, w, cx)))
+                .key_context("CefPage Viewer").on_key_down(cx.listener(|this, e, w, cx| this.key_down(e, w, cx)))
                 .on_key_up(cx.listener(|this, e, w, _| this.key_up(e, w))))
             .children(self.popup.as_ref().map(|menu|{
                 let origin=self.bounds.lock().unwrap().map(|b|b.origin).unwrap_or_default();
