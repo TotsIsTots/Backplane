@@ -1398,6 +1398,7 @@ impl Backplane {
             "diff" => {
                 if !diff_on { return None; }
                 let d = &th["diff"];
+                if d["ready"] == false { return None; }
                 if d["files"].as_array().is_some_and(|f| !f.is_empty()) { Some("ready") }
                 else if !d["summary"].as_str().unwrap_or("").is_empty() { Some("empty") }
                 else { None }

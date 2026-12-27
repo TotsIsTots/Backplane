@@ -958,7 +958,19 @@ fn doc_text<E: InteractiveElement>(cx: &mut Context<Backplane>, el: E) -> E {
 pub(super) fn diff_pinned(diff: &Value) -> bool {
     super::diffview::modelled(diff) && (diff_changed(diff) || diff["reverting"] == true || super::diffview::has_rows(diff))
 }
+/// The connection went while a Diff was on its way: its answer cannot come, so the pane says so (`lost`). The next connection's first picture replaces the mark.
+pub fn diff_lost(thread: &mut Value) {
+    let mark = |d: &mut Value| if d["ready"] == false { d["lost"] = Value::Bool(true); };
+    if let Some(d) = thread.get_mut("diff") { mark(d); }
+    if let Some(tiles) = thread.pointer_mut("/viewer/tiles").and_then(Value::as_object_mut) { for row in tiles.values_mut() { if let Some(d) = row.get_mut("diff") { mark(d); } } }
+}
+/// What a Diff that is not here yet says in its place (None: it is here).
+pub(super) fn diff_waiting(diff: &Value) -> Option<super::panestate::PaneState> {
+    if diff["lost"] == true { return Some(super::panestate::PaneState::error(trs("Not connected"), false)) }
+    (diff["ready"] == false).then(|| super::panestate::PaneState::loading(trs("Loading…")))
+}
 pub(super) fn diff_body(cx: &mut Context<Backplane>, reg: &Reg, light: bool, diff: &Value, header: Option<AnyElement>) -> AnyElement {
+    if let Some(st) = diff_waiting(diff) { return pane_body_state(light, &st, header, None) }
     let c = |n: &str| theme::color(light, n);
     // the hub's page model (files/codeview.rs): scopes, one column or two, hunks to stage, comments on their lines (diffview.rs)
     let modelled = super::diffview::modelled(diff);
@@ -2297,6 +2309,17 @@ mod tests {
         plot.fail(key.into(), String::new(), why, Some(true));
         assert!(page_says(&t, &plot, &red(why))); assert!(!page_says(&t, &plot, &red("Another reason")));
         for other in [serde_json::json!({"viewer": {"open": "files", "key": key}}), serde_json::json!({"viewer": {"open": "board", "key": "0|/other|"}}), serde_json::json!({"diff": {}, "viewer": {"open": "board", "key": key}}), serde_json::json!({"viewer": {"open": ""}})] { assert!(!page_says(&other, &plot, &red(why)), "{other}"); }
+    }
+    #[test] fn a_diff_on_its_way_says_loading_and_a_lost_connection_ends_it() {
+        use super::super::panestate::Kind;
+        let mut t = j(r#"{"diff":{"ready":false,"files":[]},"viewer":{"tiles":{"a":{"kind":"diff","diff":{"ready":false}},"b":{"kind":"diff","diff":{"ready":true,"files":[]}},"c":{"kind":"files"}}}}"#);
+        assert!(diff_waiting(&t["diff"]).is_some_and(|s| s.kind == Kind::Loading));
+        diff_lost(&mut t);
+        for d in [&t["diff"], &t["viewer"]["tiles"]["a"]["diff"]] { assert!(diff_waiting(d).is_some_and(|s| s.kind == Kind::Error), "{d}"); }
+        assert!(diff_waiting(&t["viewer"]["tiles"]["b"]["diff"]).is_none() && t["viewer"]["tiles"]["c"].get("diff").is_none());
+        // a diff that is here stays on show without a connection
+        let mut t = j(r#"{"diff":{"summary":"1 file","files":[]}}"#); diff_lost(&mut t); assert!(diff_waiting(&t["diff"]).is_none());
+        diff_lost(&mut Value::Null);
     }
     #[test] fn the_3d_page_waits_for_its_own_frame() {
         assert!(solid_ready("2|/a|", "2|/a|")); assert!(!solid_ready("2|/b|", "2|/a|"), "another project's model stays off the screen");

@@ -2361,7 +2361,7 @@ fn recent_unified_with_merged_env_presented_inner<'a>(st: &'a State,far: &[(Stri
     }
     let action=text(p,"action"); let value=text(p,"value"); let hub=text(p,"hub");
     // The hub's answers this request carries (Diff, Review) are applied before anything is answered; the commands they make go out first.
-    let read_cmds=match p["reads"].as_array().filter(|r|!r.is_empty()) { Some(reads)=>crate::session::pages::apply_reads(&crate::session::dispatch::StateFacts(st),hub,&mut session,reads), None=>vec![] };
+    let read_cmds=match p["reads"].as_array().filter(|r|!r.is_empty()) { Some(reads)=>crate::session::pages::apply_reads(hub,&mut session,reads), None=>vec![] };
     let mut cmds=read_cmds.clone();
     // a bot or a room the person just made (its reply came with this request): its page opens, as its sidebar row would open it
     if action.is_empty() { if let Some(target)=go_made(st,&mut session) {

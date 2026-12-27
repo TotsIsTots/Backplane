@@ -425,6 +425,8 @@ fn legacy_single_page_flows_match_origin_main_snapshot() {
             "\"tree\":\"<ROOT>/alt/alt.kicad_sch\",\"board\":\"<ROOT>/alt/alt.kicad_pcb\""
         ));
     }
+    // Diff opens on the press: no mark opens the page later, when the answer comes.
+    assert_eq!(expected["diff"][1]["info"].as_object_mut().expect("the diff step's info").remove("diff.auto:t"), Some(json!("1")));
     let actual = record_all_flows();
     let mut diffs = Vec::new();
     diff_paths(&expected, &actual, "", &mut diffs);

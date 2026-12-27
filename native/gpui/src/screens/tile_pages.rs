@@ -235,7 +235,7 @@ pub(super) fn body_with_panel(
                 None,
             )
         }
-        "diff" if data["busy"] == true || data["ready"] == false => {
+        "diff" if data["busy"] == true => {
             panestate::view(light, &PaneState::loading(trs("Loading…")), None)
         }
         "diff" if data["files"].is_array() => viewer::diff_body(cx, &screens.reg, light, data, None),

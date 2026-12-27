@@ -143,6 +143,9 @@ impl ViewActor {
             if !same {
                 d.retain(|k, _| scope_kept(k));                                    // Actor.scope.drafts
                 if let Some(old) = &self.sel { i.insert(format!("hist.play:{old}"), json!("")); }   // Actor.history.pause
+                // a Diff that still waits: its answer is dropped with the view it was asked for (`take_reads`), so it is asked for again when it is next on show
+                let waits: Vec<String> = i.iter().filter(|(_, v)| **v == "1").filter_map(|(k, _)| k.strip_prefix("diff.wait:")).map(|t| format!("diff.at:{t}")).collect();
+                for k in waits { i.insert(k, json!("")); }
             }
             for (k, v) in safe { d.insert(k, v); }
             // Actor.selector: from the target, "" when empty
@@ -501,6 +504,14 @@ mod tests {
         for bad in [tiles(crate::present::layout::MAX_TILES + 1), "{}".into(), "not json".into(), two.replace("\"focus\":\"t1\"", "\"focus\":\"t9\""), two.replacen("\"source\":\"\"", "\"source\":\"../x\"", 1), format!("{two}{}", " ".repeat(65536))] {
             let d = taken(&bad); assert!(d.get("@view.layout:t1").is_none(), "{bad:.80}"); assert_eq!(d["@view:t1"], "board", "one page is left");
         }
+    }
+
+    /// A Diff left before its answer came: the answer went with the view, so it is asked for again on the way back; one that came is not.
+    #[test] fn a_diff_left_while_loading_is_asked_again_on_the_way_back() {
+        let mut a = ViewActor::default(); a.view = "v1".into(); a.target = Some(json!({"kind": "thread", "id": "t1"})); a.sel = Some("t1".into());
+        for (k, v) in [("diff.wait:t1", "1"), ("diff.at:t1", "idle|0"), ("diff.wait:t3", ""), ("diff.at:t3", "idle|0")] { a.held_info.insert(k.into(), json!(v)); }
+        let s = a.input("v2", &req("thread", "t2"));
+        assert_eq!((s["info"]["diff.at:t1"].as_str(), s["info"]["diff.wait:t1"].as_str(), s["info"]["diff.at:t3"].as_str()), (Some(""), Some("1"), Some("idle|0")));
     }
 
     #[test] fn the_policys_local_memory_stays_with_the_view_and_never_reaches_the_client() {

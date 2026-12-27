@@ -26,6 +26,12 @@ pub fn clears_on_connect(error:&str,setup_up:bool,back:bool)->bool{error==discon
 /// A request whose refusal the hub draws on the form that sent it (a routine's `routine.error` under its When): the window does not raise it again
 /// above the message box, where it stayed after the form was fixed and saved.
 pub fn form_shows_refusal(method:&str)->bool{method=="bots.routine"}
+/// Whether the pane on show says this refusal itself: a Diff refused while its own thread's Diff is open (the hub puts the reason there; an older hub, which has
+/// no `diff.wait:` key, does not always). Any other is said on the thread's line: a refusal nobody shows would be silent.
+pub fn pane_shows_refusal(method:&str,reply:&Value,session:&Value)->bool{
+    let sel=session["sel"].as_str().unwrap_or("");let info=|k:&str|session["info"][format!("{k}:{sel}")].as_str();
+    method=="git.diff"&&!sel.is_empty()&&reply["result"]["thread"].as_str().is_none_or(|t|t==sel)&&session["panel"]==true&&info("view.kind")==Some("diff")&&info("diff.wait").is_some()
+}
 pub fn status_for(ev:&Event)->Option<&'static str>{match ev{Event::Error(_)=>Some("Disconnected"),_=>None}}
 /// Whether a hub info key changes what the right rail draws (present/rail.rs: the Diff count, the Terminal dot, Review's findings, the Browser's
 /// loaded page): the picture is asked for again on it, so a badge shows when its signal changes and not at the next press.
@@ -34,6 +40,12 @@ pub(crate) fn rail_info(key: &str) -> bool { key.starts_with("rail.") || key.sta
 pub(crate) fn settings_info(key: &str) -> bool { matches!(key, "web.status" | "tailscale.serve401") }
 
 #[cfg(test)] mod status_tests{use super::*;use core::prelude::v1::test;
+    #[test] fn a_refused_diff_is_said_once_in_its_pane_or_on_the_line(){
+        let on=json!({"sel":"t1","panel":true,"info":{"view.kind:t1":"diff","diff.wait:t1":"1"}});let no=json!({"ok":false,"error":"away","result":{"thread":"t1"}});
+        assert!(pane_shows_refusal("git.diff",&no,&on)&&pane_shows_refusal("git.diff",&json!({"ok":false,"error":"away"}),&on));
+        assert!(!pane_shows_refusal("git.review",&no,&on)&&!pane_shows_refusal("git.diff",&json!({"result":{"thread":"t2"}}),&on));
+        for (k,v) in [("panel",json!(false)),("info",json!({"view.kind:t1":"","diff.wait:t1":"1"})),("info",json!({"view.kind:t1":"diff"})),("sel",json!("t2"))] {let mut s=on.clone();s[k]=v;assert!(!pane_shows_refusal("git.diff",&no,&s),"{s}");}
+    }
     #[test] fn ws_request_sends_bearer_header_not_query_token(){
         let req=ws_request("wss://remote.ts.net:8451/","0123456789abcdef0123456789abcdef\n",false).unwrap();
         assert!(!req.uri().to_string().contains("token="),"{}",req.uri());
@@ -1581,7 +1593,7 @@ async fn session(config:&Config,commands:&mut mpsc::Receiver<Command>,queued:&mu
                         // every product RPC's answer is logged, so a refused send is never silent (the reply's error may be a plain string, a code or a message)
                         let why=if x["ok"]==true {String::new()} else {rpc_error(&x)};
                         eprintln!("GPUI_LOG {}",json!({"rpc_reply":name,"ok":x["ok"]==true,"error":why.chars().take(160).collect::<String>()}));
-                        if x["ok"]==true {if is_post {let _=events.send(Event::Accepted).await;} if name=="thread.create"||name=="project.new"||name=="project.start" {let th=x["thread"].as_str().or(x["result"]["thread"].as_str()).unwrap_or("").to_string(); eprintln!("GPUI_LOG {}",json!({"made":th,"by":name})); if !th.is_empty() {if name=="project.new" {let _=events.send(Event::Data("project-made",x["note"].clone())).await;} let _=events.send(Event::Data("created",json!(th))).await;}}}else{if name=="thread.create"{let _=events.send(Event::Data("create-refused",json!(why))).await;} if let Some(d)=x["result"]["exists"].as_str().filter(|_|name=="project.new") {let _=events.send(Event::Data("project-exists",json!(d))).await;}if !form_shows_refusal(&name) {if name=="boards.list" {let _=events.send(Event::Data("page-refused",Value::Null)).await;}let _=events.send(Event::Refused(crate::i18n::tf("gpui.hub.refused.it", &[("why", crate::i18n::trs(&why).into())]))).await;}}if v.dirty&&v.pending.is_empty()&&!v.view_id.is_empty(){v.dirty=false;let request=v.request("view.update",json!({}));sink.send(Message::Binary(wire::encode(&request).into())).await?;}continue;}
+                        if x["ok"]==true {if is_post {let _=events.send(Event::Accepted).await;} if name=="thread.create"||name=="project.new"||name=="project.start" {let th=x["thread"].as_str().or(x["result"]["thread"].as_str()).unwrap_or("").to_string(); eprintln!("GPUI_LOG {}",json!({"made":th,"by":name})); if !th.is_empty() {if name=="project.new" {let _=events.send(Event::Data("project-made",x["note"].clone())).await;} let _=events.send(Event::Data("created",json!(th))).await;}}}else{if name=="thread.create"{let _=events.send(Event::Data("create-refused",json!(why))).await;} if let Some(d)=x["result"]["exists"].as_str().filter(|_|name=="project.new") {let _=events.send(Event::Data("project-exists",json!(d))).await;}if !form_shows_refusal(&name)&&!pane_shows_refusal(&name,&x,&v.session) {if name=="boards.list" {let _=events.send(Event::Data("page-refused",Value::Null)).await;}let _=events.send(Event::Refused(crate::i18n::tf("gpui.hub.refused.it", &[("why", crate::i18n::trs(&why).into())]))).await;}}if v.dirty&&v.pending.is_empty()&&!v.view_id.is_empty(){v.dirty=false;let request=v.request("view.update",json!({}));sink.send(Message::Binary(wire::encode(&request).into())).await?;}continue;}
                     let Some((revision,target,method))=v.pending.remove(&id) else{continue};
                     let was_send_action=v.send_reqs.remove(&id);let was_draft=v.draft_reqs.remove(&id);
                     let paged=v.paging.take_if(|(page,_)|*page==id).map(|(_,cursor)|cursor);

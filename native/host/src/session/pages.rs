@@ -1,7 +1,7 @@
 //! Diff and Review without the policy helper: the reads they wait for (git.diff, review.bom/checks/tick, git.act/git.revert) applied to the session, their actions (`rv-*`, `revert`,
 //! the opening of the Review tab), the Dv.sync post-hook, and the two JSON objects the thread carries (`diff`, `viewer.review`). src/core/client is the reference:
 //! `Ui.diff`/`Dv.*` (Diff), `Rp.*` (Review), `Ui.revert*`; the diff text is read as src/core/diff reads it. Pure functions over the request's session; the session keeps the same
-//! keys `Ui` keeps (`diff:<t>`, `diff.none:<t>`, `diff.at:<t>`, `diff.auto:<t>`, `view.kind:<t>`, `view.path:<t>`, `rp.md:<t>:<page>` ..., the scratch `@rp.busy:<t>`, `@rp.req:<id>`,
+//! keys `Ui` keeps (`diff:<t>`, `diff.none:<t>`, `diff.at:<t>`, `diff.wait:<t>`, `diff.req:<t>`, `view.kind:<t>`, `view.path:<t>`, `rp.md:<t>:<page>` ..., the scratch `@rp.busy:<t>`, `@rp.req:<id>`,
 //! `@revert`), so the helper, where there is one, reads the same state.
 use super::{composer, patch, select};
 use crate::md;
@@ -188,11 +188,18 @@ impl B {
     }
 }
 
-/// Dv.ask: Diff asked for (by hand: it opens the viewer on it when the reply comes; `auto`: it only puts the text in place)
-fn ask_diff(b: &mut B, sel: &str, auto: bool) {
-    b.patch_i.insert(format!("diff.auto:{sel}"), json!(if auto { "1" } else { "" }));
-    b.rpc("git.diff", json!({"thread": sel, "from": 0, "to": -1}));
+/// Dv.ask: the thread's diff asked for. The answer only puts its text in place: what is on show is the person's (`show_diff`).
+fn ask_diff(b: &mut B, sel: &str) { b.rpc("git.diff", json!({"thread": sel, "from": 0, "to": -1})); }
+/// Diff pressed: the page opens now and says "Loading…" (`diff.wait:<t>`) until an answer to a request from here on comes (`diff.req:<t>`: the first id that
+/// counts). `dv_sync` asks, as it does for every Diff on show, right behind this in the same request.
+pub fn show_diff(hub: &str, session: &Value, sel: &str) -> Out {
+    let mut b = B::new(hub, session); b.view(session, sel, "diff", "");
+    b.patch_i.insert(format!("diff.wait:{sel}"), json!("1")); b.patch_i.insert(format!("diff.req:{sel}"), json!(b.rid.to_string())); b.patch_i.insert(format!("diff.at:{sel}"), json!(""));
+    let p = b.patch(session);
+    Out { session_patch: p, cmds: b.cmds, look: true }
 }
+/// Whether the thread's diff is not here yet: asked for by a press, or (a new connection) never read.
+fn diff_waits(session: &Value, sel: &str) -> bool { info(session, &format!("diff.wait:{sel}")) == "1" || session["info"].get(format!("diff:{sel}")).is_none() }
 
 // ---- the Diff page's scopes, hunks and line comments (files/codeview.rs draws the page; files/hunks.rs applies) ----
 
@@ -301,18 +308,20 @@ fn open_review_ab(session: &Value, hub: &str, sel: &str, page: &str, ab: &str, m
 /// The thread's viewer left for something else (a drawing, or closed): Diff and Review go
 pub fn leave(session: &Value, sel: &str) -> Value {
     if kind_of(session, sel).is_empty() { return json!({}) }
-    json!({"panel": false, "info": {format!("view.kind:{sel}"): "", format!("view.path:{sel}"): "", format!("panel:{sel}"): "", format!("diff.auto:{sel}"): ""}, "drafts": {"@revert": ""}})
+    json!({"panel": false, "info": {format!("view.kind:{sel}"): "", format!("view.path:{sel}"): "", format!("panel:{sel}"): "", format!("diff.wait:{sel}"): ""}, "drafts": {"@revert": ""}})
 }
 
 /// Dv.sync (the post-hook): an open Diff follows its thread; asked again when the turn moved since it was asked
 pub fn dv_sync(f: &dyn select::Facts, hub: &str, session: &mut Value, cmds: &mut Vec<Value>) {
     let sel = s(session, "sel").to_string();
     if !diff_on(session, &sel) { return }
-    // (a thread of another machine: git.diff goes to that machine, net/rpc.rs; its turn is not in this hub's facts, so it is asked once on show)
+    // (`f` are the facts of the thread's own machine. Only this marks what was asked for: marked from this hub's, a thread elsewhere was asked for twice)
     let at = dv_at(f, &sel);
     if info(session, &format!("diff.at:{sel}")) == at { return }
     let mut b = B::new(hub, session);
-    b.patch_i.insert(format!("diff.at:{sel}"), json!(at)); ask_diff(&mut b, &sel, true);
+    b.patch_i.insert(format!("diff.at:{sel}"), json!(at)); ask_diff(&mut b, &sel);
+    // nothing to show until it comes (a new connection's first look): marked, so that leaving the thread before the answer asks again on the way back (actor.rs)
+    if session["info"].get(format!("diff:{sel}")).is_none() { b.patch_i.insert(format!("diff.wait:{sel}"), json!("1")); }
     let p = b.patch(session); patch::merge(session, &p); cmds.extend(b.cmds);
 }
 /// A Diff on show is answered by this module's post-hook, not by the helper
@@ -355,7 +364,7 @@ pub fn act_for(hub: &str, session: &Value, sel: &str, action: &str, value: &str,
             "ask" => {
                 b.view(session, sel, "diff", "");
                 b.patch_d.insert("@revert".into(), json!(sel)); b.patch_d.insert("@revert.turn".into(), json!("0"));
-                if info(session, &format!("diff:{sel}")).is_empty() && info(session, &format!("diff.none:{sel}")).is_empty() { ask_diff(&mut b, sel, true); }
+                if info(session, &format!("diff:{sel}")).is_empty() && info(session, &format!("diff.none:{sel}")).is_empty() { ask_diff(&mut b, sel); }
             }
             n => { b.patch_d.insert("@revert".into(), json!("")); b.rpc("git.revert", json!({"thread": sel, "turn": n.parse::<u64>().unwrap_or(0)})); }
         },
@@ -372,7 +381,7 @@ pub fn reverting(session: &Value, sel: &str) -> bool { !sel.is_empty() && draft(
 fn why_of(r: &Value) -> String { r["error"].as_str().or_else(|| r["result"]["error"].as_str()).or_else(|| r["error"]["message"].as_str()).unwrap_or("The request failed.").to_string() }
 /// The reads a view request carries, applied to the session (Ui.reply.diff, Rp.reply, Rp.failed, Rp.ticked); the commands a read makes (a Diff on show asked again after a
 /// commit or a revert). `reads` are `{kind, method?, id, ok, result, error?}`; a method not named is told by the shape of its result.
-pub fn apply_reads(f: &dyn select::Facts, hub: &str, session: &mut Value, reads: &[Value]) -> Vec<Value> {
+pub fn apply_reads(hub: &str, session: &mut Value, reads: &[Value]) -> Vec<Value> {
     let mut cmds = Vec::new();
     for r in reads {
         let sel = s(session, "sel").to_string();
@@ -418,32 +427,20 @@ pub fn apply_reads(f: &dyn select::Facts, hub: &str, session: &mut Value, reads:
                 let th = match s(res, "thread") { "" => sel.as_str(), t => t }.to_string();
                 if diff_on(session, &th) { let mut b = B::new(hub, session); ask_review(&mut b, session, &th); p = b.patch(session); cmds.extend(b.cmds); }
             }
-            "git.diff" if res.get("diff").is_some() => {
+            // the text goes in its place, whatever is on show by now: the press opened the page, and an answer never does. One to an older question is nobody's.
+            "git.diff" => {
                 let th = match s(res, "thread") { "" => sel.as_str(), t => t }.to_string();
-                // the page's own reading follows every reading of the diff's text (the first, a turn's end, a commit, a revert)
-                { let mut b = B::new(hub, session); ask_review(&mut b, session, &th); let bp = b.patch(session); patch::merge(session, &bp); cmds.extend(b.cmds); }
-                let mut i = Map::new(); let mut d = Map::new();
-                i.insert(format!("diff:{th}"), json!(s(res, "diff"))); i.insert(format!("diff.none:{th}"), json!(s(res, "nogit")));
+                if id < info(session, &format!("diff.req:{th}")).parse().unwrap_or(0) { continue }
+                let text = match res.get("diff") { Some(_) => s(res, "diff").to_string(), None => format!("error: {}", why_of(r)) };
+                let failed = text.starts_with("error: ");
+                let mut i = Map::new();
+                i.insert(format!("diff:{th}"), json!(text)); i.insert(format!("diff.none:{th}"), json!(s(res, "nogit")));
+                i.insert(format!("diff.wait:{th}"), json!("")); i.insert(format!("diff.req:{th}"), json!((id + 1).to_string()));
                 // (the page read before is not what the files are now)
-                if s(res, "diff").starts_with("error: ") { i.insert(format!("review:{th}"), json!("")); }
-                if info(session, &format!("diff.auto:{th}")) == "1" { i.insert(format!("diff.auto:{th}"), json!("")); }
-                else {
-                    // an answer to Diff asked for by hand opens its thread's viewer on it
-                    let n = info(session, &format!("view.n:{th}")).parse::<u64>().unwrap_or(0) + 1;
-                    i.insert(format!("diff.at:{th}"), json!(dv_at(f, &th))); i.insert(format!("panel:{th}"), json!("1"));
-                    i.insert(format!("view.kind:{th}"), json!("diff")); i.insert(format!("view.path:{th}"), json!("")); i.insert(format!("view.n:{th}"), json!(n.to_string()));
-                    p = json!({"info": i, "drafts": d});
-                    if th == sel { p["panel"] = json!(true); }
-                    // the drawing that was on show is put away (its watch stopped)
-                    if th == sel && !draft(session, "@view.at").is_empty() {
-                        let rid = session["rid"].as_u64().unwrap_or(1);
-                        let root = draft(session, "@view.at").split('|').nth(1).unwrap_or("").to_string();
-                        cmds.push(json!({"type": "send", "hub": hub, "text": json!({"id": rid, "m": "kicad.watch", "p": {"kind": "", "root": root, "path": "", "tree": ""}}).to_string()}));
-                        p["rid"] = json!(rid + 1); p["drafts"]["@view.at"] = json!(""); p["drafts"][format!("@view:{th}")] = json!("");
-                    }
-                    patch::merge(session, &p); continue;
-                }
-                p = json!({"info": i, "drafts": d});
+                if failed { i.insert(format!("review:{th}"), json!("")); }
+                patch::merge(session, &json!({"info": i}));
+                // the page's own reading follows every reading of the diff's text (the first, a turn's end, a commit, a revert)
+                if !failed && diff_on(session, &th) { let mut b = B::new(hub, session); ask_review(&mut b, session, &th); p = b.patch(session); cmds.extend(b.cmds); }
             }
             "review.bom" | "review.checks" | "review.release" | "review.released" if res.get("report").is_some() => {
                 let rep = &res["report"]; let k = format!("{}:{}", s(rep, "thread"), s(rep, "page"));
@@ -494,7 +491,7 @@ pub fn apply_reads(f: &dyn select::Facts, hub: &str, session: &mut Value, reads:
             // a commit or a revert changes what Diff shows: a Diff on show is asked again
             "git.act" | "git.revert" => {
                 if diff_on(session, &sel) {
-                    let mut b = B::new(hub, session); ask_diff(&mut b, &sel, true);
+                    let mut b = B::new(hub, session); ask_diff(&mut b, &sel);
                     p = b.patch(session); cmds.extend(b.cmds);
                 }
             }
@@ -515,11 +512,13 @@ pub fn diff_json(session: &Value, sel: &str) -> Value {
 
 pub fn tile_diff(session: &Value, sel: &str) -> Value {
     let mut picture = diff_picture(session, sel);
-    picture["ready"] = json!(session["info"].get(&format!("diff:{sel}")).is_some());
+    picture["ready"] = json!(!diff_waits(session, sel));
     picture
 }
 
 fn diff_picture(session: &Value, sel: &str) -> Value {
+    // not here yet: never "No changes", and never what the files were at the press before (the summary is for a window that does not know `ready`)
+    if diff_waits(session, sel) { return json!({"ready": false, "summary": "Loading…", "files": [], "reverting": reverting(session, sel), "mode": mode_of(session)}) }
     // the page as the hub read it (git.review), when it has come; until then, and from a machine that does not answer it, the diff's own text
     let read: Option<Value> = match info(session, &format!("review:{sel}")) { "" => None, t => serde_json::from_str(t).ok() };
     let mut o = match read { Some(r) if r["files"].is_array() && info(session, &format!("diff.none:{sel}")).is_empty() => r, _ => diff_object(info(session, &format!("diff:{sel}")), info(session, &format!("diff.none:{sel}"))) };
@@ -595,10 +594,10 @@ mod tests {
     #[test] fn the_diff_page_reads_its_scope_and_a_discard_asks_first() {
         let mut ses = sess(); patch::merge(&mut ses, &json!({"panel": true, "info": {format!("view.kind:{T}"): "diff", format!("diff:{T}"): "x"}}));
         // every reading of the diff's text is followed by the page's own
-        let cmds = apply_reads(&M, "h", &mut ses, &[json!({"kind": "history.refs", "method": "git.diff", "id": 5, "ok": true, "result": {"diff": "", "thread": T}})]);
+        let cmds = apply_reads("h", &mut ses, &[json!({"kind": "history.refs", "method": "git.diff", "id": 5, "ok": true, "result": {"diff": "", "thread": T}})]);
         assert!(cmds.iter().any(|c| c["text"].as_str().unwrap().contains("\"m\":\"git.review\"") && c["text"].as_str().unwrap().contains("\"scope\":\"thread\"")), "{cmds:?}");
         let page = json!({"summary": "1 file, +1 −0", "scope": "thread", "files": [{"name": "a.rs", "lines": []}], "comments": []});
-        apply_reads(&M, "h", &mut ses, &[json!({"kind": "history.refs", "method": "git.review", "id": 6, "ok": true, "result": {"review": page, "thread": T}})]);
+        apply_reads("h", &mut ses, &[json!({"kind": "history.refs", "method": "git.review", "id": 6, "ok": true, "result": {"review": page, "thread": T}})]);
         let d = diff_json(&ses, T); assert_eq!(d["summary"], "1 file, +1 −0"); assert_eq!(d["mode"], "unified"); assert!(d["confirm"].is_null());
         // two columns is the person's choice for every thread; the scope and the context are the thread's, and ask the page again
         let o = act("h", &ses, T, "diff-mode", "split").unwrap(); patch::merge(&mut ses, &o.session_patch); assert!(o.cmds.is_empty()); assert_eq!(diff_json(&ses, T)["mode"], "split");
@@ -616,23 +615,68 @@ mod tests {
         let o = act("h", &ses, T, "hunk-yes", "").unwrap(); patch::merge(&mut ses, &o.session_patch);
         assert!(o.cmds[0]["text"].as_str().unwrap().contains("\"action\":\"discard\"")); assert!(diff_json(&ses, T)["confirm"].is_null());
         // the answer brings the page as it is after and says what was done; a refusal says why
-        let cmds = apply_reads(&M, "h", &mut ses, &[json!({"kind": "history.refs", "method": "git.hunk", "id": 7, "ok": true, "result": {"text": "Discarded 1 change in a.rs", "review": {"summary": "No changes since this thread began.", "files": []}, "thread": T}})]);
+        let cmds = apply_reads("h", &mut ses, &[json!({"kind": "history.refs", "method": "git.hunk", "id": 7, "ok": true, "result": {"text": "Discarded 1 change in a.rs", "review": {"summary": "No changes since this thread began.", "files": []}, "thread": T}})]);
         assert_eq!(cmds, vec![json!({"type": "say", "tone": "note", "text": "Discarded 1 change in a.rs"})]); assert_eq!(diff_json(&ses, T)["summary"], "No changes since this thread began.");
-        let cmds = apply_reads(&M, "h", &mut ses, &[json!({"kind": "history.refs", "method": "git.hunk", "id": 8, "ok": false, "error": "That is staged already.", "result": {"thread": T}})]);
+        let cmds = apply_reads("h", &mut ses, &[json!({"kind": "history.refs", "method": "git.hunk", "id": 8, "ok": false, "error": "That is staged already.", "result": {"thread": T}})]);
         assert_eq!(cmds[0]["tone"], "error"); assert_eq!(cmds[0]["text"], "That is staged already.");
     }
     /// A diff the hub could not read says why, also over a page read before; it is not "No changes".
     #[test] fn a_diff_that_could_not_be_read_says_why() {
         let why = "This project's folder does not answer: /mnt/usb/amp. Is its drive connected?";
         let page = json!({"summary": "1 file, +1 −0", "files": [{"name": "a.rs", "lines": []}]});
-        let mut ses = json!({"sel": T, "rid": 1, "panel": true, "drafts": {}, "info": {format!("view.kind:{T}"): "diff", format!("panel:{T}"): "1", format!("review:{T}"): page.to_string(), format!("diff.auto:{T}"): "1"}});
+        let mut ses = json!({"sel": T, "rid": 1, "panel": true, "drafts": {}, "info": {format!("view.kind:{T}"): "diff", format!("panel:{T}"): "1", format!("review:{T}"): page.to_string(), format!("diff:{T}"): DIFF}});
         assert_eq!(diff_json(&ses, T)["summary"], "1 file, +1 −0");
-        apply_reads(&M, "h", &mut ses, &[json!({"kind": "git.diff", "method": "git.diff", "id": 3, "ok": false, "error": why, "result": {"text": why, "thread": T, "diff": format!("error: {why}")}})]);
+        apply_reads("h", &mut ses, &[json!({"kind": "git.diff", "method": "git.diff", "id": 3, "ok": false, "error": why, "result": {"text": why, "thread": T, "diff": format!("error: {why}")}})]);
         let d = diff_json(&ses, T); assert_eq!(d["summary"], why); assert_eq!(d["files"], json!([]));
         assert_eq!(diff_object("", "")["summary"], "No changes since this thread began.");
     }
+    /// Diff pressed on `t`: what the window's request does (the press, then the post-hook), and the ids of the git.diff it sent.
+    fn press(ses: &mut Value, t: &str) -> Vec<u64> {
+        ses["sel"] = json!(t); let o = show_diff("h", ses, t); patch::merge(ses, &o.session_patch);
+        let mut cmds = o.cmds; dv_sync(&M, "h", ses, &mut cmds); asked(&cmds, "git.diff")
+    }
+    fn closed(ses: &mut Value) { let p = leave(ses, T); patch::merge(ses, &p); }
+    fn asked(cmds: &[Value], m: &str) -> Vec<u64> { cmds.iter().filter_map(|c| serde_json::from_str::<Value>(c["text"].as_str()?).ok()).filter(|r| r["m"] == m).filter_map(|r| r["id"].as_u64()).collect() }
+    fn answer(t: &str, id: u64, file: &str) -> Value { json!({"kind": "git.diff", "method": "git.diff", "id": id, "ok": true, "result": {"thread": t, "diff": DIFF.replace("a.txt", file)}}) }
+    fn names(d: &Value) -> Vec<&str> { d["files"].as_array().unwrap().iter().filter_map(|f| f["name"].as_str()).collect() }
+    #[test] fn the_diff_page_opens_on_the_press_and_the_answer_fills_it() {
+        let mut ses = sess(); let ids = press(&mut ses, T); assert_eq!(ids.len(), 1);
+        let d = diff_json(&ses, T); assert_eq!((d["ready"].clone(), d["summary"].as_str()), (json!(false), Some("Loading…")), "open at once, and not \"No changes\"");
+        assert_eq!(tile_diff(&ses, T)["ready"], false);
+        let cmds = apply_reads("h", &mut ses, &[answer(T, ids[0], "a.txt")]);
+        assert_eq!(asked(&cmds, "git.review").len(), 1); let d = diff_json(&ses, T); assert!(d["ready"].is_null() && names(&d).contains(&"a.txt"), "{d}"); assert_eq!(tile_diff(&ses, T)["ready"], true);
+        // closed and pressed again: Loading…, never what the files were
+        closed(&mut ses); assert!(diff_json(&ses, T).is_null()); press(&mut ses, T); assert_eq!(diff_json(&ses, T)["ready"], false);
+    }
+    #[test] fn a_late_diff_never_replaces_what_was_opened_meanwhile() {
+        let mut ses = sess(); let ids = press(&mut ses, T);
+        // Files opened before the answer
+        patch::merge(&mut ses, &json!({"panel": true, "info": {format!("view.kind:{T}"): "", format!("panel:{T}"): "1"}, "drafts": {format!("@view:{T}"): "files"}}));
+        let before = (ses["drafts"].clone(), ses["panel"].clone());
+        let cmds = apply_reads("h", &mut ses, &[answer(T, ids[0], "a.txt")]);
+        assert_eq!((ses["drafts"].clone(), ses["panel"].clone()), before); assert!(diff_json(&ses, T).is_null() && cmds.is_empty(), "{cmds:?}");
+        // closed before the answer: it stays closed
+        let mut ses = sess(); let ids = press(&mut ses, T); closed(&mut ses); apply_reads("h", &mut ses, &[answer(T, ids[0], "a.txt")]); assert_eq!(ses["panel"], false); assert!(diff_json(&ses, T).is_null());
+        // another thread's Diff pressed later: the first one's answer is the first one's
+        let mut ses = sess(); let one = press(&mut ses, T); let two = press(&mut ses, "t2"); apply_reads("h", &mut ses, &[answer(T, one[0], "a.txt")]);
+        assert_eq!(diff_json(&ses, "t2")["ready"], false); apply_reads("h", &mut ses, &[answer("t2", two[0], "b.txt")]); assert!(names(&diff_json(&ses, "t2")).contains(&"b.txt"));
+    }
+    #[test] fn two_presses_answered_in_the_wrong_order_show_the_later_one() {
+        let mut ses = sess(); let one = press(&mut ses, T); closed(&mut ses); let two = press(&mut ses, T); assert!(two[0] > one[0]);
+        let mut early = ses.clone(); apply_reads("h", &mut early, &[answer(T, one[0], "old.txt")]); assert_eq!(diff_json(&early, T)["ready"], false, "the first press's answer is not the second's");
+        apply_reads("h", &mut ses, &[answer(T, two[0], "new.txt")]); let cmds = apply_reads("h", &mut ses, &[answer(T, one[0], "old.txt")]);
+        assert!(cmds.is_empty()); assert!(names(&diff_json(&ses, T)).contains(&"new.txt"));
+    }
+    #[test] fn a_refused_diff_ends_the_loading_and_says_why() {
+        for (result, why) in [(json!({"thread": T, "diff": "error: Is its drive connected?"}), "Is its drive connected?"), (Value::Null, "That machine is away.")] {
+            let mut ses = sess(); let ids = press(&mut ses, T);
+            let cmds = apply_reads("h", &mut ses, &[json!({"kind": "git.diff", "method": "git.diff", "id": ids[0], "ok": false, "error": why, "result": result})]);
+            let d = diff_json(&ses, T); assert_eq!(d["summary"], why); assert!(d["ready"].is_null() && cmds.is_empty(), "{d} {cmds:?}");
+            let mut cmds = vec![]; dv_sync(&M, "h", &mut ses, &mut cmds); assert!(cmds.is_empty(), "a refusal is not asked again by itself");
+        }
+    }
     #[test] fn revert_asks_first_then_sends_the_thread_back_to_its_start() {
-        let mut s1 = sess(); apply_reads(&M, "h", &mut s1, &[json!({"method": "git.diff", "id": 5, "ok": true, "result": {"diff": DIFF, "thread": T}})]);
+        let mut s1 = sess(); apply_reads("h", &mut s1, &[json!({"method": "git.diff", "id": 5, "ok": true, "result": {"diff": DIFF, "thread": T}})]);
         assert!(act("h", &s1, T, "revert", "confirm").is_none(), "nothing armed: nothing to confirm");
         let o = act("h", &s1, T, "revert", "ask").unwrap(); patch::merge(&mut s1, &o.session_patch);
         assert!(reverting(&s1, T) && diff_json(&s1, T)["reverting"] == json!(true));

@@ -120,7 +120,7 @@ pub fn act<F: Facts>(f: &F, hub: &str, session: &Value, sel: &str, action: &str,
         }
         // Ui.dismiss: the error line goes
         "dismiss" => { b.patch.insert("error".into(), json!("")); }
-        // Dv.ask: Diff asked for by hand
+        // Diff asked for by hand: the page opens on the press (pages.rs `show_diff`)
         "diff" => {
             if sel.is_empty() { return None }
             // Diff pressed while Diff is on show closes it: the hub decides, the button only says "diff"
@@ -131,8 +131,9 @@ pub fn act<F: Facts>(f: &F, hub: &str, session: &Value, sel: &str, action: &str,
                 b.info.insert(format!("panel.hand:{sel}"), json!("1"));
                 return Some(b.out(true));
             }
-            b.info.insert(format!("diff.auto:{sel}"), json!(""));
-            b.rpc("git.diff", json!({"thread": sel, "from": 0, "to": -1}));
+            let o = super::pages::show_diff(hub, session, sel);
+            for (k, to) in [("info", &mut b.info), ("drafts", &mut b.drafts)] { for (k, v) in o.session_patch[k].as_object().into_iter().flatten() { to.insert(k.clone(), v.clone()); } }
+            b.patch.insert("panel".into(), json!(true)); b.rid = o.session_patch["rid"].as_u64().unwrap_or(b.rid); b.cmds.extend(o.cmds);
         }
         "git" => { if sel.is_empty() { return None } b.rpc("git.act", json!({"thread": sel, "action": value})) }
         // Ui.term_toggle: shut (the composer gets the keyboard) or open (term.open with the size it has room for)

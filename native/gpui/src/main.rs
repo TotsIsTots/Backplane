@@ -225,6 +225,7 @@ impl Backplane {
             }
             self.status=s.into();
         }
+        if matches!(&event,Event::Error(_))||matches!(&event,Event::Status(s) if s!="Connected"){if let Some(t)=self.data.get_mut("thread"){screens::viewer::diff_lost(t);}} // i18n-ok: protocol status
         #[cfg(all(any(unix, windows), feature = "kicad-blood"))]
         if matches!(&event, Event::Restarting(_) | Event::Error(_))
             || matches!(&event, Event::Status(status) if status != "Connected")
