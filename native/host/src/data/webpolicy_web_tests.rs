@@ -17,7 +17,6 @@ const REFUSED: &[(&str, &str)] = &[
     ("enterprise", "Settings, Enterprise: not a data/1 method, so the card always says Not signed in"),
     ("home.move", "sidebar, Retry of a move: refused without a word, then the Machines page opens"),
     ("kicad.big", "3D viewer, Load it anyway: refused without a word"),
-    ("notify.page.act", "Settings, Notifications: its switches"),
     ("onboard.act", "the first-run tour, which a browser never gets"),
     ("onboard.check", "as onboard.act"),
     ("onboard.view", "asked at every page open, the refusal dropped"),

@@ -86,7 +86,6 @@ export type Plain =
   | "mgmt.panel"
   | "mgmt.watch"
   | "models.favorite"
-  | "notify.page.act"
   | "onboard.act"
   | "onboard.check"
   | "onboard.view"
