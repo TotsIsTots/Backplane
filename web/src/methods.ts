@@ -31,9 +31,7 @@ export type Plain =
   | "desk.look"
   | "dev.profile.web"
   | "devices.page"
-  | "devices.page.act"
   | "dirs.list"
-  | "enterprise"
   | "fab.profile"
   | "files.act"
   | "files.entries"
@@ -51,14 +49,12 @@ export type Plain =
   | "focus.overnight.launch"
   | "focus.radar.act"
   | "focus.setting.set"
-  | "home.move"
   | "home.move.dismiss"
   | "improvements.project"
   | "improvements.projects"
   | "keybinds.list"
   | "keybinds.set"
   | "keybinds.sync"
-  | "kicad.big"
   | "kicad.blood.edit"
   | "kicad.blood.review_focus"
   | "kicad.blood.scene"
@@ -86,9 +82,6 @@ export type Plain =
   | "mgmt.panel"
   | "mgmt.watch"
   | "models.favorite"
-  | "onboard.act"
-  | "onboard.check"
-  | "onboard.view"
   | "outbox.remove"
   | "plan.approve"
   | "plan.enable"
@@ -126,8 +119,6 @@ export type Plain =
   | "shell.sync"
   | "sidebar.act"
   | "sidebar.sections"
-  | "skill.page"
-  | "skill.page.act"
   | "solidcraft.web.install"
   | "solidcraft.web.status"
   | "subscribe"
@@ -141,7 +132,6 @@ export type Plain =
   | "term.watch"
   | "term.write"
   | "thread.act"
-  | "thread.again"
   | "thread.budget"
   | "thread.context"
   | "thread.context.mcp"
@@ -184,9 +174,6 @@ export type Plain =
 export type Judged =
   | ["account.act", { action: "add" | "signin" | "code" | "cancel" | "check" }]
   | ["browser", { op: "navigate" | "click" | "type" | "press" | "scroll" | "takeover" | "handback" }]
-  | ["browser", { op: "open" }]
-  | ["browser", { op: "viewport" }]
-  | ["browser", { op: "copy" | "cut" }]
   | ["browser", { op: "toolbar"; command: "back" | "forward" | "reload" }]
   | ["browser", { op: "toolbar"; command: "tabs"; new: true }]
   | ["browser", { op: "toolbar"; command: "tabs"; selectId: string }]

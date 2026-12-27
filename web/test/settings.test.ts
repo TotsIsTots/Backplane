@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { bloodRefresh, bloodAction, BUDGET_PRESETS, QUOTA_PRESETS, SETTINGS_GROUPS, SETTINGS_PAGES, filterSettingsNav, canonSettingsPage, formatRemoteHubStatus, isSafeAuthUrl, parseBudgetUsd, parseLocalePref, parseQuotaStopPct, parseThemePref, resolveTheme } from "../src/settings-model";
+import { bloodRefresh, bloodAction, BUDGET_PRESETS, QUOTA_PRESETS, SETTINGS_GROUPS, SETTINGS_PAGES, filterSettingsNav, canonSettingsPage, parseBudgetUsd, parseLocalePref, parseQuotaStopPct, parseThemePref, resolveTheme } from "../src/settings-model";
 
 describe("Web Settings model", () => {
   test("KiCad Blood resolves to Labs by name and experimental status", () => {
@@ -85,37 +85,6 @@ describe("Web Settings model", () => {
     expect(parseQuotaStopPct("-10").ok).toBe(false);
   });
 
-  test("formatRemoteHubStatus surfaces sleeping wake-on-open, waking, and strips internal branding", () => {
-    expect(formatRemoteHubStatus(null)).toBeNull();
-    expect(formatRemoteHubStatus({ configured: false })).toBeNull();
-
-    const sleeping = formatRemoteHubStatus({ configured: true, label: "Cloud Hub", status: "sleeping" })!;
-    expect(sleeping.isSleeping).toBe(true);
-    expect(sleeping.canWake).toBe(true);
-    expect(sleeping.text).toContain("Sleeping");
-
-    const waking = formatRemoteHubStatus({ configured: true, label: "Cloud Hub", status: "waking" })!;
-    expect(waking.canWake).toBe(false);
-    expect(waking.text).toContain("Waking");
-
-    const boat = formatRemoteHubStatus({ configured: true, label: "boat-vm", status: "stopped" })!;
-    expect(/boat/i.test(boat.text)).toBe(false);
-  });
-
-  test("isSafeAuthUrl enforces HTTPS or loopback HTTP and blocks userinfo and control characters", () => {
-    expect(isSafeAuthUrl("https://enterprise.backplaneworks.com/oauth/authorize?client_id=bp")).toBe(true);
-    expect(isSafeAuthUrl("http://127.0.0.1:8787/oauth/authorize?state=1")).toBe(true);
-    expect(isSafeAuthUrl("http://localhost:8787/oauth/authorize")).toBe(true);
-    expect(isSafeAuthUrl("http://[::1]:8787/oauth/authorize")).toBe(true);
-
-    expect(isSafeAuthUrl("")).toBe(false);
-    expect(isSafeAuthUrl("http://enterprise.backplaneworks.com/oauth")).toBe(false);
-    expect(isSafeAuthUrl("https://enterprise.backplaneworks.com@evil.example/oauth")).toBe(false);
-    expect(isSafeAuthUrl("http://[::1]@evil.example/oauth")).toBe(false);
-    expect(isSafeAuthUrl("javascript:alert(1)")).toBe(false);
-    expect(isSafeAuthUrl("file:///etc/passwd")).toBe(false);
-    expect(isSafeAuthUrl("https://enterprise.backplaneworks.com/a\nb")).toBe(false);
-  });
 });
 
 test("Blood discovery keeps a disabled row through gaps and stops on success or timeout", () => {

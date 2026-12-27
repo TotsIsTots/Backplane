@@ -6,7 +6,7 @@ import { resolve } from "node:path";
 const root = resolve(import.meta.dir, "../..");
 const { chromium } = createRequire(resolve(root, "tools/browser/package.json"))("playwright-core");
 const built = await Bun.build({
-  entrypoints: ["chat", "composer", "onboard", "proposal-modal"].map((name) => resolve(root, `web/src/${name}.ts`)),
+  entrypoints: ["chat", "composer", "proposal-modal"].map((name) => resolve(root, `web/src/${name}.ts`)),
   target: "browser",
   plugins: [{
     name: "test-locale",
@@ -25,7 +25,7 @@ try {
   await page.route("**/*", (r) => {
     const js = modules.get(r.request().url().split("/").pop());
     return r.fulfill(js ? { contentType: "text/javascript", body: js }
-      : { contentType: "text/html", body: '<div id="chat"></div><div id="setup"></div><div id="reports"></div>' });
+      : { contentType: "text/html", body: '<div id="chat"></div><div id="reports"></div>' });
   });
   await page.goto("http://127.0.0.1:39928/");
   await page.addStyleTag({ path: resolve(root, "web/dist/assets/style.css") });
@@ -46,11 +46,6 @@ try {
       ],
     };
     const token = "x".repeat(260);
-    const { renderOnboardTour } = await import("/onboard.js");
-    renderOnboardTour(document.querySelector("#setup"), {
-      id: "choice", title: "Choose", body: "Sign in",
-      choice_cards: [{ id: "local", title: token, desc: token, cta: "Connect to this account ".repeat(4) }],
-    }, {});
     const { ProposalModalController } = await import("/proposal-modal.js");
     const modal = new ProposalModalController(() => {});
     modal.sync([{ id: "p", proposal: { items: [{ key: "theme", label: token, page: token, proposed: token }] } }]);
@@ -100,7 +95,7 @@ try {
     // overflow to the left of a right-aligned flex row.
     const bounds = await page.evaluate(() => {
       const leaks = [];
-      const cards = document.querySelectorAll(".bp-entry-user, .bp-entry-assistant, .bp-no-provider, .bp-ask-card, .bp-proposal-dialog, .bp-ob-card");
+      const cards = document.querySelectorAll(".bp-entry-user, .bp-entry-assistant, .bp-no-provider, .bp-ask-card, .bp-proposal-dialog");
       for (const card of cards) {
         const box = card.getBoundingClientRect();
         const walker = document.createTreeWalker(card, NodeFilter.SHOW_TEXT);
@@ -123,7 +118,7 @@ try {
       });
       return { cards: cards.length, wrapped: wrapped.length, actions: document.querySelectorAll(".bp-entry-user .bp-entry-act").length, leaks };
     });
-    assert.deepEqual(bounds, { cards: 7, wrapped: 2, actions: 8, leaks: [] }, `text bounds at ${width}`);
+    assert.deepEqual(bounds, { cards: 6, wrapped: 2, actions: 8, leaks: [] }, `text bounds at ${width}`);
     const dock = await page.locator("#chat").evaluate((pane) => {
       const scroll = pane.querySelector(".bp-timeline-scroll");
       scroll.scrollTop = scroll.scrollHeight;

@@ -8,7 +8,6 @@ import {connectKeys,matchesKey,refreshKeys,shortcut} from "./keybinds";
 // sidebar (This computer, ACTIVE/BOTS/ROOMS, bottom-left Connected status),
 // bottom-anchored chat timeline, tall composer + toolbar row, hub-driven right rail
 // with PR #1367 `has` reconciliation + `railGen` staleness guard, and Settings › Devices modal.
-import { AccountsPanel } from "./accounts";
 import { AddProjectDialog } from "./addproject";
 import { DEV_PROFILE, devStart } from "./dev-profile";
 import { workspacePhase } from "./workspace";
@@ -23,7 +22,7 @@ import { DESK_LOOK_BEAT_MS, DeskPresenceTracker } from "./desk-presence";
 import type { DeliveryView } from "./delivery-ladder";
 import { renderMemoryConflicts, type MemoryConflictCard } from "./memory-conflicts";
 import { renderSecondMachinePrompt, type SecondMachinePromptView } from "./second-machine";
-import { folderSilent, onLocaleChange, setLocale, t, trs } from "./i18n";
+import { folderSilent, NOT_FOR_BROWSER, onLocaleChange, refusedLine, setLocale, t, trs } from "./i18n";
 import { deleteError, deleteParams, postDeleteParams } from "./message-delete";
 import { isTransientSendError, WebOutbox } from "./outbox";
 import { claimLeft, newPage, SentOnce, withoutLeft } from "./sent-once";
@@ -41,7 +40,6 @@ import { RUN_IN_TERMINAL_EVENT, parseShareRoute } from "./md";
 import { MgmtStrip } from "./mgmt";
 import { NotifySoundPlayer } from "./notify-sound";
 import { WebNotifier, type WebNotifyTarget } from "./web-notify";
-import { OnboardOverlay, renderOnboardTour } from "./onboard";
 import { CommandPalette, type PaletteAction, type PaletteSearchResult } from "./palette";
 import { ProjectHomeView, type HomeThreadRow } from "./project-home";
 import { parseProjectHome, projectCrumbTarget, rawProjectId } from "./project-home-model";
@@ -99,7 +97,7 @@ import { parsePopoutHash, popoutTabs, type PopoutSpec } from "./viewer-popout-mo
 import { mountViewerPane } from "./viewers/viewer-lazy";
 
 // What the viewer pane's chunk takes from this one instead of a second copy (build.ts VIEWER_SHARED)
-export { folderSilent, onLocaleChange, t, trs } from "./i18n";
+export { folderSilent, onLocaleChange, refusedLine, t, trs } from "./i18n";
 export { renderMarkdown } from "./md";
 export { editorButton, openEditor } from "./editor";
 export { mediaCopyButton } from "./media-copy";
@@ -479,7 +477,7 @@ function mountApp(): void {
   root.append(topbar, body);
 
   const hub = new HubClient();
-  hub.words = (english) => folderSilent(english) ?? english;
+  hub.words = (english) => english === NOT_FOR_BROWSER ? refusedLine() : folderSilent(english) ?? english;
   let sections: SidebarSection[] | null = null;
   const notifySound = new NotifySoundPlayer();
   notifySound.installUnlockListeners();
@@ -927,6 +925,7 @@ function mountApp(): void {
       if (go.kind !== "call") return;
       const next = needAfter(await hub.rpc(go.method, go.params));
       if (next?.kind === "thread") void openThread(next.id);
+      if (next?.kind === "account") void settings.openAccount(next.id);
       void refreshSections();
       void focusView.refresh();
     },
@@ -955,17 +954,11 @@ function mountApp(): void {
             if (presenceInfo) void hub.rpc<{ presence?: PresenceInfo | null }>("presence.get", {}).then((r) => { presenceInfo = r?.presence ?? null; sidebar.setHome(homeInfo, presenceInfo); }).catch(() => {});
             sidebar.setHome(homeInfo, presenceInfo);
             if (settings.isOpen()) void settings.refresh();
-      if (hub.hasFeature("onboard")) void onboard.refresh();
           }
         })
         .catch(() => {});
     },
     onOpenSettings: () => settings.open("machines"),
-    onRetryHomeMove: (to: string) => {
-      void hub.rpc("home.move", { to }).catch(() => {
-        settings.open("machines");
-      });
-    },
   }, crewHost);
 
   const chat = new ChatView(centerEl, {
@@ -1071,11 +1064,7 @@ function mountApp(): void {
     },
     onUnansweredAction: (action, value) => {
       if (!selectedThreadId) return;
-      if (action === "again" || action === "thread-again") {
-        void hub.rpc("thread.again", { thread: selectedThreadId, value }).catch(() => {});
-      } else {
-        void hub.rpc("thread.act", { thread: selectedThreadId, action, value }).catch(() => {});
-      }
+      void hub.rpc("thread.act", { thread: selectedThreadId, action, value }).catch(() => {});
     },
     // feature `delete`: the hub deletes and pushes `entry.removed` (the row goes then); a refusal is its sentence
     canDeleteEntries: () => hub.hasFeature("delete"),
@@ -1745,9 +1734,6 @@ function mountApp(): void {
       const res = await hub.rpc<{ rows?: SettingsRow[] }>("devices.page", {});
       return res.rows ?? [];
     },
-    onDevicesAct: async (action, value) => {
-      await hub.rpc("devices.page.act", { action, value });
-    },
     machineSetup: {
       allowed: () => hub.getState() === "connected" && hub.hasFeature("machineSetupOwner"),
       page: () => hub.rpc("machines.setup.page", {}),
@@ -1791,21 +1777,16 @@ function mountApp(): void {
     onMcpPage: async (ui, fields) => hub.rpc("mcp.page", { ui, fields }),
     onMcpAct: async (action, value, ui, fields, extra) => hub.rpc("mcp.page.act", { action, value, ui, fields, ...(extra ?? {}) }),
     hasSkills: () => hub.hasFeature("skillsettings"),
-    onSkillsPage: async (ui, fields) => hub.rpc("skill.page", { ui, fields }),
     hasSandbox: () => hub.hasFeature("sandbox"),
     onSandboxPage: async () => hub.rpc<SandboxPage>("sandbox.page", {}),
     onSandboxAct: sandboxAct,
     onSandboxChanged: () => sandboxBadge.soon(0),
-    onSkillsAct: async (action, value, ui, fields) => hub.rpc("skill.page.act", { action, value, ui, fields }),
     onLoadLimits: async (editors, labs) => hub.rpc("limits.get", {editors, labs, thread:selectedThreadId}),
     onInstallBlood: async version => { await hub.rpc("kicad.blood.install", { version, consent: true }); },
-    onLoadEnterprise: async () => hub.rpc("enterprise", { op: "status" }),
     onAccountsPage: async () => hub.rpc("accounts.page", {}),
     onAccountsUsage: () => (hub.hasFeature("accounts.usage") ? (frame) => hub.rpc("accounts.usage", { frame }) : undefined),
     onAccountView: async (profile) => hub.rpc("account.view", { profile }),
     onAccountAct: async (params) => hub.rpc("account.act", params),
-    onSyncEnterprise: async () => hub.rpc("enterprise", { op: "sync_now" }),
-    onEnterpriseLink: async (link) => hub.rpc("enterprise", { op: link ? "autolink_reconnect" : "autolink_unlink" }),
     onSetLimit: async (key, value) => {
       await hub.rpc("limits.set", { key, value });
     },
@@ -1824,56 +1805,6 @@ function mountApp(): void {
       window.location.replace("/");
     }),
   });
-  const onboardResumeEl = document.createElement("button");
-  onboardResumeEl.type = "button";
-  onboardResumeEl.className = "bp-ob-resume-banner bp-hidden";
-  onboardResumeEl.setAttribute("data-testid", "ob-resume-banner");
-  onboardResumeEl.addEventListener("click", () => { void onboard.open("resume"); });
-  sidebarEl.prepend(onboardResumeEl);
-
-  let onboardAccountsPanel: AccountsPanel | null = null;
-  const onboard = new OnboardOverlay({
-    rpc: (method, params) => hub.rpc(method, params),
-    onClose: (land) => {
-      onboardAccountsPanel?.dispose();
-      onboardAccountsPanel = null;
-      sendDeskLook();
-      void loadLists().then(() => {
-        if (!land) return;
-        if (land.kind === "thread") {
-          void openThread(land.id);
-        } else if (land.kind === "bot") {
-          const b = bots.find((x) => x.id === land.id);
-          if (b?.thread) void openThread(b.thread);
-        }
-      });
-    },
-    onOpenAccounts: () => { void settings.open("accounts"); },
-    onResumeChange: (resume) => {
-      if (resume?.label) {
-        onboardResumeEl.textContent = trs(resume.label);
-        onboardResumeEl.classList.remove("bp-hidden");
-      } else {
-        onboardResumeEl.classList.add("bp-hidden");
-      }
-    },
-    mountConnectPanel: (host) => {
-      onboardAccountsPanel?.dispose();
-      onboardAccountsPanel = new AccountsPanel({
-        page: () => hub.rpc("accounts.page", {}),
-        view: (profile) => hub.rpc("account.view", { profile }),
-        act: async (params) => {
-          const res = await hub.rpc("account.act", params);
-          if (onboard.isOpen()) void hub.rpc("onboard.check", {}).catch(() => {});
-          return res;
-        },
-        hubName: () => hostDisplayName,
-      });
-      host.append(onboardAccountsPanel.root);
-      void onboardAccountsPanel.load();
-    },
-  });
-  (window as unknown as Record<string, unknown>).__bpRenderOnboard = renderOnboardTour;
   const deskPresence = new DeskPresenceTracker();
 
   function activeViewedThread(): string {
@@ -3685,7 +3616,6 @@ function mountApp(): void {
       void refreshM7Live();
       applyNoProvider(parseNoProvider(hello.noProvider));
       if (settings.isOpen()) void settings.refresh();
-      if (hub.hasFeature("onboard")) void onboard.refresh();
       renderConnStatus(state);
       sendDeskLook(true);
       // back after a crash (hello.hubBack): said once, for a few seconds
@@ -3768,19 +3698,12 @@ function mountApp(): void {
     if ((homeProjectId || selectedThreadId || selectedSwarmId) && frameAffectsRail(frame as Record<string, unknown>)) {
       scheduleRailRefresh();
     }
-    if (frame.t === "enterprise") {
-      if (onboard.isOpen()) void onboard.refresh();
-      return;
-    }
     if (frame.t !== "d") return;
     // a start, a stop or a settings change may have changed the thread's sandbox; many deltas make one question
     if (selectedThreadId) sandboxBadge.soon(900);
     const p = frame as DataPush;
     if (p.k === "info") {
       settings.refreshMcpIfOpen();
-    }
-    if (onboard.isOpen() && (p.k === "enterprise" || p.k === "enterprise.status" || p.k === "info" || p.k === "setting" || p.k === "onboard" || p.k === "project" || p.k === "bot" || p.k === "accounts")) {
-      void onboard.refresh();
     }
     if (p.k === "notify") {
       notifySound.onNotifyFrame({ sound: p.sound });
@@ -3903,7 +3826,6 @@ function mountApp(): void {
         homeInfo = (p.home as HomeInfo | null | undefined) ?? null;
         sidebar.setHome(homeInfo, presenceInfo);
         if (settings.isOpen()) void settings.refresh();
-      if (hub.hasFeature("onboard")) void onboard.refresh();
         break;
       }
       case "fleet": {
@@ -4158,7 +4080,7 @@ function mountPopoutApp(spec: PopoutSpec): void {
   overflowEdges(tabsEl, t("web.popout.tabs", "Viewer pages"), "popout-tabs");
 
   const hub = new HubClient();
-  hub.words = (english) => folderSilent(english) ?? english;
+  hub.words = (english) => english === NOT_FOR_BROWSER ? refusedLine() : folderSilent(english) ?? english;
   // Popouts boot without mountApp and have their own DOM and hub connection.
   const privacy = new StreamerDom(document.body, () => setStreamer(!isStreamerOn()), crumb);
   let popoutIds = emptyIds();
