@@ -390,6 +390,7 @@ pub async fn socket_inner(hub: Arc<Hub>, s: TcpStream, cbor_wanted: bool, token:
     // the highest revision we already notified this connection about since its last `view.*` reply: avoids spamming duplicate `view.changed` frames while a client has not yet fetched `view.update`
     let mut notified_rev: u64 = 0;
     let mut beside = beside::Beside::of(late);
+    let mut heard = hub.news.posted();
     loop {
         tokio::select! {
             m = rx.next() => {
@@ -425,7 +426,7 @@ pub async fn socket_inner(hub: Arc<Hub>, s: TcpStream, cbor_wanted: bool, token:
                     }
                 }
             }
-            n = changes.recv() => { match n { Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => if due.is_none() && !conn.view_id.is_empty() { due = Some(tokio::time::Instant::now() + change_gap(cost)) }, Err(_) => return Ok(()) } }
+            n = changes.recv() => { match n { Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => if !conn.view_id.is_empty() { due = Some(gather::due(due, tokio::time::Instant::now(), change_gap(cost), hub.news.waits(&conn.target, &mut heard))) }, Err(_) => return Ok(()) } }
             _ = async { match due { Some(t) => tokio::time::sleep_until(t).await, None => std::future::pending().await } } => {
                 due = None; let rev = hub.revision().await;
                 if (rev != conn.lastrev || grew) && notified_rev <= conn.lastrev && !grew_told {
@@ -598,6 +599,7 @@ mod tests;
 pub(crate) mod json_patch;
 pub mod z;
 pub mod beside;
+pub mod gather;
 #[path = "../../../view_uplink.rs"]
 mod uplink;
 fn uplink_value(b:&[u8])->Option<Value>{cbor::decode(b).ok()}
