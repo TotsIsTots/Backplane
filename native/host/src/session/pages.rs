@@ -190,11 +190,11 @@ impl B {
 
 /// The thread's diff is wanted anew: `dv_sync`, which runs at the end of every request, asks for it once, however many reasons there were.
 fn stale(b: &mut B, sel: &str) { b.patch_i.insert(format!("diff.at:{sel}"), json!("")); }
-/// Diff pressed: the page opens now and says "Loading…" (`diff.wait:<t>`) until an answer to a request from here on comes (`diff.req:<t>`: the first id that
-/// counts). `dv_sync` asks, as it does for every Diff on show, right behind this in the same request.
+/// Diff pressed: the page opens now and says "Loading…" (`diff.wait:<t>`) until an answer comes: also one still on its way to a press before
+/// this one, since the next answer puts it right (waiting for this press's own kept the page empty for seconds on a slow link). `dv_sync` asks, right behind this.
 pub fn show_diff(hub: &str, session: &Value, sel: &str) -> Out {
     let mut b = B::new(hub, session); b.view(session, sel, "diff", "");
-    b.patch_i.insert(format!("diff.wait:{sel}"), json!("1")); b.patch_i.insert(format!("diff.req:{sel}"), json!(b.rid.to_string())); stale(&mut b, sel);
+    b.patch_i.insert(format!("diff.wait:{sel}"), json!("1")); stale(&mut b, sel);
     let p = b.patch(session);
     Out { session_patch: p, cmds: b.cmds, look: true }
 }
@@ -322,6 +322,8 @@ pub fn dv_sync(f: &dyn select::Facts, hub: &str, session: &mut Value, cmds: &mut
     // a turn not known just now (a far machine's mirror read anew) is no news: asked at most once, not at every request
     if was == at || (!was.is_empty() && at.starts_with('|')) { return }
     let mut b = B::new(hub, session);
+    // (a new connection counts its requests from the start: its answers are not older than the ones before it)
+    if b.rid < info(session, &format!("diff.req:{sel}")).parse().unwrap_or(0) { b.patch_i.insert(format!("diff.req:{sel}"), json!(b.rid.to_string())); }
     b.patch_i.insert(format!("diff.at:{sel}"), json!(at)); b.rpc("git.diff", json!({"thread": sel, "from": 0, "to": -1}));
     // nothing to show until it comes (a new connection's first look): marked, so that leaving the thread before the answer asks again on the way back (actor.rs)
     if session["info"].get(format!("diff:{sel}")).is_none() { b.patch_i.insert(format!("diff.wait:{sel}"), json!("1")); }
@@ -430,7 +432,7 @@ pub fn apply_reads(hub: &str, session: &mut Value, reads: &[Value]) -> Vec<Value
                 let th = match s(res, "thread") { "" => sel.as_str(), t => t }.to_string();
                 if diff_on(session, &th) { let mut b = B::new(hub, session); ask_review(&mut b, session, &th); p = b.patch(session); cmds.extend(b.cmds); }
             }
-            // the text goes in its place, whatever is on show by now: the press opened the page, and an answer never does. One to an older question is nobody's.
+            // the text goes in its place, whatever is on show by now: the press opened the page, and an answer never does. One older than the text on show (`diff.req:<t>`: the first id that is not) is nobody's.
             "git.diff" => {
                 let th = match s(res, "thread") { "" => sel.as_str(), t => t }.to_string();
                 if id < info(session, &format!("diff.req:{th}")).parse().unwrap_or(0) { continue }
@@ -676,9 +678,17 @@ mod tests {
     }
     #[test] fn two_presses_answered_in_the_wrong_order_show_the_later_one() {
         let mut ses = sess(); let one = press(&mut ses, T); closed(&mut ses); let two = press(&mut ses, T); assert!(two[0] > one[0]);
-        let mut early = ses.clone(); apply_reads("h", &mut early, &[answer(T, one[0], "old.txt")]); assert_eq!(diff_json(&early, T)["ready"], false, "the first press's answer is not the second's");
+        // in order: the first fills the page at once (it is not kept waiting for the second), and the second puts it right
+        let mut early = ses.clone(); apply_reads("h", &mut early, &[answer(T, one[0], "old.txt")]); assert!(names(&diff_json(&early, T)).contains(&"old.txt"), "{}", diff_json(&early, T));
+        apply_reads("h", &mut early, &[answer(T, two[0], "new.txt")]); assert!(names(&diff_json(&early, T)).contains(&"new.txt"));
         apply_reads("h", &mut ses, &[answer(T, two[0], "new.txt")]); let cmds = apply_reads("h", &mut ses, &[answer(T, one[0], "old.txt")]);
         assert!(cmds.is_empty()); assert!(names(&diff_json(&ses, T)).contains(&"new.txt"));
+    }
+    /// The requests of a new connection are counted from the start again: its answer is not taken for an old one.
+    #[test] fn a_diff_asked_on_a_new_connection_fills_the_page() {
+        let mut ses = sess(); ses["rid"] = json!(900); let ids = press(&mut ses, T); apply_reads("h", &mut ses, &[answer(T, ids[0], "a.txt")]);
+        closed(&mut ses); ses["rid"] = json!(1); let ids = press(&mut ses, T); assert!(ids[0] < 900); apply_reads("h", &mut ses, &[answer(T, ids[0], "b.txt")]);
+        assert!(names(&diff_json(&ses, T)).contains(&"b.txt"), "{}", diff_json(&ses, T));
     }
     #[test] fn a_refused_diff_ends_the_loading_and_says_why() {
         for (result, why) in [(json!({"thread": T, "diff": "error: Is its drive connected?"}), "Is its drive connected?"), (Value::Null, "That machine is away.")] {
