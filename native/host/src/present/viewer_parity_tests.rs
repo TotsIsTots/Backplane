@@ -427,6 +427,10 @@ fn legacy_single_page_flows_match_origin_main_snapshot() {
     }
     // Diff opens on the press: no mark opens the page later, when the answer comes.
     assert_eq!(expected["diff"][1]["info"].as_object_mut().expect("the diff step's info").remove("diff.auto:t"), Some(json!("1")));
+    // And the press itself asks nothing: `pages::dv_sync`, behind it in the same request, does.
+    let asked = expected["diff"][1]["cmds"].as_array_mut().expect("the diff step's commands").pop().expect("main's press asked");
+    assert!(asked["text"].as_str().unwrap_or("").contains("\"m\":\"git.diff\""), "main's press asked for the diff last: {asked}");
+    expected["diff"][1]["info"]["diff.at:t"] = json!(""); // (the mark that makes it ask)
     let actual = record_all_flows();
     let mut diffs = Vec::new();
     diff_paths(&expected, &actual, "", &mut diffs);

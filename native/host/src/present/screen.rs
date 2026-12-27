@@ -4351,6 +4351,39 @@ mod thread_binding_tests {
 #[cfg(test)]
 mod selected_thread_tests {
     use super::*;
+    /// One press of Diff asks the hub for one diff and one page, on this machine's thread and on a linked machine's; a turn that ends meanwhile asks once more.
+    #[test] fn one_press_of_diff_asks_once_here_and_on_a_far_thread() {
+        let make=|p: &str,t: &str| { let mut s=State::new(); s.lean=true;
+            s.apply(&json!({"$":"ProjectCreated","id":p,"title":"Board","root":"/home/user/board","at":1}));
+            s.apply(&json!({"$":"ThreadCreated","id":t,"project":p,"title":"One","provider":"claude","model":"","at":2}));
+            s.apply(&json!({"$":"TurnChanged","thread":t,"state":"running","at":3})); s };
+        let mut st=make("p1","t1"); let mut far=make("L~p2","L~t2");
+        let far_map=HashMap::new(); let marks: HashMap<String,Value>=[("desk".into(),json!({"name":"desk","short":"desk","away":false}))].into(); let rows=HashMap::new();
+        for tid in ["t1","L~t2"] {
+            let mut session=json!({"sel":tid,"rid":5,"panel":false,"drafts":{},"open":{},"info":{}});
+            let ask=|st: &State,far: &State,session: &mut Value,action: &str,reads: Value| -> Vec<(String,u64)> {
+                let un=Unified{ far:&far_map, marks:&marks, here:"laptop", rows:&rows };
+                let out=recent_unified(st,&[("desk".into(),far)],&un,&json!({"target":{"kind":"thread","id":tid},"nativeSidebar":1,"nativeKey":"00112233445566778899aabbccddeeff",
+                    "hub":"h","generation":"g","epoch":"e","viewId":"v","revision":st.seq,"now":1000000,"action":action,"value":"","reads":reads,"session":session.clone(),
+                    "window":{"remaining":0},"page":{"thread":tid,"rows":[]}})).unwrap();
+                *session=out["session"].clone();
+                out["cmds"].as_array().into_iter().flatten().filter_map(|c| serde_json::from_str::<Value>(c["text"].as_str()?).ok())
+                    .filter(|r| r["m"].as_str().is_some_and(|m| m.starts_with("git."))).map(|r| (r["m"].as_str().unwrap().to_string(),r["id"].as_u64().unwrap())).collect()
+            };
+            let answer=|id: u64| json!([{"kind":"git.diff","method":"git.diff","id":id,"ok":true,"result":{"thread":tid,"diff":"diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-x\n+y\n"}}]);
+            let sent=ask(&st,&far,&mut session,"diff",json!([]));
+            assert_eq!(sent.iter().map(|s| s.0.as_str()).collect::<Vec<_>>(),["git.diff"],"{tid}: the press");
+            let page=ask(&st,&far,&mut session,"",answer(sent[0].1));
+            assert_eq!(page.iter().map(|s| s.0.as_str()).collect::<Vec<_>>(),["git.review"],"{tid}: its answer");
+            assert!(ask(&st,&far,&mut session,"",json!([])).is_empty(),"{tid}: nothing more");
+            let end=json!({"$":"TurnChanged","thread":tid,"state":"completed","at":4}); if tid=="t1" { st.apply(&end); } else { far.apply(&end); }
+            let again=ask(&st,&far,&mut session,"",json!([]));
+            assert_eq!(again.iter().map(|s| s.0.as_str()).collect::<Vec<_>>(),["git.diff"],"{tid}: the turn ended");
+            assert_eq!(ask(&st,&far,&mut session,"",answer(again[0].1)).iter().map(|s| s.0.as_str()).collect::<Vec<_>>(),["git.review"],"{tid}: once");
+            assert!(ask(&st,&far,&mut session,"",json!([])).is_empty(),"{tid}: and nothing more");
+        }
+    }
+
     #[test] fn far_thread_project_id_resolves_to_merged_owner_and_keeps_remote_only() {
         let mut st=State::new(); st.lean=true;
         st.apply(&json!({"$":"ProjectCreated","id":"p1","title":"Board","root":"/home/user/board","at":1}));

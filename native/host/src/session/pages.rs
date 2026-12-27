@@ -188,13 +188,13 @@ impl B {
     }
 }
 
-/// Dv.ask: the thread's diff asked for. The answer only puts its text in place: what is on show is the person's (`show_diff`).
-fn ask_diff(b: &mut B, sel: &str) { b.rpc("git.diff", json!({"thread": sel, "from": 0, "to": -1})); }
+/// The thread's diff is wanted anew: `dv_sync`, which runs at the end of every request, asks for it once, however many reasons there were.
+fn stale(b: &mut B, sel: &str) { b.patch_i.insert(format!("diff.at:{sel}"), json!("")); }
 /// Diff pressed: the page opens now and says "Loading…" (`diff.wait:<t>`) until an answer to a request from here on comes (`diff.req:<t>`: the first id that
 /// counts). `dv_sync` asks, as it does for every Diff on show, right behind this in the same request.
 pub fn show_diff(hub: &str, session: &Value, sel: &str) -> Out {
     let mut b = B::new(hub, session); b.view(session, sel, "diff", "");
-    b.patch_i.insert(format!("diff.wait:{sel}"), json!("1")); b.patch_i.insert(format!("diff.req:{sel}"), json!(b.rid.to_string())); b.patch_i.insert(format!("diff.at:{sel}"), json!(""));
+    b.patch_i.insert(format!("diff.wait:{sel}"), json!("1")); b.patch_i.insert(format!("diff.req:{sel}"), json!(b.rid.to_string())); stale(&mut b, sel);
     let p = b.patch(session);
     Out { session_patch: p, cmds: b.cmds, look: true }
 }
@@ -311,15 +311,18 @@ pub fn leave(session: &Value, sel: &str) -> Value {
     json!({"panel": false, "info": {format!("view.kind:{sel}"): "", format!("view.path:{sel}"): "", format!("panel:{sel}"): "", format!("diff.wait:{sel}"): ""}, "drafts": {"@revert": ""}})
 }
 
-/// Dv.sync (the post-hook): an open Diff follows its thread; asked again when the turn moved since it was asked
+/// Dv.sync (the post-hook): an open Diff follows its thread; asked again when the turn moved since it was asked. The only place that sends git.diff; its
+/// answer only puts the text in place (`apply_reads`): what is on show is the person's (`show_diff`).
 pub fn dv_sync(f: &dyn select::Facts, hub: &str, session: &mut Value, cmds: &mut Vec<Value>) {
     let sel = s(session, "sel").to_string();
     if !diff_on(session, &sel) { return }
     // (`f` are the facts of the thread's own machine. Only this marks what was asked for: marked from this hub's, a thread elsewhere was asked for twice)
     let at = dv_at(f, &sel);
-    if info(session, &format!("diff.at:{sel}")) == at { return }
+    let was = info(session, &format!("diff.at:{sel}"));
+    // a turn not known just now (a far machine's mirror read anew) is no news: asked at most once, not at every request
+    if was == at || (!was.is_empty() && at.starts_with('|')) { return }
     let mut b = B::new(hub, session);
-    b.patch_i.insert(format!("diff.at:{sel}"), json!(at)); ask_diff(&mut b, &sel);
+    b.patch_i.insert(format!("diff.at:{sel}"), json!(at)); b.rpc("git.diff", json!({"thread": sel, "from": 0, "to": -1}));
     // nothing to show until it comes (a new connection's first look): marked, so that leaving the thread before the answer asks again on the way back (actor.rs)
     if session["info"].get(format!("diff:{sel}")).is_none() { b.patch_i.insert(format!("diff.wait:{sel}"), json!("1")); }
     let p = b.patch(session); patch::merge(session, &p); cmds.extend(b.cmds);
@@ -364,7 +367,7 @@ pub fn act_for(hub: &str, session: &Value, sel: &str, action: &str, value: &str,
             "ask" => {
                 b.view(session, sel, "diff", "");
                 b.patch_d.insert("@revert".into(), json!(sel)); b.patch_d.insert("@revert.turn".into(), json!("0"));
-                if info(session, &format!("diff:{sel}")).is_empty() && info(session, &format!("diff.none:{sel}")).is_empty() { ask_diff(&mut b, sel); }
+                if info(session, &format!("diff:{sel}")).is_empty() && info(session, &format!("diff.none:{sel}")).is_empty() { stale(&mut b, sel); }
             }
             n => { b.patch_d.insert("@revert".into(), json!("")); b.rpc("git.revert", json!({"thread": sel, "turn": n.parse::<u64>().unwrap_or(0)})); }
         },
@@ -491,8 +494,8 @@ pub fn apply_reads(hub: &str, session: &mut Value, reads: &[Value]) -> Vec<Value
             // a commit or a revert changes what Diff shows: a Diff on show is asked again
             "git.act" | "git.revert" => {
                 if diff_on(session, &sel) {
-                    let mut b = B::new(hub, session); ask_diff(&mut b, &sel);
-                    p = b.patch(session); cmds.extend(b.cmds);
+                    let mut b = B::new(hub, session); stale(&mut b, &sel);
+                    p = b.patch(session);
                 }
             }
             _ => {}
@@ -647,6 +650,16 @@ mod tests {
         assert_eq!(asked(&cmds, "git.review").len(), 1); let d = diff_json(&ses, T); assert!(d["ready"].is_null() && names(&d).contains(&"a.txt"), "{d}"); assert_eq!(tile_diff(&ses, T)["ready"], true);
         // closed and pressed again: Loading…, never what the files were
         closed(&mut ses); assert!(diff_json(&ses, T).is_null()); press(&mut ses, T); assert_eq!(diff_json(&ses, T)["ready"], false);
+    }
+    #[test] fn a_commit_or_a_turn_asks_once_and_an_unknown_turn_does_not() {
+        struct F(&'static str);
+        impl select::Facts for F { fn thread_exists(&self, _: &str) -> bool { true } fn turn_name(&self, _: &str) -> String { self.0.into() } fn order_enabled(&self) -> bool { true } fn estimates_on(&self) -> bool { true } }
+        let mut ses = sess(); let ids = press(&mut ses, T); apply_reads("h", &mut ses, &[answer(T, ids[0], "a.txt")]);
+        let mut n = |turn, reads: &[Value]| { let mut c = apply_reads("h", &mut ses, reads); dv_sync(&F(turn), "h", &mut ses, &mut c); asked(&c, "git.diff").len() };
+        let done = [json!({"kind": "git.act", "method": "git.act", "id": 90, "ok": true, "result": {}})];
+        assert_eq!([n("idle", &[]), n("idle", &done), n("idle", &[])], [0, 1, 0], "a commit");
+        assert_eq!([n("running", &[]), n("completed", &done), n("completed", &[])], [1, 1, 0], "a turn that ends as a commit does");
+        assert_eq!([n("", &[]), n("", &[]), n("completed", &[])], [0, 0, 0], "a turn not known for a moment");
     }
     #[test] fn a_late_diff_never_replaces_what_was_opened_meanwhile() {
         let mut ses = sess(); let ids = press(&mut ses, T);
