@@ -1469,6 +1469,7 @@ impl Backplane {
 impl Render for Backplane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::scale::set(self.local.text_pct); // every text size this frame draws at goes through it (scale.rs)
+        crate::whose::drawing(&self.data);
         self.nav_see(); // Back and Forward hear what is on show (screens/navhist.rs)
         // the title says where the window is once the hub has said (F4); before that it keeps the start's
         // (not on Linux yet: its e2e scripts and dev-reload.sh find this window by the start's title; they move to WM_CLASS first)
@@ -2328,7 +2329,7 @@ impl Render for Backplane {
                                     .tooltip(crate::keys::tip("Stop the running turn", &crate::keys::hint(&self.local, "stop"), light))
                                     .child(ic(light, "stop", 12., "bad"))
                                     .child(crate::i18n::trs("Stop"))
-                                    .on_click(cx.listener(|this, _, _, cx| { let _ = this.tx.try_send(Command::Action("interrupt".into(), String::new())); cx.notify(); }))
+                                    .on_click(cx.listener(|this, _, _, cx| { let _ = this.tx.try_send(crate::whose::now("interrupt", "")); cx.notify(); }))
                             }))
                             .child({ let (lbl, bg) = crate::screens::planmode::send_button(box_thread, crate::screens::voice::flashing(&self.screens.voice));
                                 crate::screens::bar::fit(with_rect(div().id("send"), || "send".to_string())).flex_shrink_0().px_4().py_1().bg(c(bg)).text_color(c("on-accent")).cursor_pointer().child(crate::i18n::trs(&lbl)).on_click(cx.listener(|this, _, window, cx| this.send(&Send, window, cx))) }))))

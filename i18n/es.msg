@@ -7323,3 +7323,5 @@ accounts.google.add = Añadir cuenta de Google
 accounts.google.note = Los bots solo usan las cuentas que se les permiten aquí. Antes de enviar correo o cambiar el calendario, siempre te piden permiso.
 # ---- project folder: its drive is gone or asleep (GPUI, web, iOS, Android) ----
 project.folder.silent = La carpeta de este proyecto no responde: {folder}. ¿Está conectada su unidad?
+# ---- a button pressed in one thread, read after the view went to another ----
+gpui.press.elsewhere = No se cambió nada: ese botón era de un hilo que ya no está abierto aquí. Ábrelo y vuelve a pulsarlo.

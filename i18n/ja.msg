@@ -7346,3 +7346,5 @@ accounts.google.add = Googleアカウントを追加
 accounts.google.note = ボットが使うのは、ここで許可されたアカウントだけです。メールの送信とカレンダーの変更は、必ず先に確認を求めます。
 # ---- project folder: its drive is gone or asleep (GPUI, web, iOS, Android) ----
 project.folder.silent = このプロジェクトのフォルダーが応答しません: {folder}。ドライブは接続されていますか？
+# ---- a button pressed in one thread, read after the view went to another ----
+gpui.press.elsewhere = 何も変更していません。そのボタンは、ここではもう開いていないスレッドのものでした。そのスレッドを開いて、もう一度押してください。

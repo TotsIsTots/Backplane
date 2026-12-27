@@ -7323,3 +7323,5 @@ accounts.google.add = Add Google account
 accounts.google.note = Bots use only the accounts allowed them here. Sending mail and changing the calendar always ask you first.
 # ---- project folder: its drive is gone or asleep (GPUI, web, iOS, Android) ----
 project.folder.silent = This project's folder does not answer: {folder}. Is its drive connected?
+# ---- a button pressed in one thread, read after the view went to another ----
+gpui.press.elsewhere = Nothing was changed: that button was for a thread that is no longer open here. Open it and press again.

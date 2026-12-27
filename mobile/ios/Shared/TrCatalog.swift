@@ -7140,6 +7140,7 @@ accounts.bar.resets.last	{pct}% used · resets {when} (last reading)	{pct}%使�
 accounts.google.add	Add Google account	Googleアカウントを追加	Añadir cuenta de Google
 accounts.google.note	Bots use only the accounts allowed them here. Sending mail and changing the calendar always ask you first.	ボットが使うのは、ここで許可されたアカウントだけです。メールの送信とカレンダーの変更は、必ず先に確認を求めます。	Los bots solo usan las cuentas que se les permiten aquí. Antes de enviar correo o cambiar el calendario, siempre te piden permiso.
 project.folder.silent	This project's folder does not answer: {folder}. Is its drive connected?	このプロジェクトのフォルダーが応答しません: {folder}。ドライブは接続されていますか？	La carpeta de este proyecto no responde: {folder}. ¿Está conectada su unidad?
+gpui.press.elsewhere	Nothing was changed: that button was for a thread that is no longer open here. Open it and press again.	何も変更していません。そのボタンは、ここではもう開いていないスレッドのものでした。そのスレッドを開いて、もう一度押してください。	No se cambió nada: ese botón era de un hilo que ya no está abierto aquí. Ábrelo y vuelve a pulsarlo.
 """#
 
     /// thread.count = {n, plural, one {# thread} other {# threads}}
