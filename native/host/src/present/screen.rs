@@ -2351,11 +2351,11 @@ fn recent_unified_with_merged_env_presented_inner<'a>(st: &'a State,far: &[(Stri
     let thread=if p["target"]["kind"]=="thread" { text(&p["target"],"id") }else if bot_page.is_object() { text(bot_page,"chat") }else{room_view.as_str()};
     // the uberbot's (or a bot's) chat after its home moved: this hub keeps the old copy of the thread, the live one is the new home's, the same id there; it is drawn instead
     let moved=crate::net::homemove::moved_thread(setting(st,"home.at"),thread,st.threads.get(thread).map(|t|t.project.as_str()),&|id|far.iter().any(|(_,f)|f.threads.contains_key(id)));
-    let thread=moved.as_deref().unwrap_or(thread);
-    // a press names the thread its button was drawn for (`of`, the window's whose.rs): one that waited while the view went to another thread, or
-    // whose thread is gone, does nothing and says so. A window that names none is served as before
-    let of=text(p,"of");
-    if !of.is_empty() && !text(p,"action").is_empty() && (of!=thread || !(st.threads.get(of).is_some_and(|t|!t.deleted) || far.iter().any(|(_,f)|f.threads.contains_key(of)))) {
+    let (before_move,thread)=(thread,moved.as_deref().unwrap_or(thread));
+    // a press names the thread its button was drawn for (`of`, the window's whose.rs, from the id this picture gives its thread): one that waited
+    // while the view went to another thread, or whose thread is gone, does nothing and says so. A window that names none is served as before
+    let of=text(p,"of"); let known=|id: &str| st.threads.get(id).is_some_and(|t|!t.deleted) || far.iter().any(|(_,f)|f.threads.contains_key(id));
+    if !of.is_empty() && !text(p,"action").is_empty() && !((of==thread || of==before_move) && known(thread)) {
         let mut c=p.clone(); if let Some(o)=c.as_object_mut() { o.remove("of"); } c["action"]=json!("link-note"); c["value"]=json!(PRESS_ELSEWHERE);
         return recent_unified_with_merged_env_presented_inner(st,far,un,pre_merged,&c,env);
     }
@@ -4195,22 +4195,36 @@ mod state_tests {
             if !of.is_empty() { q["of"]=json!(of); }
             recent(&st,&q).unwrap_or_else(||panic!("{action} on {on} for {of:?}: the view was refused"))
         };
-        let changes=["git.act","git.revert","git.hunk","review.code","turn.interrupt","thread.budget","thread.quota","thread.modes","thread.effort"];
+        let changes=["git.act","git.revert","git.hunk","review.code","thread.budget","thread.quota","thread.modes","thread.effort"];
         let asked=|v: &Value| v["cmds"].as_array().into_iter().flatten().filter_map(|c|serde_json::from_str::<Value>(c["text"].as_str()?).ok())
             .filter(|r|r["m"].as_str().is_some_and(|m|changes.contains(&m))).map(|r|(text(&r,"m").to_string(),text(&r["p"],"thread").to_string())).collect::<Vec<_>>();
         let said=|v: &Value| v["cmds"].as_array().into_iter().flatten().filter(|c|c["type"]=="say").map(|c|text(c,"text").to_string()).collect::<Vec<_>>();
         let hunk=json!({"action":"stage","file":"f","hunk":"h"}).to_string(); let note=json!({"op":"send"}).to_string();
         for (action,value,method) in [("revert","confirm","git.revert"),("git","commit_push","git.act"),("hunk",hunk.as_str(),"git.hunk"),("hunk-yes","","git.hunk"),("dc",note.as_str(),"review.code"),
-            ("interrupt","","turn.interrupt"),("budget-raise","5","thread.budget"),("quota-stop","","thread.quota"),("model","opus","thread.modes"),("effort","high","thread.effort")] {
+            ("budget-raise","5","thread.budget"),("quota-stop","","thread.quota"),("model","opus","thread.modes"),("effort","high","thread.effort")] {
             let v=press("tb","ta",action,value);
             assert_eq!(asked(&v),vec![],"{action} for A reached B"); assert_eq!(said(&v),[PRESS_ELSEWHERE],"{action}");
             assert_eq!(v["session"]["drafts"]["@revert"],"tb","{action}: B's own question stays"); assert_eq!(v["shown"]["thread"]["id"],"h|tb","{action}: B stays on show");
             for of in ["tb",""] { let v=press("tb",of,action,value); assert_eq!(asked(&v),[(method.to_string(),"tb".to_string())],"{action} for {of:?}"); assert!(said(&v).is_empty(),"{action}"); }
         }
-        // a bot's page is its chat thread; a thread nobody knows is refused also by name alone
-        assert_eq!(asked(&press("b1","tc","interrupt","")),[("turn.interrupt".to_string(),"tc".to_string())]);
-        assert_eq!(said(&press("b1","tb","interrupt","")),[PRESS_ELSEWHERE]);
-        assert_eq!(said(&press("tb","gone","git","commit_push")),[PRESS_ELSEWHERE]);
+        assert_eq!(said(&press("b1","tb","git","commit_push")),[PRESS_ELSEWHERE],"a bot's page is its chat thread");
+        assert_eq!(said(&press("tb","gone","git","commit_push")),[PRESS_ELSEWHERE],"a thread nobody knows");
+        // a press on what the person sees goes through: named by the id the picture itself gives its thread, as the window does (whose.rs)
+        let mut away=State::new(); away.lean=true;
+        for e in [json!({"$":"ProjectCreated","id":"lap~p","title":"Far","root":"/f","at":1}),json!({"$":"ThreadCreated","id":"lap~tf","project":"lap~p","title":"F","provider":"claude","at":2}),
+            json!({"$":"ThreadCreated","id":"lap~tm","project":"","title":"Moved","provider":"claude","at":2})] { event(&mut away,e); }
+        event(&mut st,json!({"$":"ThreadCreated","id":"tm","project":"","title":"Moved","provider":"claude","at":2}));
+        event(&mut st,json!({"$":"SettingSet","key":"home.at","value":json!({"link":"lap"}).to_string(),"at":3}));
+        let far=[("lap".to_string(),&away)];
+        for (what,target,sub,is) in [("a thread",json!({"kind":"thread","id":"ta"}),"","ta"),("a subagent's view over it",json!({"kind":"thread","id":"ta"}),"call1","ta"),
+            ("a bot's page",json!({"kind":"bot","id":"b1"}),"","tc"),("another machine's",json!({"kind":"thread","id":"lap~tf"}),"","lap~tf"),("one whose home moved",json!({"kind":"thread","id":"tm"}),"","lap~tm")] {
+            let mut q=params(); q["target"]=target; q["window"]=window.clone(); q["session"]["sub"]=json!(sub);
+            if is=="tc" { q["botPage"]=json!({"kind":"bot","id":"b1","name":"Bub","tab":"chat","tabs":[],"subtabs":[],"chat":"tc"}); }
+            let v=recent_far(&st,&far,&q).unwrap_or_else(||panic!("{what} is not drawn")); let seen=text(&v["shown"]["thread"],"id").rsplit('|').next().unwrap().to_string(); assert_eq!(seen,is,"{what}");
+            q["action"]=json!("git"); q["value"]=json!("commit_push");
+            // (a picture from before the move still has the thread's old id)
+            for of in [seen.as_str(),if is=="lap~tm" {"tm"} else {is}] { q["of"]=json!(of); let v=recent_far(&st,&far,&q).unwrap(); assert_eq!((asked(&v),said(&v).len()),(vec![("git.act".to_string(),is.to_string())],0),"{what}, named {of}"); }
+        }
     }
     /// A swarm (docs/SWARM.md): its project's row lists it and leaves its members out; New swarm opens from the project and starts `swarm.create`;
     /// on its page the controls, the add picker and a member's remove are `swarm.act`.

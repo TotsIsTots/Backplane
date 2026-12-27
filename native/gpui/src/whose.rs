@@ -17,7 +17,7 @@ pub fn drawing(data: &Value) {
 pub fn drawn() -> String { DRAWN.with(|d| d.borrow().clone()) }
 /// The presses that must not land in another thread. What only changes the picture (a tab, a scope, a Cancel) is not one.
 pub fn tied(action: &str) -> bool {
-    matches!(action, "git" | "revert" | "hunk" | "hunk-yes" | "dc" | "dc-send" | "interrupt" | "model" | "effort" | "speed" | "provider")
+    matches!(action, "git" | "revert" | "hunk" | "hunk-yes" | "dc" | "dc-send" | "model" | "effort" | "speed" | "provider")
         || action.starts_with("budget-") || action.starts_with("quota-")
 }
 /// The command for a press on a button drawn for `of`.
@@ -37,7 +37,7 @@ mod tests {
         drawing(&json!({"thread": {"id": "hub|a"}}));
         let made = drawn(); // a button of A's Diff
         drawing(&json!({"thread": {"id": "link~b"}}));
-        for a in ["git", "revert", "hunk", "hunk-yes", "dc", "dc-send", "interrupt", "budget-raise", "quota-stop", "model", "effort", "speed", "provider"] {
+        for a in ["git", "revert", "hunk", "hunk-yes", "dc", "dc-send", "budget-raise", "quota-stop", "model", "effort", "speed", "provider"] {
             assert!(matches!(press(&made, a, "v"), Command::For(of, n, v) if of == "a" && n == a && v == "v"), "{a}");
             assert!(matches!(now(a, ""), Command::For(of, ..) if of == "link~b"), "{a}");
         }
