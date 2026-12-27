@@ -1775,18 +1775,6 @@ function mountApp(): void {
       applyEffectiveTheme();
     },
     onGetHubTheme: () => hubTheme,
-    onGetNotifySound: () => notifySound.isEnabled(),
-    onSetNotifySound: async (on) => {
-      notifySound.setEnabled(on);
-      if (hub.getState() === "connected") {
-        await hub.rpc("notify.page.act", {
-          action: "setting",
-          value: on ? "notify.sound=on" : "notify.sound=off",
-          fields: {},
-        }).catch(() => {});
-      }
-    },
-    onTestNotifySound: () => notifySound.playTest(),
     onGetLocalePref: () => localePref,
     onSetLocalePref: (next) => {
       localePref = next;
@@ -1823,9 +1811,6 @@ function mountApp(): void {
     },
     onOpenThread: (id) => { void openThread(id); },
     onLoadPushStatus: async () => hub.rpc("push.status", {}),
-    onNotifyAct: async (action, value, fields) => {
-      await hub.rpc("notify.page.act", { action, value, fields: fields ?? {} });
-    },
     onPushTest: async (force) => hub.rpc("push.test", { force }),
     onFleetUpdateStatus: async () => hub.rpc("fleet.update.status", {}),
     onFleetUpdateStart: async (machines, providers, retryFailed) => hub.rpc("fleet.update.start", { ...(machines ? { machines } : {}), ...(providers ? { providers } : {}), ...(retryFailed ? { retryFailed: true } : {}) }),

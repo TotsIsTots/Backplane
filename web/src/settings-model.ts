@@ -405,7 +405,6 @@ export const SETTINGS_SYNONYMS: Readonly<Record<string, readonly string[]>> = {
   "general-theme": ["dark mode", "light mode", "colours", "colors", "palette", "appearance", "night mode"],
   "general-language": ["locale", "english", "espanol", "japanese", "language", "translation", "i18n"],
   "general-streamer": ["streamer", "privacy", "mask", "hide", "redact", "screen share", "recording", "obs", "anonymous"],
-  "notifications-sound": ["sound", "chime", "audio", "alert", "ding", "mute", "notifications"],
   "notifications-timezone": ["timezone", "time zone", "clock", "utc", "gmt", "dst", "iana", "offset", "schedule", "night"],
   "notifications-categories": ["notifications", "push", "alerts", "approvals", "mailroom", "turns", "swarm", "system", "reminders"],
   "notifications-timeout": ["timeout", "hold", "active", "desktop", "web", "suppress", "suppression", "idle", "double"],

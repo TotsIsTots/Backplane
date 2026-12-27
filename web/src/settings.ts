@@ -58,19 +58,17 @@ import { AccountsPanel } from "./accounts";
 import type { ActParams } from "./accounts-model";
 import { renderPermissionsGrants, type PersonalApprovalGrantView } from "./permissions-grants";
 import {
-  areAllCategoriesOff,
+  delayLabel,
   envKeyFor,
   errorKeyForRawCode,
   formatCountdown,
   displayDeviceName,
   formatRelativeTime,
   isCategoryOn,
-  normalizeTimeoutValue,
   parsePushStatus,
   parsePushTest,
   PUSH_CATEGORIES,
   statusKeyFor,
-  TIMEOUT_PRESETS,
   transportKeyFor,
   type PushStatusSnapshot,
   type PushTestResponse,
@@ -216,9 +214,6 @@ export interface SettingsCallbacks {
   onGetHostEditor?: () => Promise<string | null>;
   onGetThemePref?: () => WebThemePref;
   onSetThemePref?: (pref: WebThemePref) => void;
-  onGetNotifySound?: () => boolean;
-  onSetNotifySound?: (on: boolean) => void | Promise<void>;
-  onTestNotifySound?: () => void;
   onGetHubTheme?: () => "dark" | "light";
   onGetLocalePref?: () => WebLocalePref;
   onSetLocalePref?: (pref: WebLocalePref) => void;
@@ -285,7 +280,6 @@ export interface SettingsCallbacks {
   onOpenThread?: (threadId: string) => void;
   /** Settings › Notifications: hub push status, actions, and test notification. */
   onLoadPushStatus?: () => Promise<unknown>;
-  onNotifyAct?: (action: string, value: string, fields?: Record<string, string>) => Promise<void>;
   onPushTest?: (force: boolean) => Promise<unknown>;
 }
 
@@ -471,6 +465,8 @@ export class SettingsModal {
   private pushStatus: PushStatusSnapshot | null = null;
   private pushLoading = false;
   private pushError = "";
+  /** Why the hub did not keep the time zone. */
+  private tzError = "";
   private pushGen = 0;
   private pushTestBusy = false;
   private pushTestResult: PushTestResponse | null = null;
@@ -913,7 +909,6 @@ export class SettingsModal {
       si("accounts", accountsTitle, generalLbl, "Unattended 5-hour usage stop (%)", "", "accounts-quota-5h", "quota,usage,limit,5-hour,five hour,reserve,unattended,autonomous,routine,swarm,pause,stop,percent,threshold,allowance"),
       si("accounts", accountsTitle, generalLbl, "Unattended weekly usage stop (%)", "", "accounts-quota-weekly", "quota,usage,limit,weekly,7-day,seven day,reserve,unattended,autonomous,routine,swarm,pause,stop,percent,threshold,allowance"),
       si("enterprise", enterpriseTitle, generalLbl, "Enterprise & Cloud", "SSO sign-in, desktop hub autolink, and cloud sync.", "enterprise-status", "enterprise,cloud,sso,autolink,sync,remote,hub,hubs"),
-      si("notifications", notificationsTitle, generalLbl, t("settings.notify.sound", "Notification sounds"), "Chime when an item needs attention.", "notifications-sound", "sound,chime,audio,alert,ding,mute,notifications"),
       si("notifications", notificationsTitle, generalLbl, t("settings.timezone", "Time zone"), "Time zone for schedules and quiet hours.", "notifications-timezone", "timezone,time zone,clock,utc,gmt,dst,iana,offset,night,quiet hours"),
       si("agents", agentsTitle, workspaceLbl, "Permissions", "Tool approvals granted without prompting.", "agents-permissions", "permissions,grants,approval,approvals,revoke,allow,tool"),
       si("agents", agentsTitle, workspaceLbl, trs("Sandbox"), trs("What agent CLIs may write, read and reach on this machine."), "agents-sandbox", "sandbox,shield,bwrap,bubblewrap,landlock,seatbelt,strict,workspace,writable,isolation,network"),
@@ -1525,17 +1520,6 @@ export class SettingsModal {
     }
   }
 
-  private async actNotify(action: string, value: string, fields: Record<string, string> = {}): Promise<void> {
-    if (!this.cb.onNotifyAct) return;
-    try {
-      await this.cb.onNotifyAct(action, value, fields);
-      this.pushError = "";
-    } catch (e) {
-      this.pushError = e instanceof Error && e.message ? e.message : t("push.ui.load.failed", "Could not load notification status.");
-    }
-    await this.loadPushStatus();
-  }
-
   private async runPushTest(force: boolean): Promise<void> {
     if (!this.cb.onPushTest || this.pushTestBusy) return;
     this.pushTestBusy = true;
@@ -1588,73 +1572,50 @@ export class SettingsModal {
     const sec1 = mkEl("div", "bp-notify-sec-head", t("push.ui.sec.categories", "Notify me about"));
     frag.append(sec1);
 
-    const allOff = snap ? snap.all_off : areAllCategoriesOff(settings);
-    if (allOff) {
+    if (snap?.all_off) {
       const banner = mkEl("div", "bp-notify-banner warn", undefined, "notify-all-off-banner");
       const title = mkEl("strong", undefined, t("push.ui.all.off.title", "Phone notifications are off"));
       banner.append(title);
       frag.append(banner);
     }
 
+    // The hub takes no change of these from a browser (data/webpolicy.rs), so they are told, not offered. Nothing is told before the hub has answered.
+    const told = (title: string, detail: string, value: string, testId: string, rowId: string): HTMLElement => {
+      const row = mkEl("div", "bp-settings-row");
+      this.applyRowHighlight(row, rowId);
+      row.append(mkInfo(title, detail), mkEl("span", "bp-notify-state", snap ? value : "—", testId));
+      return row;
+    };
     const catCard = mkEl("div", "bp-settings-card");
     for (const cat of PUSH_CATEGORIES) {
-      const on = isCategoryOn(settings, cat);
-      catCard.append(
-        this.makeSwitchRow(
-          t(cat.titleKey, cat.titleFallback),
-          "",
-          on,
-          `notify-cat-${cat.key.replace(/\./g, "-")}`,
-          `notifications-${cat.key.replace(/\./g, "-")}`,
-          (nextOn) => {
-            const next = nextOn ? "on" : "off";
-            if (this.pushStatus) {
-              this.pushStatus.settings[cat.key] = next;
-              this.pushStatus.all_off = areAllCategoriesOff(this.pushStatus.settings);
-              this.renderPane();
-            }
-            void this.actNotify("setting", `${cat.key}=${next}`);
-          },
-        ),
-      );
+      const id = cat.key.replace(/\./g, "-");
+      catCard.append(told(t(cat.titleKey, cat.titleFallback), "", isCategoryOn(settings, cat) ? t("push.ui.on", "On") : t("push.ui.off", "Off"), `notify-cat-${id}-state`, `notifications-${id}`));
     }
     frag.append(catCard);
 
-    const timeoutVal = normalizeTimeoutValue(snap?.timeout_s ?? settings["notify.desk.timeout.s"] ?? "60");
-    const timeoutDetail = timeoutVal === "0"
-      ? t("push.ui.timeout.off.note", "Alerts go to the phone at once.")
-      : t(
-          "push.ui.timeout.note",
-          "Unread alerts then go to the phone once.",
-        );
+    const delay = snap?.timeout_s ?? 60;
+    const [delayKey, delayFallback] = delayLabel(delay);
+    const delayText = delayKey ? t(delayKey, delayFallback) : delayFallback;
     frag.append(
-      this.makeSegmentedRow(
+      told(
         t("push.ui.timeout.label", "Phone delay while active"),
-        timeoutDetail,
-        TIMEOUT_PRESETS.map((p) => ({ value: p.value, label: t(p.labelKey, p.labelFallback) })),
-        timeoutVal,
-        "notify-desk-timeout",
+        !snap ? "" : delay > 0
+          ? t("push.ui.timeout.note", "Unread alerts then go to the phone once.")
+          : t("push.ui.timeout.off.note", "Alerts go to the phone at once."),
+        delayText,
+        "notify-desk-timeout-state",
         "notifications-timeout",
-        (next) => {
-          if (this.pushStatus) {
-            this.pushStatus.timeout_s = Number.parseInt(next, 10) || 0;
-            this.pushStatus.settings["notify.desk.timeout.s"] = next;
-            this.renderPane();
-          }
-          void this.actNotify("setting", `notify.desk.timeout.s=${next}`);
-        },
       ),
+      mkEl("div", "bp-settings-row-detail", t("push.ui.web.elsewhere", "Change these in the desktop app or on your phone."), "notify-elsewhere"),
     );
 
     if (snap) {
       const live = mkEl("div", "bp-notify-live", undefined, "notify-active-summary");
       const activeKind = snap.active_sessions.find((s) => s.active)?.kind ?? snap.active_sessions[0]?.kind ?? "desktop";
       const kindWord = activeKind === "web" ? t("push.ui.kind.web", "web") : t("push.ui.kind.desktop", "desktop");
-      const preset = TIMEOUT_PRESETS.find((p) => p.value === timeoutVal);
-      const timeoutLabel = preset ? t(preset.labelKey, preset.labelFallback) : `${timeoutVal}s`;
       const parts: string[] = [];
-      if (snap.any_active && timeoutVal !== "0") {
-        parts.push(t("push.ui.active.now", "Active in the {kind}: holding {timeout}", { kind: kindWord, timeout: timeoutLabel }));
+      if (snap.any_active && delay > 0) {
+        parts.push(t("push.ui.active.now", "Active in the {kind}: holding {timeout}", { kind: kindWord, timeout: delayText }));
       }
       if (snap.deferred_count > 0) {
         if (snap.next_deferred_in_s != null && snap.next_deferred_in_s > 0) {
@@ -1739,14 +1700,7 @@ export class SettingsModal {
         badges.append(platBadge, envBadge);
         nameWrap.append(nameEl, badges);
 
-        const muteBtn = mkBtn("bp-btn bp-notify-mute-btn");
-        muteBtn.textContent = dev.mute
-          ? t("push.ui.device.unmute.btn", "Unmute")
-          : t("push.ui.device.mute.btn", "Mute");
-        muteBtn.addEventListener("click", () => {
-          void this.actNotify("notify-mute", `${dev.handle}=${dev.mute ? "off" : "on"}`);
-        });
-        top.append(nameWrap, muteBtn);
+        top.append(nameWrap);
         card.append(top);
 
         const meta = mkEl("div", "bp-notify-device-meta");
@@ -1853,6 +1807,7 @@ export class SettingsModal {
     }));
     this.applyRowHighlight(tzRow, "notifications-timezone");
     frag.append(tzRow);
+    if (this.tzError) frag.append(mkEl("div", "bp-notify-banner bad", this.tzError, "notify-tz-error"));
   }
 
   private bloodTimer?: ReturnType<typeof setTimeout>;
@@ -1955,6 +1910,7 @@ export class SettingsModal {
         else if (key === "quota.stop.weekly_pct") this.hubLimits.quotaWeekly = value;
       }
       this.limitsError = "";
+      if (key === "person.tz") this.tzError = "";
       return true;
     } catch (e) {
       const msg = e instanceof Error && e.message ? e.message : "Could not save setting.";
@@ -1962,6 +1918,7 @@ export class SettingsModal {
       else if (key === "task.budget.default_usd") this.budgetError = msg;
       else if (key === "quota.stop.five_hour_pct") this.q5hError = msg;
       else if (key === "quota.stop.weekly_pct") this.qwkError = msg;
+      else if (key === "person.tz") this.tzError = msg;
       return false;
     }
   }
