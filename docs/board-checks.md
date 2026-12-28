@@ -12,8 +12,8 @@ board file itself, at every run, so they follow the board as it is saved. The fi
 | `return` | a differential pair with no ground or supply plane on the layer next to it, or crossing from one plane to another | 3 mm in all; any split |
 | `stitch` | a pair's via that changes ground plane with no ground via or through pad beside it | 3 mm |
 | `skew` | the two sides of a pair differing in length between the same two parts | 3.8 mm (USB 2.0) |
-| `drop` | a part left with too little of its supply's voltage by the copper on the way | 3 % of the supply (100 mV when its voltage is not known) |
-| `heat` | a track or via that its current warms too much | 20 °C above the board round it |
+| `drop` | a part left with too little of its supply's voltage by the copper on the way there and back through ground | 3 % of the supply (100 mV when its voltage is not known) |
+| `heat` | a track or via, of a supply or of ground, that its current warms too much | 20 °C above the board round it |
 
 The first four need no input. A board file does not say what a part draws, so `drop` and `heat` wait for currents: until there are some,
 one note says which supplies could be checked, and which of them need a `source` line too. An agent can fill them in from the datasheets. With them, a note lists the voltage each
@@ -30,6 +30,7 @@ comment, and nets may be named without their sheet (`+3V3` for `/Power/+3V3`) wh
 ```text
 load U3 +3V3 250          # U3 draws up to 250 mA from +3V3
 source +3V3 U1.2          # where +3V3 is fed
+source +5V J1.1 J1.3      # the same, and the pad its current goes back to ground at
 voltage VBUS 5            # a supply's voltage, when its name does not say it (+3V3 and VDD_1V8 do)
 limit decap 4             # decap, return, stitch or skew, in mm
 limit drop 2              # percent of the supply's voltage
@@ -40,6 +41,11 @@ auto off decap U7         # not this part (or net); without a name, not this che
 All the loads of a supply are drawn at once, each evenly through its pins. Without a `source` line a supply is taken to be fed by its power
 output pins, else by a converter's coil, else by its only connector; when that does not single out one, the list asks for the line.
 
+The current goes back through ground to the ground pins of the part that feeds the supply (for a coil, of the part that drives it), or to
+the pad the `source` line names. All supplies that share a ground net are solved together there, so one part's current lifts its
+neighbours' ground too, and the voltage reported is what is left between a part's supply and ground pins. When the way back is not known,
+for a whole supply or for some parts, the list says so and their figure counts the supply side only.
+
 The same file holds the hand-written rules of the proved checks (`moat`, `creep`, `loop`, ...), which stay errors in a list of their own,
 "Proved invariants": `formal/lean-eda/README.md` and `extract.rs` have them.
 
@@ -49,8 +55,9 @@ The same file holds the hand-written rules of the proved checks (`moat`, `creep`
 - Voltages come from solving the supply's copper as a network of resistors: tracks and via barrels by their size, zones as a grid (up to
   80,000 squares a net, 0.1 mm at the finest). Copper is at 45 °C and as thick as the board's stackup says (35 µm without one); via walls
   are 20 µm. Held against a separate program that draws all the copper on a fine grid, three real boards agree to 1 %, 5 % and 10 %,
-  erring to too much lost. Tracks whose copper overlaps count as joined, though their middle lines do not meet.
-- The ground's own drop is not included: a part whose ground is a thin track has less than the list says.
+  erring to too much lost. A ground net's part of the figure is coarser, as its planes are larger: on three boards it was within 2 mV,
+  too much on one and up to 0.5 mV too little on another. Tracks whose copper overlaps count as joined, though their middle lines do not meet.
+- A ground current leaves a part by its ground supply pins, evenly. Current through mounting holes, shields or a cable's screen is not looked at.
 - Heating is IPC-2221's for a long track by itself, inner tracks and vias at half an outer track's current. A very short narrow piece runs
   cooler than that, a track beside other warm ones hotter. The heating of zones is not looked at.
 - The return path is looked at every 0.1 mm along the middle of the track.

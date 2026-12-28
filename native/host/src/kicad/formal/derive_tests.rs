@@ -241,6 +241,46 @@ fn pad_at(r: &str, x: f64, y: f64) -> String { part(r, x, y, &[("1", 0.0, 0.0, "
     for w in ["load U9", "no net +5V", "line 3", "line 4", "line 5", "line 6", "voltage +9V"] { assert!(d.contains(w), "{w}: {d}") }
 }
 
+/// What the ground takes on the way back is lost to the part too. A regulator's ground carries only what does not end in it.
+#[test] fn the_way_back_through_ground_counts() {
+    // connector, regulator and load in a row, 20 mm apart: wide supply tracks above, one 0.25 mm ground track under them (43 mΩ a piece)
+    let row = part("J1", 0.0, 0.0, &[("1", 0.0, 0.0, "+5V", "passive"), ("2", 0.0, 5.0, "GND", "passive"), ("MP", 40.0, 9.0, "GND", "passive")])
+        + &part("U1", 20.0, 0.0, &[("1", 0.0, 0.0, "+5V", "power_in"), ("2", 0.0, 5.0, "GND", "power_in"), ("3", 2.0, 0.0, "+3V3", "power_out")])
+        + &part("U2", 40.0, 0.0, &[("1", 0.0, 0.0, "+3V3", "power_in"), ("2", 0.0, 5.0, "GND", "power_in"), ("3", 0.0, 9.0, "GND", "input")])
+        + &track("+5V", "F.Cu", 4.0, &[(0.0, 0.0), (20.0, 0.0)]) + &track("+3V3", "F.Cu", 4.0, &[(22.0, 0.0), (40.0, 0.0)]) + &track("GND", "F.Cu", 0.25, &[(0.0, 5.0), (40.0, 5.0)]) + &track("GND", "F.Cu", 0.25, &[(40.0, 5.0), (40.0, 9.0)]);
+    let b = board(FOUR, &row);
+    let said = |text: &str| { let r = check(&b, &format!("limit heat 999\nlimit drop 90\n{text}")); r.findings.iter().find(|f| f.rule == "supply-result").unwrap().detail.clone() };
+    // U2's current ends at U1, U1's own at the connector: 42 mV each, as each crosses one piece
+    let d = said("load U1 +5V 1000\nload U2 +3V3 1000");
+    assert!(d.contains("U1 4.955 V (-45 mV, 42 in GND)") && d.contains("U2 3.255 V (-45 mV, 42 in GND)"), "{d}");
+    // said to end at the connector instead, it crosses both pieces
+    let d = said("source +3V3 U1.3 J1.2\nload U2 +3V3 1000"); assert!(d.contains("U2 3.21") && d.contains(", 85 in GND"), "{d}");
+    // too much of it in the ground: the advice is about the ground; so is the heat
+    let r = check(&b, "load U2 +3V3 1000\nlimit drop 1"); let f = r.findings.iter().find(|f| f.rule == "supply-drop").unwrap();
+    assert!(f.detail.contains("on the way back, in GND") && f.fix.starts_with("Give U2 a wider way back to GND"), "{f:?}");
+    let r = check(&b, "load U2 +3V3 2500"); let f = r.findings.iter().find(|f| f.rule == "supply-heat").unwrap();
+    assert!(f.title.starts_with("GND: ") && f.detail.contains("0.25 mm track on F.Cu") && f.detail.contains("carries 2.50 A") && f.detail.contains("Coming back at once: +3V3 2.50 A"), "{f:?}");
+    assert!(!rules(&check(&b, "load U2 +3V3 2500\nauto off heat GND")).contains(&"supply-heat"));
+}
+#[test] fn a_way_back_that_is_not_known_is_said() {
+    let feed = |r: &str| part(r, 0.0, 0.0, &[("1", 0.0, 0.0, "VCC", "passive")]);
+    let u = part("U1", 20.0, 0.0, &[("1", 0.0, 0.0, "VCC", "power_in"), ("2", 0.0, 5.0, "GND", "power_in")]);
+    let j = part("J2", 20.0, 8.0, &[("1", 0.0, 0.0, "VCC", "passive"), ("MP", 0.0, 5.0, "GND", "passive")]);
+    let gnd = part("J1", 0.0, 5.0, &[("2", 0.0, 0.0, "GND", "passive")]);
+    let b = board(TWO, &(feed("F1") + &gnd + &u + &j + &track("VCC", "F.Cu", 1.0, &[(0.0, 0.0), (20.0, 0.0), (20.0, 8.0)]) + &track("GND", "B.Cu", 1.0, &[(0.0, 5.0), (20.0, 5.0)]) + &via("GND", 0.0, 5.0) + &via("GND", 20.0, 5.0)));
+    let said = |text: &str| check(&b, &format!("limit heat 999\n{text}")).findings.iter().map(|f| f.detail.clone()).collect::<Vec<_>>().join(" / ");
+    let d = said("source VCC F1.1\nload U1 VCC 500"); assert!(d.contains("not counted: say where it ends with `source VCC F1.1 REF.PAD`"), "{d}");
+    let d = said("source VCC F1.1 J1.2\nload U1 VCC 500\nload J2 VCC 500"); assert!(d.contains("U1 -17 mV, 7 in GND") && d.contains("the way back is not known for J2"), "{d}");
+    let d = said("source VCC F1.1 J9.2\nload U1 VCC 500"); assert!(d.contains("no pad J9.2"), "{d}");
+}
+/// A converter's coil has no ground: its current goes back to the part that drives it.
+#[test] fn a_coils_way_back_is_its_converters() {
+    let b = board(TWO, &(part("U1", 0.0, 0.0, &[("1", 0.0, 0.0, "SW", "output"), ("2", 0.0, 5.0, "GND", "power_in"), ("3", 0.0, 8.0, "GND", "input")]) + &part("L1", 5.0, 0.0, &[("1", 0.0, 0.0, "SW", "passive"), ("2", 2.0, 0.0, "+5V", "passive")])
+        + &part("U2", 20.0, 0.0, &[("1", 0.0, 0.0, "+5V", "power_in"), ("2", 0.0, 5.0, "GND", "power_in")]) + &track("SW", "F.Cu", 1.0, &[(0.0, 0.0), (5.0, 0.0)]) + &track("+5V", "F.Cu", 4.0, &[(7.0, 0.0), (20.0, 0.0)]) + &track("GND", "F.Cu", 0.25, &[(0.0, 5.0), (20.0, 5.0)])));
+    let r = check(&b, "load U2 +5V 1000\nlimit heat 999"); let d = &r.findings.iter().find(|f| f.rule == "supply-result").unwrap().detail;
+    assert!(d.contains("+5V from L1.2 (taken to be its source): U2 4.95") && d.contains("42 in GND"), "{d}");
+}
+
 /// A part that makes a supply and uses it draws through its other pins.
 #[test] fn a_part_may_feed_itself() {
     let b = board(TWO, &(part("U1", 0.0, 0.0, &[("1", 0.0, 0.0, "+1V8", "power_out"), ("2", 20.0, 0.0, "+1V8", "power_in")]) + &track("+1V8", "F.Cu", 0.25, &[(0.0, 0.0), (20.0, 0.0)])));
