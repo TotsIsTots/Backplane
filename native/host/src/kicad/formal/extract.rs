@@ -61,6 +61,12 @@ pub struct Pcb {
     /// each copper layer's thickness and how deep it lies, from the board's stackup (1 oz, evenly spaced, without one)
     pub copper: Vec<Z>,
     pub depth: Vec<Z>,
+    /// the relative permittivity of the laminate between each copper layer and the next (4.5 where the stackup says none)
+    pub er: Vec<f64>,
+    /// the solder mask above and below: thickness (mm) and permittivity
+    pub mask: [(f64, f64); 2],
+    /// the board file has a stackup with every copper layer
+    pub stacked: bool,
     /// zones of a net that hold no filled copper in the file
     pub unfilled: usize,
     /// what a track, via, pad or fill id points at, for messages: (kind, text)
@@ -126,7 +132,7 @@ pub fn pcb(bytes: &[u8]) -> Option<Pcb> {
     let mut b = Pcb { nets: vec![String::new()], thickness: 1_600_000, ..Default::default() };
     let mut table: HashMap<String, String> = HashMap::new();
     let mut edge_lines: Vec<(Pt, Pt)> = vec![];
-    let mut stackup: Vec<(String, Z)> = vec![];
+    let mut stackup: Vec<Ply> = vec![];
     let (mut tid, mut vid, mut fid) = (0usize, 0usize, 0usize);
     for f in &forms {
         let x = sexpr::parse(f);
@@ -143,7 +149,10 @@ pub fn pcb(bytes: &[u8]) -> Option<Pcb> {
                 b.layers = cu.into_iter().map(|l| l.1).collect();
             }
             // the plies, top to bottom, each with its thickness (a dielectric may be of several sheets)
-            "setup" => stackup = x.get("stackup").all("layer").map(|l| (l.arg(0).to_string(), l.all("thickness").map(|t| nmf(t, 0)).sum())).collect(),
+            "setup" => stackup = x.get("stackup").all("layer").map(|l| {
+                let ers: Vec<f64> = l.all("epsilon_r").filter_map(|e| e.arg(0).parse().ok()).filter(|e: &f64| (1.0..=100.0).contains(e)).collect();
+                Ply { name: l.arg(0).to_string(), sheets: l.all("thickness").enumerate().map(|(i, t)| (nmf(t, 0), ers.get(i).or(ers.last()).copied())).collect() }
+            }).collect(),
             "net" => { table.insert(x.arg(0).to_string(), x.arg(1).to_string()); }
             "segment" | "arc" => {
                 let net = b.net_id(&net_name(&x, &table));
@@ -192,12 +201,29 @@ pub fn pcb(bytes: &[u8]) -> Option<Pcb> {
     b.copper = vec![OUNCE; n];
     b.depth = (0..n).map(|i| b.thickness * i as Z / (n as Z - 1).max(1)).collect();
     let mut z = 0;
-    let plies: Vec<(usize, Z, Z)> = stackup.iter().filter_map(|(name, t)| { z += t; b.layer(name).map(|l| (l, *t, z)) }).collect();
+    let plies: Vec<(usize, Z, Z)> = stackup.iter().filter_map(|p| { let t = p.sheets.iter().map(|s| s.0).sum::<Z>(); z += t; b.layer(&p.name).map(|l| (l, t, z)) }).collect();
     // (a stackup that does not have every copper layer is of another board)
-    if plies.len() == n { for (l, t, z) in plies { if t > 0 { b.copper[l] = t } b.depth[l] = z } }
+    b.stacked = plies.len() == n;
+    if b.stacked { for (l, t, z) in plies { if t > 0 { b.copper[l] = t } b.depth[l] = z } }
+    b.er = vec![LAMINATE; n - 1];
+    b.mask = [MASK; 2];
+    if b.stacked {
+        // the sheets between two copper layers are capacitors in series
+        let (mut l, mut h, mut inv) = (0usize, 0.0, 0.0);
+        for p in &stackup {
+            if let Some(k) = b.layer(&p.name) { if k > 0 && k <= n - 1 && h > 0.0 { b.er[k - 1] = h / inv } (l, h, inv) = (k + 1, 0.0, 0.0); continue }
+            let side = usize::from(l == n);
+            for (t, er) in &p.sheets { let t = *t as f64 / 1e6; if p.name.ends_with(".Mask") { b.mask[side] = (t, er.unwrap_or(MASK.1)) } else if t > 0.0 { h += t; inv += t / er.unwrap_or(LAMINATE) } }
+        }
+    }
     Some(b)
 }
 
+/// One layer of a stackup: its name, and its sheets' thickness and permittivity.
+struct Ply { name: String, sheets: Vec<(Z, Option<f64>)> }
+/// FR-4's permittivity and a solder mask's (mm, permittivity), as KiCad takes them.
+const LAMINATE: f64 = 4.5;
+const MASK: (f64, f64) = (0.01, 3.3);
 /// 1 oz copper.
 const OUNCE: Z = 35_000;
 

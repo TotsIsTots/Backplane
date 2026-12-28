@@ -3,25 +3,27 @@ use super::derive::{self, check, is_ground, Report, Settings};
 use super::extract;
 use super::supply::Copper;
 
-fn board(layers: &str, body: &str) -> extract::Pcb {
+pub(super) fn board(layers: &str, body: &str) -> extract::Pcb {
     let text = format!("(kicad_pcb (version 20241229) (generator \"pcbnew\") (general (thickness 1.6)) (layers {layers}) (net 0 \"\")\n{body}\n)");
     extract::pcb(text.as_bytes()).expect("a board")
 }
-const TWO: &str = r#"(0 "F.Cu" signal) (2 "B.Cu" signal)"#;
-const FOUR: &str = r#"(0 "F.Cu" signal) (4 "In1.Cu" signal) (6 "In2.Cu" signal) (2 "B.Cu" signal)"#;
+pub(super) const TWO: &str = r#"(0 "F.Cu" signal) (2 "B.Cu" signal)"#;
+pub(super) const FOUR: &str = r#"(0 "F.Cu" signal) (4 "In1.Cu" signal) (6 "In2.Cu" signal) (2 "B.Cu" signal)"#;
 
 /// A part at a place: its pads as (number, x, y, net, pin type), on the front.
-fn part(r: &str, x: f64, y: f64, pads: &[(&str, f64, f64, &str, &str)]) -> String {
+pub(super) fn part(r: &str, x: f64, y: f64, pads: &[(&str, f64, f64, &str, &str)]) -> String {
     let ps: String = pads.iter().map(|(n, px, py, net, ty)| format!("(pad \"{n}\" smd rect (at {px} {py}) (size 0.4 0.4) (layers \"F.Cu\" \"F.Mask\") (net \"{net}\") (pintype \"{ty}\"))")).collect();
     format!("(footprint \"x\" (layer \"F.Cu\") (at {x} {y}) (property \"Reference\" \"{r}\" (at 0 0)) {ps})\n")
 }
-fn track(net: &str, layer: &str, w: f64, ps: &[(f64, f64)]) -> String {
+pub(super) fn track(net: &str, layer: &str, w: f64, ps: &[(f64, f64)]) -> String {
     ps.windows(2).map(|p| format!("(segment (start {} {}) (end {} {}) (width {w}) (layer \"{layer}\") (net \"{net}\"))\n", p[0].0, p[0].1, p[1].0, p[1].1)).collect()
 }
 fn via(net: &str, x: f64, y: f64) -> String { format!("(via (at {x} {y}) (size 0.6) (drill 0.3) (layers \"F.Cu\" \"B.Cu\") (net \"{net}\"))\n") }
-fn zone(net: &str, layer: &str, x0: f64, y0: f64, x1: f64, y1: f64) -> String {
+pub(super) fn zone(net: &str, layer: &str, x0: f64, y0: f64, x1: f64, y1: f64) -> String {
     format!("(zone (net \"{net}\") (layer \"{layer}\") (filled_polygon (layer \"{layer}\") (pts (xy {x0} {y0}) (xy {x1} {y0}) (xy {x1} {y1}) (xy {x0} {y1}))))\n")
 }
+/// The checks of a pair but its impedance, which has its own tests.
+fn shape(b: &extract::Pcb, text: &str) -> Report { check(b, &format!("auto off impedance\n{text}")) }
 fn rules(r: &Report) -> Vec<&str> { r.findings.iter().map(|f| f.rule.as_str()).collect() }
 
 /// U1's supply pin at (10, 10), a capacitor `gap` mm along a track to its right.
@@ -110,37 +112,37 @@ fn supplied(gap: f64) -> String {
 }
 
 /// A USB pair from J1 to U1, 30 mm along y = 10 on the front, with `under` below it.
-fn pair(under: &str, extra: f64) -> String {
+pub(super) fn pair(under: &str, extra: f64) -> String {
     part("J1", 0.0, 10.0, &[("1", 0.0, 0.0, "USB_D+", "passive"), ("2", 0.0, 0.6, "USB_D-", "passive")]) + &part("U1", 30.0, 10.0, &[("1", 0.0, 0.0, "USB_D+", "bidirectional"), ("2", 0.0, 0.6, "USB_D-", "bidirectional")])
         + &track("USB_D+", "F.Cu", 0.2, &[(0.0, 10.0), (15.0, 10.0), (30.0, 10.0)]) + &if extra > 0.0 { track("USB_D-", "F.Cu", 0.2, &[(0.0, 10.6), (15.0, 10.6), (15.0, 10.6 + extra), (15.4, 10.6 + extra), (15.4, 10.6), (30.0, 10.6)]) } else { track("USB_D-", "F.Cu", 0.2, &[(0.0, 10.6), (30.0, 10.6)]) }
         + under
 }
 #[test] fn a_pair_needs_a_plane_that_runs_on() {
     let whole = zone("GND", "B.Cu", -5.0, 0.0, 35.0, 30.0);
-    let r = check(&board(TWO, &pair(&whole, 0.0)), "");
+    let r = shape(&board(TWO, &pair(&whole, 0.0)), "");
     assert!(r.findings.is_empty(), "{:?}", r.findings); assert_eq!(r.checked.pairs, 1);
     // a slot of 6 mm under the pair
     let gap = zone("GND", "B.Cu", -5.0, 0.0, 12.0, 30.0) + &zone("GND", "B.Cu", 18.0, 0.0, 35.0, 30.0);
-    let r = check(&board(TWO, &pair(&gap, 0.0)), "");
+    let r = shape(&board(TWO, &pair(&gap, 0.0)), "");
     assert_eq!(rules(&r), ["return-path"]);
     // the pair is reported whole, once: the longer side's stretch (one piece of D-, two of D+ on either side of x = 15)
     assert!(r.findings[0].detail.contains(" runs 6.0 mm") || r.findings[0].detail.contains(" runs 6.1 mm"), "{}", r.findings[0].detail);
     // a hair's gap between two supplies' planes is short, and still the end of the plane
     let split = zone("GND", "B.Cu", -5.0, 0.0, 9.0, 30.0) + &zone("+5V", "B.Cu", 9.3, 0.0, 35.0, 30.0);
-    let r = check(&board(TWO, &pair(&split, 0.0)), "");
+    let r = shape(&board(TWO, &pair(&split, 0.0)), "");
     assert_eq!(rules(&r), ["return-path"]); assert!(r.findings[0].title.ends_with("crosses a split in its plane") && (r.findings[0].anchors[0].x - 9.3).abs() < 0.2);
     // the plane two layers down is not next to the track
-    assert_eq!(rules(&check(&board(FOUR, &pair(&zone("GND", "In2.Cu", -5.0, 0.0, 35.0, 30.0), 0.0)), "")), ["return-path"]);
+    assert_eq!(rules(&shape(&board(FOUR, &pair(&zone("GND", "In2.Cu", -5.0, 0.0, 35.0, 30.0), 0.0)), "")), ["return-path"]);
 }
 
 #[test] fn a_pairs_sides_are_compared_between_its_two_ends() {
     let g = zone("GND", "B.Cu", -5.0, 0.0, 35.0, 30.0);
-    let r = check(&board(TWO, &pair(&g, 3.0)), "");
+    let r = shape(&board(TWO, &pair(&g, 3.0)), "");
     assert_eq!(rules(&r), ["skew"]); assert!(r.findings[0].detail.contains("6.0 mm apart"), "{}", r.findings[0].detail);
-    assert!(check(&board(TWO, &pair(&g, 3.0)), "limit skew 7").findings.is_empty());
-    assert!(check(&board(TWO, &pair(&g, 3.0)), "auto off skew USB_D-").findings.is_empty());
+    assert!(shape(&board(TWO, &pair(&g, 3.0)), "limit skew 7").findings.is_empty());
+    assert!(shape(&board(TWO, &pair(&g, 3.0)), "auto off skew USB_D-").findings.is_empty());
     // a stub off one side is copper, not length
-    assert!(check(&board(TWO, &(pair(&g, 0.0) + &track("USB_D+", "F.Cu", 0.2, &[(15.0, 10.0), (15.0, 2.0)]))), "").findings.is_empty());
+    assert!(shape(&board(TWO, &(pair(&g, 0.0) + &track("USB_D+", "F.Cu", 0.2, &[(15.0, 10.0), (15.0, 2.0)]))), "").findings.is_empty());
 }
 
 #[test] fn a_pair_that_changes_plane_wants_a_ground_via() {
@@ -148,10 +150,10 @@ fn pair(under: &str, extra: f64) -> String {
         + &track("TX_P", "F.Cu", 0.2, &[(0.0, 10.0), (10.0, 10.0)]) + &track("TX_P", "B.Cu", 0.2, &[(10.0, 10.0), (20.0, 10.0)]) + &via("TX_P", 10.0, 10.0)
         + &track("TX_N", "F.Cu", 0.2, &[(0.0, 11.0), (10.0, 11.0)]) + &track("TX_N", "B.Cu", 0.2, &[(10.0, 11.0), (20.0, 11.0)]) + &via("TX_N", 10.0, 11.0)
         + &zone("GND", "In1.Cu", -5.0, 0.0, 35.0, 30.0) + &zone("GND", "In2.Cu", -5.0, 0.0, 35.0, 30.0) + more;
-    let r = check(&board(FOUR, &body("")), "");
+    let r = shape(&board(FOUR, &body("")), "");
     assert_eq!(rules(&r), ["stitching"]); assert!(r.findings[0].detail.starts_with("2 vias"));
-    assert!(check(&board(FOUR, &body(&via("GND", 11.0, 10.5))), "").findings.is_empty());
-    assert_eq!(rules(&check(&board(FOUR, &body(&via("GND", 15.0, 10.5))), "")), ["stitching"]);
+    assert!(shape(&board(FOUR, &body(&via("GND", 11.0, 10.5))), "").findings.is_empty());
+    assert_eq!(rules(&shape(&board(FOUR, &body(&via("GND", 15.0, 10.5))), "")), ["stitching"]);
 }
 
 /// The copper's own numbers, by hand: 1.89e-5 Ω·mm at 45 °C, 35 µm thick.

@@ -12,10 +12,13 @@ board file itself, at every run, so they follow the board as it is saved. The fi
 | `return` | a differential pair with no ground or supply plane on the layer next to it, or crossing from one plane to another | 3 mm in all; any split |
 | `stitch` | a pair's via that changes ground plane with no ground via or through pad beside it | 3 mm |
 | `skew` | the two sides of a pair differing in length between the same two parts | 3.8 mm (USB 2.0) |
+| `impedance` | a fast pair whose tracks do not have the impedance its interface wants, for more than 10 mm | 15 % either way |
 | `drop` | a part left with too little of its supply's voltage by the copper on the way there and back through ground | 3 % of the supply (100 mV when its voltage is not known) |
 | `heat` | a track or via, of a supply or of ground, that its current warms too much | 20 °C above the board round it |
 
-The first four need no input. A board file does not say what a part draws, so `drop` and `heat` wait for currents: until there are some,
+The first five need no input. A pair's impedance is wanted by its name: USB 90 Ω, PCI Express 85 Ω, HDMI, Ethernet, LVDS, MIPI and SATA
+100 Ω; of others the figure is given in a note, without a judgement, and an `impedance` line says what it should be. The warning names the
+track width that would be right. A board file does not say what a part draws, so `drop` and `heat` wait for currents: until there are some,
 one note says which supplies could be checked, and which of them need a `source` line too. An agent can fill them in from the datasheets. With them, a note lists the voltage each
 part is left with and the warmest copper of each supply, also when all is well.
 
@@ -32,9 +35,11 @@ load U3 +3V3 250          # U3 draws up to 250 mA from +3V3
 source +3V3 U1.2          # where +3V3 is fed
 source +5V J1.1 J1.3      # the same, and the pad its current goes back to ground at
 voltage VBUS 5            # a supply's voltage, when its name does not say it (+3V3 and VDD_1V8 do)
+impedance CLK_P 100       # ohms across the pair; for a net that is no pair (an antenna's), to the planes
 limit decap 4             # decap, return, stitch or skew, in mm
 limit drop 2              # percent of the supply's voltage
 limit heat 10             # °C
+limit impedance 10        # percent, either way
 auto off decap U7         # not this part (or net); without a name, not this check; `auto off` alone, none
 ```
 
@@ -58,6 +63,13 @@ The same file holds the hand-written rules of the proved checks (`moat`, `creep`
   erring to too much lost. A ground net's part of the figure is coarser, as its planes are larger: on three boards it was within 2 mV,
   too much on one and up to 0.5 mV too little on another. Tracks whose copper overlaps count as joined, though their middle lines do not meet.
 - A ground current leaves a part by its ground supply pins, evenly. Current through mounting holes, shields or a cable's screen is not looked at.
+- Impedance comes from the electric field in a cut across the tracks every 0.5 mm, with what the board has there: planes and their gaps,
+  ground poured beside the tracks, the stackup's laminate and the solder mask (`impedance.rs`). It is within 2 % of the exact solutions
+  for thin tracks, and within 3 % of a separate program on cuts of two real boards. It is worked out from the board file's stackup, so
+  it is as right as that is: a board of more than two layers without one is not checked, and one with equally thick laminate throughout
+  is pointed out, as few fabs make it. A fab's own spread (usually 10 %) comes on top, and its calculator is the reference for an order.
+- A pair whose sides are far apart, or on different layers, counts as two tracks of their own. Other signals' copper nearby, and what
+  vias and connectors do, are left out. How fast a signal really is a board does not say: USB at 12 Mbit/s does not mind.
 - Heating is IPC-2221's for a long track by itself, inner tracks and vias at half an outer track's current. A very short narrow piece runs
   cooler than that, a track beside other warm ones hotter. The heating of zones is not looked at.
 - The return path is looked at every 0.1 mm along the middle of the track.
