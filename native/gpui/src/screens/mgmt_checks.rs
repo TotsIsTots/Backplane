@@ -16,6 +16,8 @@ pub const MORE_TAG: u64 = 0x6368_6b32;
 pub const FIX_TAG: u64 = 0x6368_6b33;
 /// The answer that finds the group of a finding a KiCad marker click named (`review.clicked.<digest>`).
 pub const WANT_TAG: u64 = 0x6368_6b34;
+/// The answer with the picked row's finding whole: what the row has no room for.
+pub const PICK_TAG: u64 = 0x6368_6b35;
 
 #[derive(Default)]
 pub struct Ui {
@@ -28,6 +30,9 @@ pub struct Ui {
     /// "" every source, else one ("drc", "erc", or another's id: the design review's "fab", "bom"...)
     pub src: String,
     pub sel: Option<String>,
+    /// the row whose finding was asked for whole, and the hub's answer
+    pub picked: Option<String>,
+    pub whole: Option<Value>,
     /// the hub's answer to the search now shown (severity and words, as asked) and the rows of groups opened past their first rows
     pub found: Option<(String, String, Vec<Value>)>,
     pub asked: Option<(String, String)>,
@@ -62,6 +67,12 @@ pub fn rule_label(r: &str) -> String { let t = r.replace('_', " "); let mut c = 
 pub fn group_key(g: &Value) -> String { format!("{}:{}:{}", s(g, "source"), s(g, "rule"), g["excluded"] == true) }
 /// The colour name of a severity's mark.
 pub fn tone(sev: &str) -> &'static str { match sev { "error" => "bad", "warning" => "warn", "info" => "dim", _ => "faint" } }
+/// The words under the list for the picked finding, each with its colour: its title whole (a row cuts it), what was found, what to do.
+pub fn whole(f: &Value) -> Vec<(String, &'static str)> {
+    let mut v = vec![(s(f, "title").to_string(), "text")];
+    for (k, col) in [("detail", "dim"), ("fix", "faint")] { let t = s(f, k); if !t.is_empty() && t != s(f, "title") { v.push((t.to_string(), col)) } }
+    v
+}
 /// Whether the hub must be asked (a search): a severity or words are set.
 pub fn searching(sev: &str, q: &str) -> bool { !sev.is_empty() || !q.trim().is_empty() }
 /// The rows shown, in order: the search's when searching, else each group's (its published rows, all of them once opened and fetched).
@@ -271,12 +282,19 @@ fn open_group(app: &mut Backplane, g: &Value, cx: &mut Context<Backplane>) {
 
 /// The hub's answers to this panel's asks (main.rs routes them here first).
 pub fn answered(app: &mut Backplane, id: u64, reply: &Value, cx: &mut Context<Backplane>) -> bool {
-    if ![LIST_TAG, MORE_TAG, FIX_TAG, WANT_TAG].contains(&id) { return false }
+    if ![LIST_TAG, MORE_TAG, FIX_TAG, WANT_TAG, PICK_TAG].contains(&id) { return false }
     let r = if reply["result"].is_object() { &reply["result"] } else { reply };
     if reply["ok"] == false { app.screens.mgmt.error = crate::hub::rpc_error(reply); cx.notify(); return true }
     let rows = r["findings"].as_array().cloned().unwrap_or_default();
     match id {
         LIST_TAG => app.screens.mgmt.checks.with(|u| if let Some((a, b)) = u.asked.clone() { u.found = Some((a, b, rows)) }),
+        // an answer for a row no longer picked is dropped; None: gone (the checks ran again)
+        PICK_TAG => app.screens.mgmt.checks.with(|u| {
+            u.whole = rows.into_iter().find(|f| Some(s(f, "id")) == u.sel.as_deref());
+            // its words take room from the list: the row stays in view (a row still in view does not move)
+            let at = u.whole.as_ref().and_then(|w| u.items.iter().position(|i| matches!(i, Item::Row(f) if s(f, "id") == s(w, "id"))));
+            if let (Some(ix), Some(h)) = (at, &u.scroll) { h.scroll_to_item(ix, ScrollStrategy::Center) }
+        }),
         // the wanted finding's group: opened (its rows fetched), so the row is there to select
         WANT_TAG => {
             let want = app.screens.mgmt.checks.with(|u| u.want.as_ref().map(|w| w.0.clone())).unwrap_or_default();
@@ -301,11 +319,16 @@ pub fn answered(app: &mut Backplane, id: u64, reply: &Value, cx: &mut Context<Ba
     app.ui_epoch += 1; cx.notify(); true
 }
 
+/// When each check last answered: the board checks and the review land after DRC does, so theirs count too.
+pub fn stamp(d: &Value) -> String {
+    let others: Vec<String> = d["sources"].as_object().into_iter().flatten().map(|(k, v)| format!("{k} {}", v["at"])).collect();
+    format!("{}/{}/{}", d["drc"]["at"], d["erc"]["at"], others.join(","))
+}
 /// A new result from the hub: what was fetched for it is old.
 fn sync(state: &State, d: &Value) {
-    let stamp = format!("{}/{}", d["drc"]["at"], d["erc"]["at"]);
+    let stamp = stamp(d);
     state.with(|u| {
-        if u.stamp != stamp { u.stamp = stamp; u.more.clear(); u.found = None; u.asked = None; }
+        if u.stamp != stamp { u.stamp = stamp; u.more.clear(); u.found = None; u.asked = None; u.picked = None; }
     });
 }
 
@@ -381,6 +404,15 @@ pub fn body(app: &mut Backplane, d: &Value, light: bool, cx: &mut Context<Backpl
             let _ = app.tx.try_send(Command::Ask("kicad.checks.list".into(), json!({"project": project(app), "source": src, "rows": true, "limit": 2000}), WANT_TAG));
         }
     }
+    let sel = app.screens.mgmt.checks.with(|u| u.sel.clone());
+    if sel != app.screens.mgmt.checks.with(|u| u.picked.clone()) {
+        app.screens.mgmt.checks.with(|u| u.picked = sel.clone());
+        if let Some(id) = &sel { let _ = app.tx.try_send(Command::Ask("kicad.checks.list".into(), json!({"project": project(app), "id": id, "source": id.split(':').next()}), PICK_TAG)); }
+    }
+    let picked = app.screens.mgmt.checks.with(|u| u.whole.clone()).filter(|f| Some(s(f, "id")) == sel.as_deref()).map(|f| {
+        div().id("checks-whole").flex_shrink_0().max_h(relative(0.5)).overflow_y_scroll().flex().flex_col().gap_1().px_2().py(px(6.)).border_t_1().border_color(c("rule")).bg(c("panel")).text_size(crate::scale::tpx(12.))
+            .children(whole(&f).into_iter().map(|(t, col)| div().w_full().min_w_0().text_color(c(col)).child(t)))
+    });
     app.screens.mgmt.checks.with(|u| { u.items = its.clone(); u.light = light; u.sources = d["sources"].clone(); });
     let list = uniform_list("checks-rows", n, cx.processor(|this, range: std::ops::Range<usize>, _w, cx| range.map(|i| item_el(this, i, cx)).collect::<Vec<_>>()))
         .track_scroll(scroll.clone()).flex_1().min_h_0().text_size(crate::scale::tpx(12.));
@@ -407,7 +439,7 @@ pub fn body(app: &mut Backplane, d: &Value, light: bool, cx: &mut Context<Backpl
             if let Some(ix) = this.screens.mgmt.checks.with(|u| u.items.iter().position(|i| matches!(i, Item::Row(f) if s(f, "id") == id))) { scroll.scroll_to_item(ix, ScrollStrategy::Center) }
             select(this, &id, cx)
         }))
-        .child(top).children(srcs).children(super::mgmt_fab::parts_row(parts_said(d), light, "mgmt:checks:parts")).child(list).children(foot).into_any_element()
+        .child(top).children(srcs).children(super::mgmt_fab::parts_row(parts_said(d), light, "mgmt:checks:parts")).child(list).children(picked).children(foot).into_any_element()
 }
 
 // The chip in the editor's row ("DRC 12 · ERC 3", coloured only when not clean): every project's, from `mgmt.checks.<digest>` as it arrives.
@@ -494,6 +526,14 @@ mod tests {
         let d = |state: &str, line: &str| json!({"sources": {"bom": {"state": state, "meta": {"review": {"parts_line": line}}}}});
         assert_eq!(parts_said(&d("fresh", "Parts not checked")), "Parts not checked"); assert_eq!(parts_said(&d("stale", "Parts not checked")), "");
         for none in [d("fresh", ""), json!({"sources": {"bom": {"state": "fresh"}}}), json!({})] { assert_eq!(parts_said(&none), "") }
+    }
+    #[test] fn the_picked_finding_says_what_its_row_cannot() {
+        let f = json!({"title": "U5: +3.3V capacitor 11.1 mm away", "detail": "The nearest is C32.", "fix": "Move it."});
+        assert_eq!(whole(&f), [("U5: +3.3V capacitor 11.1 mm away".to_string(), "text"), ("The nearest is C32.".into(), "dim"), ("Move it.".into(), "faint")]);
+        assert_eq!(whole(&json!({"title": "t", "detail": "t", "fix": ""})).len(), 1);
+        // it is read anew when its own source answers, not only after DRC
+        let at = |n: u64| stamp(&json!({"drc": {"at": 1}, "erc": {"at": 2}, "sources": {"layout": {"at": n}}}));
+        assert_eq!(at(3), at(3)); assert_ne!(at(3), at(4));
     }
     #[test] fn rows_in_order_and_opened_groups() {
         let d = data();

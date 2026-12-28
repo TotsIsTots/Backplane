@@ -2652,6 +2652,11 @@ final class DataClient {
         let raw = try await callRaw("kicad.checks.fix", ["project": mgmtProject, "id": id])
         return (((try? JSONSerialization.jsonObject(with: raw)) as? [String: Any])?["text"] as? String) ?? ""
     }
+    /// What a finding's row has no room for: what was found and what to do ("" when the checks ran again since).
+    func checksWhole(_ id: String) async -> String {
+        let r: DesignFindings? = try? await call("kicad.checks.list", ["project": mgmtProject, "id": id, "source": String(id.prefix { $0 != ":" })])
+        return r?.findings.first { $0.id == id }?.words ?? ""
+    }
     /// Shows a finding in the open KiCad, when there is one.
     func checksFocus(_ id: String) async { _ = try? await callRaw("kicad.checks.focus", ["project": mgmtProject, "id": id]) }
     /// `thread`: the thread the draft is for; the hub lists `$` skills as that thread's project and agent have them.

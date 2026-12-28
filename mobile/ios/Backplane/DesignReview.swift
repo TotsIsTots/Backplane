@@ -77,6 +77,8 @@ struct DesignFocus: Equatable, Identifiable {
     var source = ""
     var point: [Float]?
     var title = ""
+    /// what a check found there and what to do, under the title
+    var detail = ""
     var page = ""
 
     func probeValue(for target: String) -> String? {
@@ -125,7 +127,10 @@ struct DesignFindings: Decodable {
             return nil
         }
     }
-    struct Finding: Decodable { let id: String; let anchors: [Anchor] }
+    struct Finding: Decodable {
+        let id: String; let detail, fix: String?; let anchors: [Anchor]
+        var words: String { [detail ?? "", fix ?? ""].filter { !$0.isEmpty }.joined(separator: "\n\n") }
+    }
     let findings: [Finding]
     let total: Int
 }

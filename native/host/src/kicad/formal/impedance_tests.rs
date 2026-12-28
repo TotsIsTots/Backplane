@@ -70,14 +70,14 @@ fn usb(w: f64, g: f64, more: &str) -> extract::Pcb {
 }
 #[test] fn a_pair_is_held_to_its_interfaces_impedance() {
     let r = derive::check(&usb(0.12, 0.2, ""), "");
-    let x = found(&r, "impedance").expect("a finding"); assert!(x.title.starts_with("USB_D+ / USB_D-: 12") && x.title.ends_with("where 90 Ω is wanted"), "{}", x.title);
-    assert!(x.detail.starts_with("39 mm of 39 mm are more than 15 % off") && x.detail.contains("0.12 mm wide and 0.20 mm apart on F.Cu") && x.detail.contains("the nearest plane is on In1.Cu, 0.20 mm away"), "{}", x.detail);
+    let x = found(&r, "impedance").expect("a finding"); assert!(x.title.starts_with("USB_D+/-: 12") && x.title.ends_with(" Ω, not 90 Ω"), "{}", x.title);
+    assert!(x.detail.starts_with("All 39 mm are more than 15 % off") && x.detail.contains("0.12 mm wide and 0.20 mm apart on F.Cu") && x.detail.contains("the nearest plane is on In1.Cu, 0.20 mm away"), "{}", x.detail);
     // the width it advises is right: with it there is nothing to say
     let w: f64 = x.fix.split(" mm wide tracks give 90").next().unwrap().rsplit(' ').next().unwrap().parse().unwrap();
     let r = derive::check(&usb(w, 0.2, ""), "limit impedance 2"); assert!(found(&r, "impedance").is_none(), "{w}: {:?}", r.findings);
-    let d = &found(&r, "impedance-result").unwrap().detail; assert!(d.starts_with("USB_D+ / USB_D- ") && d.contains(" over 39 mm, 90 wanted"), "{d}"); assert_eq!(r.checked.lines, 1);
+    let d = &found(&r, "impedance_figures").unwrap().detail; assert!(d.starts_with("USB_D+/- ") && d.contains(" over 39 mm, 90 wanted"), "{d}"); assert_eq!(r.checked.lines, 1);
     // a person's own figure, by either side of the pair, and the check turned off
-    assert!(found(&derive::check(&usb(w, 0.2, ""), "impedance USB_D- 120"), "impedance").unwrap().title.ends_with("where 120 Ω is wanted"));
+    assert!(found(&derive::check(&usb(w, 0.2, ""), "impedance USB_D- 120"), "impedance").unwrap().title.ends_with(", not 120 Ω"));
     assert!(found(&derive::check(&usb(0.12, 0.2, ""), "limit impedance 60"), "impedance").is_none());
     let r = derive::check(&usb(0.12, 0.2, ""), "auto off impedance USB_D+"); assert!(r.findings.iter().all(|f| !f.rule.starts_with("impedance")));
     // the pair's own pads and planes with a slit do not upset it
@@ -89,7 +89,7 @@ fn usb(w: f64, g: f64, more: &str) -> extract::Pcb {
     assert!(x.detail.contains("not side by side") && x.fix.starts_with("Route the two side by side"), "{x:?}");
     // 8 mm of it is too short to matter, and is still told
     let b = board(FOUR, &(STACK.to_string() + &track("USB_D+", "F.Cu", 0.12, &[(0.0, 0.0), (8.0, 0.0)]) + &track("USB_D-", "F.Cu", 0.12, &[(0.0, 0.3), (8.0, 0.3)]) + &zone("GND", "In1.Cu", -20.0, -20.0, 60.0, 40.0)));
-    let r = derive::check(&b, ""); assert!(found(&r, "impedance").is_none() && found(&r, "impedance-result").unwrap().detail.contains(" over 8 mm, 90 wanted"));
+    let r = derive::check(&b, ""); assert!(found(&r, "impedance").is_none() && found(&r, "impedance_figures").unwrap().detail.contains(" over 8 mm, 90 wanted"));
 }
 #[test] fn a_single_track_is_checked_when_a_person_says_what_it_wants() {
     let b = |plane: &str| board(FOUR, &(STACK.to_string() + &track("ANT", "F.Cu", 0.2, &[(0.0, 0.0), (20.0, 0.0)]) + plane));
@@ -97,23 +97,25 @@ fn usb(w: f64, g: f64, more: &str) -> extract::Pcb {
     assert!(derive::check(&b(&ground), "").idle());
     let r = derive::check(&b(&ground), "impedance ANT 50"); let x = found(&r, "impedance").unwrap(); let w = x.fix.split(" mm wide gives 50").next().unwrap().rsplit(' ').next().unwrap().parse::<f64>().unwrap();
     assert!(x.title.starts_with("ANT: 6") && (0.33..0.40).contains(&w), "{x:?}");
-    let r = derive::check(&b(""), "impedance ANT 50"); assert!(found(&r, "not-checked").unwrap().detail.contains("impedance of ANT: no plane near it"));
+    let r = derive::check(&b(""), "impedance ANT 50"); assert!(found(&r, "not_checked").unwrap().detail.contains("impedance of ANT: no plane near it"));
     let r = derive::check(&b(&ground), "impedance NOPE 50\nimpedance ANT 5000\nimpedance ANT"); let d = &found(&r, "rules").unwrap().detail;
     assert!(d.contains("impedance NOPE: no such net") && d.contains("line 2: impedance: 5000 is not one from 10 to 300 ohms") && d.contains("line 3"), "{d}");
 }
 #[test] fn what_the_figure_rests_on_is_said() {
     // four layers and no stackup: how far the plane is from the tracks is anybody's guess
     let ground = zone("GND", "In1.Cu", -5.0, 0.0, 35.0, 30.0);
-    let r = derive::check(&board(FOUR, &pair(&ground, 0.0)), ""); assert!(found(&r, "impedance-result").is_none() && found(&r, "not-checked").unwrap().detail.contains("the board file has no stackup"));
+    let r = derive::check(&board(FOUR, &pair(&ground, 0.0)), ""); assert!(found(&r, "impedance_figures").is_none() && found(&r, "not_checked").unwrap().detail.contains("the board file has no stackup"));
     // two layers need none, for the board's thickness says it
     let r = derive::check(&board(TWO, &pair(&zone("GND", "B.Cu", -5.0, 0.0, 35.0, 30.0), 0.0)), ""); assert!(found(&r, "impedance").is_some());
     // evenly thick laminate is nobody's stackup
     let ply = |n: &str, t: f64, k: &str| format!("(layer \"{n}\" (type \"{k}\") (thickness {t}))");
     let even = format!("(setup (stackup {}{}{}{}{}{}{}))", ply("F.Cu", 0.035, "copper"), ply("dielectric 1", 0.48, "core"), ply("In1.Cu", 0.035, "copper"), ply("dielectric 2", 0.48, "prepreg"), ply("In2.Cu", 0.035, "copper"), ply("dielectric 3", 0.48, "core"), ply("B.Cu", 0.035, "copper"));
-    let r = derive::check(&board(FOUR, &(even + &pair(&ground, 0.0))), ""); assert!(found(&r, "impedance-result").unwrap().detail.contains("equally thick (0.48 mm), which few fabs make"));
+    let r = derive::check(&board(FOUR, &(even.clone() + &pair(&ground, 0.0))), ""); // said once: with the warning when there is one, else in the note
+    let thick = |r: &Report| r.findings.iter().filter(|x| x.detail.contains("equally thick (0.48 mm), which few fabs make")).map(|x| x.rule.clone()).collect::<Vec<_>>();
+    assert_eq!(thick(&r), ["impedance"]); assert_eq!(thick(&derive::check(&board(FOUR, &(even + &pair(&ground, 0.0))), "limit impedance 900")), ["impedance_figures"]);
     // a pair whose name does not say what it is: its figure, and how to say what it should be
     let clk = STACK.to_string() + &track("CLK_P", "F.Cu", 0.2, &[(0.0, 0.0), (30.0, 0.0)]) + &track("CLK_N", "F.Cu", 0.2, &[(0.0, 0.4), (30.0, 0.4)]) + &zone("GND", "In1.Cu", -20.0, -20.0, 60.0, 40.0);
-    let r = derive::check(&board(FOUR, &clk), ""); assert!(found(&r, "impedance").is_none() && found(&r, "impedance-result").unwrap().detail.contains("What CLK_P / CLK_N should have is not known: say it with `impedance NET OHMS`"));
+    let r = derive::check(&board(FOUR, &clk), ""); assert!(found(&r, "impedance").is_none() && found(&r, "impedance_figures").unwrap().detail.contains("What CLK_P/N should have is not known: say it with `impedance NET OHMS`"));
 }
 #[test] fn interfaces_by_name() {
     for (n, z) in [("USB_D+", 90.0), ("/U1D+", 90.0), ("Net-(J1-D+)", 90.0), ("USB_DP", 90.0), ("SSTX_P", 90.0), ("/HDMI_TX0_P", 100.0), ("ETH_TXP", 100.0), ("/lan/TD+", 100.0), ("LVDS0_P", 100.0), ("PCIE_TX_P", 85.0)] { assert_eq!(derive::wanted(n), Some(z), "{n}") }

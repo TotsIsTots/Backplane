@@ -600,7 +600,8 @@ final class Journeys: XCTestCase {
             let more = d.app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'mgmt.checks.actions.'")).firstMatch
             d.step("a finding offers Fix with agent", act: { d.tap(more) }, expect: { d.app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'mgmt.checks.fix.'")).firstMatch.exists })
             d.app.coordinate(withNormalizedOffset: CGVector(dx: 0.1, dy: 0.1)).tap()
-            d.tap(finding)
+            // on the board's card, or in the row when it has no place there
+            d.step("a picked finding says what was found", timeout: 20, act: { d.tap(finding) }, expect: { d.el("data.viewer.info.words").exists || d.app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH 'mgmt.checks.whole.'")).firstMatch.exists })
             d.shot("checks-picked")
             if !d.el("mgmt.close").exists { d.tap(d.el("mgmt.tab.checks")) }
         } else { d.note("no findings in this project's checks") }

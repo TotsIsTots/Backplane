@@ -306,7 +306,7 @@ pub fn fix_message(f: &Finding, pro: &str) -> String {
         m.push_str("\nThen open the Gerbers against the board (Gerbers, vs board) and confirm no differences remain.");
         return m
     }
-    let what = match f.source.as_str() { "drc" => "DRC", "erc" => "ERC", s => s };
+    let what = match f.source.as_str() { "drc" => "DRC", "erc" => "ERC", "layout" => "board check", s => s };
     let file = std::path::Path::new(pro).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let mut m = format!("Fix this {what} {} in {file} ({}): {}\n\nRule: {}\nFinding: {}\n", f.severity, pro, f.title, f.rule, f.id);
     if !f.anchors.is_empty() {
@@ -321,7 +321,11 @@ pub fn fix_message(f: &Finding, pro: &str) -> String {
             m.push_str(&line); m.push('\n');
         }
     }
+    // what was found, with its numbers; DRC's and ERC's says the items over again
+    if !f.detail.is_empty() && !matches!(f.source.as_str(), "drc" | "erc") { m.push_str(&format!("Found: {}\n", f.detail)) }
     if !f.fix.is_empty() { m.push_str(&format!("Usual fix: {}.\n", f.fix)) }
+    // the board checks have no run of their own
+    let what = if f.source == "layout" { "DRC (the board checks follow it)" } else { what };
     m.push_str(&format!("\nChange only what this needs, save, and run {what} again to confirm it is gone."));
     m
 }
@@ -461,6 +465,12 @@ pub fn chip(drc: Option<(&str, Counts, bool)>, erc: Option<(&str, Counts, bool)>
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn the_agent_is_told_what_a_board_check_found() {
+        let f = |source: &str| Finding { source: source.into(), severity: "warning".into(), rule: "crosstalk".into(), title: "FB: disturbed by SW".into(), detail: "By about 119 mV.".into(), ..Default::default() };
+        let m = fix_message(&f("layout"), "/p/a.kicad_pro");
+        assert!(m.starts_with("Fix this board check warning in a ") && m.contains("\nFound: By about 119 mV.\n") && m.contains("run DRC (the board checks follow it) again"), "{m}");
+        assert!(!fix_message(&f("drc"), "/p/a.kicad_pro").contains("Found:"));
+    }
     #[test] fn another_kicad_cli_holds_back_only_a_run_nobody_asked_for() {
         let s = |demand, other_cli, heavy: &str, free_mb| Sched { demand, other_cli, heavy: heavy.into(), free_mb, need_mb: 500, disk_rev: "b".into(), ran_rev: "a".into(), ..Default::default() };
         let now = 100 * AGENT_MAX_MS; let put_off = |x: &Sched| match next(now, x) { Do::Defer(why, _) => why, Do::Run => String::new(), d => panic!("{d:?}") };

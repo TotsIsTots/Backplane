@@ -2338,6 +2338,12 @@ object DataClient {
     suspend fun bomEdit(refs: List<String>, field: String, value: String): JSONObject =
         call("mgmt.bom.edit", JSONObject().put("project", mgmtProject).put("refs", org.json.JSONArray(refs)).put("field", field).put("value", value))
     suspend fun checksFix(id: String): String = call("kicad.checks.fix", JSONObject().put("project", mgmtProject).put("id", id)).optString("text")
+    /** What a finding's row has no room for: what was found and what to do ("" when the checks ran again since). */
+    suspend fun checksWhole(id: String): String {
+        val all = call("kicad.checks.list", JSONObject().put("project", mgmtProject).put("id", id).put("source", id.substringBefore(':'))).optJSONArray("findings")
+        val f = Mgmt.objs(all).firstOrNull { it.optString("id") == id } ?: return ""
+        return listOf(f.optString("detail"), f.optString("fix")).filter { it.isNotEmpty() }.joinToString("\n\n")
+    }
     suspend fun checksFocus(id: String) { call("kicad.checks.focus", JSONObject().put("project", mgmtProject).put("id", id)) }
     suspend fun planGet(pro: String, board: Boolean = true): JSONObject =
         call("plan.get", JSONObject().put("pro", pro.ifEmpty { mgmtProject }).put("board", board))

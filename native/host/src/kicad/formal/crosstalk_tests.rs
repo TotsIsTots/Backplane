@@ -41,7 +41,7 @@ fn buck(gap: f64, more: &str) -> extract::Pcb {
 const ONLY: &str = "auto off supply\nauto off decap\n";
 fn said(b: &extract::Pcb, text: &str) -> Report { check(b, &format!("{ONLY}{text}")) }
 fn hit(r: &Report) -> Option<&super::super::findings::Finding> { r.findings.iter().find(|f| f.rule == "crosstalk") }
-fn level(r: &Report) -> f64 { let d = &r.findings.iter().find(|f| f.rule == "crosstalk-result").map(|f| f.detail.clone()).unwrap_or_default(); d.split("Net-(U1-FB) ").nth(1).map_or(0.0, |d| { let (n, u) = d.split_once(' ').unwrap(); n.parse::<f64>().unwrap() * if u.starts_with("mV") { 1.0 } else { 1e3 } }) }
+fn level(r: &Report) -> f64 { let d = &r.findings.iter().find(|f| f.rule == "noise_levels").map(|f| f.detail.clone()).unwrap_or_default(); d.split("Net-(U1-FB): ").nth(1).map_or(0.0, |d| { let (n, u) = d.split_once(' ').unwrap(); n.parse::<f64>().unwrap() * if u.starts_with("mV") { 1.0 } else { 1e3 } }) }
 
 #[test] fn a_switching_node_beside_a_feedback_track_is_found() {
     let r = said(&buck(0.2, ""), ""); let x = hit(&r).expect("a finding");

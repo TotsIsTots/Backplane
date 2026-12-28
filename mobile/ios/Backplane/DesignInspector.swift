@@ -39,6 +39,7 @@ struct DesignSearch: View {
 
 struct DesignInspector: View {
     let info: String
+    var words = ""
     let source: String
     let focus: (DesignFocus?) -> Void
     var body: some View {
@@ -67,6 +68,7 @@ struct DesignInspector: View {
                             } else { Text(row.1).textSelection(.enabled).fixedSize(horizontal: false, vertical: true) }
                         }.font(.system(.footnote, design: .monospaced)).accessibilityIdentifier("data.viewer.info.row")
                     }
+                    if !words.isEmpty { Text(words).dui(13).foregroundStyle(BackplaneDesign.dim).textSelection(.enabled).fixedSize(horizontal: false, vertical: true).accessibilityIdentifier("data.viewer.info.words") }
                     // the datasheet and a search for the part (issue #2581), in the system browser
                     let links = DPick.links(info)
                     if !links.isEmpty {

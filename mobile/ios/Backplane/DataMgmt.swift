@@ -305,6 +305,7 @@ private struct DataChecksPanel: View {
     @State private var pending: String?
     @State private var sel = ""
     @State private var said = ""
+    @State private var whole = (id: "", text: "")
 
     var body: some View {
         if let d = client.mgmtObject("checks") {
@@ -312,6 +313,8 @@ private struct DataChecksPanel: View {
             let sources = groups.map { mStr($0, "source") }.reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }
             let meta = d["sources"] as? [String: Any]
             let label = { (s: String) -> String in let l = mStr(meta?[s] as? [String: Any], "label"); return l.isEmpty ? s.uppercased() : l }
+            // when a source last answered: the picked finding is read anew then
+            let answered = { (s: String) -> Double in mNum((meta?[s] ?? d[s]) as? [String: Any], "at") ?? 0 }
             let shown = groups.filter { src.isEmpty || mStr($0, "source") == src }
             VStack(alignment: .leading, spacing: 0) {
                 // the sources as filters: DRC, ERC, the review's rules, the agent-judged ones (marked)
@@ -340,7 +343,7 @@ private struct DataChecksPanel: View {
                                 Text(String(mInt(g, "n"))).dmono(11).foregroundStyle(t)
                             }.padding(.horizontal, 12).padding(.vertical, 6).background(BackplaneDesign.panel)
                             ForEach(mObjs(g["rows"]).map(MgmtRow.init)) { r in
-                                finding(r.o)
+                                finding(r.o, at: answered(mStr(g, "source")))
                                 DLine()
                             }
                         }
@@ -358,12 +361,13 @@ private struct DataChecksPanel: View {
         do {
             while pending == id && client.mgmtProject == project {
                 let page: DesignFindings = try await client.call("kicad.checks.list",
-                    ["project": project, "source": mStr(row, "source"), "rule": mStr(row, "rule"), "limit": 200, "offset": offset])
+                    ["project": project, "id": id, "source": mStr(row, "source"), "rule": mStr(row, "rule"), "limit": 200, "offset": offset])
                 guard pending == id, client.mgmtProject == project, !Task.isCancelled else { return }
                 if let finding = page.findings.first(where: { $0.id == id }) {
                     for anchor in finding.anchors {
                         guard var target = anchor.focus else { continue }
                         target.title = mStr(row, "title")
+                        target.detail = finding.words
                         locate(anchor.page, target, anchor.sheet ?? "")
                         return
                     }
@@ -375,16 +379,20 @@ private struct DataChecksPanel: View {
         } catch { said = error.localizedDescription }
     }
 
-    private func finding(_ r: [String: Any]) -> some View {
+    private func finding(_ r: [String: Any], at: Double) -> some View {
         let id = mStr(r, "id"); let names = mStr(r, "names"); let title = mStr(r, "title"); let on = sel == id
         return HStack(spacing: 8) {
             Button { sel = id; pending = id } label: {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(Tr.t(title)).dui(14).foregroundStyle(BackplaneDesign.text).multilineTextAlignment(.leading)
                     if !names.isEmpty { Text(names).dmono(11).foregroundStyle(BackplaneDesign.dim).lineLimit(1) }
+                    if on && whole.id == id && !whole.text.isEmpty {
+                        Text(whole.text).dui(13).foregroundStyle(BackplaneDesign.dim).multilineTextAlignment(.leading).padding(.top, 4).accessibilityIdentifier("mgmt.checks.whole.\(id)")
+                    }
                 }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
             }.buttonStyle(.plain).frame(minHeight: 44).accessibilityIdentifier("mgmt.checks.row.\(id)")
                 .task(id: pending) { if pending == id { await jump(r); if pending == id { pending = nil } } }
+                .task(id: on ? at : nil) { if on { let text = await client.checksWhole(id); if sel == id { whole = (id, text) } } }
             if on && pending == id { ProgressView() }
             Menu {
                 Button(Tr.k("palette.kicad")) { Task { await client.checksFocus(id) } }

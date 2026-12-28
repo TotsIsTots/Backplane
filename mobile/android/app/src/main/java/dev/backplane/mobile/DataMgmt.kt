@@ -228,6 +228,10 @@ private fun ChecksPanel() {
     var src by remember { mutableStateOf("") }
     var sel by remember { mutableStateOf("") }
     var said by remember { mutableStateOf("") }
+    var whole by remember { mutableStateOf("" to "") }
+    // read anew when its source answers again
+    val at = sel.substringBefore(':').let { (d.optJSONObject("sources")?.optJSONObject(it) ?: d.optJSONObject(it))?.optLong("at") }
+    LaunchedEffect(sel, at) { if (sel.isNotEmpty()) { val id = sel; whole = id to runCatching { DataClient.checksWhole(id) }.getOrDefault("") } }
     val groups = Mgmt.objs(d.optJSONArray("groups"))
     val sources = groups.map { it.optString("source") }.distinct()
     val label = { s: String -> d.optJSONObject("sources")?.optJSONObject(s)?.optString("label")?.takeIf { it.isNotEmpty() } ?: s.uppercase() }
@@ -262,6 +266,7 @@ private fun ChecksPanel() {
                                 scope.launch { runCatching { DataClient.checksFix(id) }.onSuccess { text -> if (text.isNotEmpty()) { val tid = DataClient.viewerThread; if (tid.isNotEmpty()) DataClient.send(tid, text); said = Msg.android_mgmt_sent } }.onFailure { said = Tr.t(it.message ?: "") } }
                             }.padding(start = 8.dp).testTag("mgmt.checks.fix.$id"))
                         }
+                        if (sel == id && whole.first == id && whole.second.isNotEmpty()) DText(whole.second, dcs.onSurfaceVariant, 13, Modifier.padding(top = 4.dp).testTag("mgmt.checks.whole.$id"))
                     }
                     DLine()
                 }

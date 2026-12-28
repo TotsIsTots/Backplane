@@ -6,7 +6,7 @@
 //! - `kicad.checks.run {project, source?: "drc"|"erc", full?}`: run now (the Run button); `full` with the library checks too, which
 //!   the background runs leave out (findings::library_rule), under the same memory guard with its own measured peak. A run asked for
 //!   does not wait for a kicad-cli this hub did not start; a background run does (findings::machine_guard).
-//! - `kicad.checks.list {project, source?, severity?, rule?, q?, offset?, limit?, rows?}`: {summary, total, findings: [...]}, errors first
+//! - `kicad.checks.list {project, id?, source?, severity?, rule?, q?, offset?, limit?, rows?}`: {summary, total, findings: [...]}, errors first
 //!   (`rows`: the panel's small rows, findings::row_json).
 //! - The management panel "Checks" (kicad/mgmt.rs): info `mgmt.checks.<digest>`, the summary with `badge`, `total` and `groups`.
 //! - `kicad.checks.focus {project, id}`: cross-probe the finding into the open KiCad (its items selected and zoomed, in the board for
@@ -1423,6 +1423,8 @@ pub async fn request(hub: &Arc<Hub>, method: &str, p: &Value) -> Result<Value, S
                 let all = all_findings(x, src);
                 let mut l = fd::filter(&all, sev, q);
                 if !rule.is_empty() { l.retain(|f| f.rule == rule) }
+                // one finding whole, for the row a person picked
+                if let Some(id) = p["id"].as_str() { l.retain(|f| f.id == id) }
                 let rows = p["rows"] == true;
                 json!({"summary": summary(&pro, x, now_ms()), "total": l.len(), "offset": offset, "findings": l.iter().skip(offset).take(limit).map(|f| if rows { fd::row_json(f) } else { fd::to_json(f) }).collect::<Vec<_>>()})
             }).unwrap_or(Value::Null))
@@ -1686,10 +1688,14 @@ mod tests {
         let pro = named(&hub, &json!({"project": pro.to_string_lossy()})).await.unwrap();
         let rows = |s: &str| with(&pro, |x| x.ext.get(s).map(|e| e.findings.iter().map(|f| f.rule.clone()).collect::<Vec<_>>())).unwrap();
         formal_after_drc(&hub, &pro).await;
-        assert_eq!(rows(derive::SOURCE), Some(vec!["decoupling".to_string(), "supply-currents".to_string()])); assert_eq!(rows(formal::SOURCE), None);
+        assert_eq!(rows(derive::SOURCE), Some(vec!["decoupling".to_string(), "supply_currents".to_string()])); assert_eq!(rows(formal::SOURCE), None);
         let v = with(&pro, |x| summary(&pro, x, now_ms())).unwrap();
         assert_eq!((&v["sources"][derive::SOURCE]["label"], &v["sources"][derive::SOURCE]["counts"]["warning"]), (&json!(derive::LABEL), &json!(1)));
         assert!(!find(&pro, &with(&pro, |x| x.ext[derive::SOURCE].findings[0].id.clone()).unwrap()).unwrap().fix.is_empty(), "the agent is told what to do");
+        let id = with(&pro, |x| x.ext[derive::SOURCE].findings[1].id.clone()).unwrap();
+        let one = request(&hub, "kicad.checks.list", &json!({"project": pro, "id": id})).await.unwrap();
+        assert_eq!((&one["total"], &one["findings"][0]["id"]), (&json!(1), &json!(id))); assert!(one["findings"][0]["detail"].as_str().unwrap().contains("VCC"), "{one}");
+        assert_eq!(request(&hub, "kicad.checks.list", &json!({"project": pro, "id": "layout:gone"})).await.unwrap()["total"], 0);
         let rules = formal::rules_path(&pcb);
         std::fs::write(&rules, "\u{feff}limit decap 31\r\nauto off supply\r\nmoat 1 20 5 25 15\r\n").unwrap();
         formal_after_drc(&hub, &pro).await;

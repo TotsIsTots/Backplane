@@ -833,6 +833,8 @@ struct DataPlotTab: View {
     @State private var comparing = ""
     @State private var picked = ""
     @State private var info = ""
+    /// the picked finding's words, while the card is of that finding
+    private var words: String { focus.map { $0.title == info ? $0.detail : "" } ?? "" }
     @State private var menu = false
     @State private var error = ""
     @State private var cameraController = PlotCameraController()
@@ -903,11 +905,11 @@ struct DataPlotTab: View {
             }
             if !info.isEmpty && draft == nil && !menu && refs == nil {
                 GeometryReader { geo in
-                    DesignInspector(info: info, source: frame?.key ?? "") { next in
+                    DesignInspector(info: info, words: words, source: frame?.key ?? "") { next in
                         clearPick()
                         focus = next
                     }
-                    .frame(maxWidth: 470).frame(height: info.contains(";") ? min(245, geo.size.height * 0.46) : min(112, geo.size.height * 0.45))
+                    .frame(maxWidth: 470).frame(height: info.contains(";") || !words.isEmpty ? min(245, geo.size.height * 0.46) : min(112, geo.size.height * 0.45))
                     .padding(8).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
                 }
             }

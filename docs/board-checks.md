@@ -23,6 +23,9 @@ track width that would be right. A board file does not say what a part draws, so
 one note says which supplies could be checked, and which of them need a `source` line too. An agent can fill them in from the datasheets. With them, a note lists the voltage each
 part is left with and the warmest copper of each supply, also when all is well.
 
+A picked finding says in full what was found and what to do: under the list on the desktop, on the board's card or in the row on the phones.
+"Fix with agent" sends the same words.
+
 Findings are warnings. The limits are common practice, not the part's datasheet, and the hub takes nets for supplies and pairs by their
 pin types and names. What could not be checked (zones not filled, a net not routed yet) is a note in the list.
 

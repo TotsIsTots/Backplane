@@ -197,7 +197,7 @@ pub(super) fn check(v: &mut View, s: &Settings, out: &mut Report, errs: &mut Vec
         let mut hits: Vec<(f64, &Loud, Vec<(f64, &Piece, usize)>)> = to.into_iter().filter_map(|(n, l)| { let x = loud.iter().find(|x| x.net == n)?; Some((x.volts * l.iter().map(|(m, p, _)| m * p.len).sum::<f64>() / total, x, l)) }).collect();
         hits.sort_by(|a, b| b.0.total_cmp(&a.0));
         let Some((most, x, l)) = hits.first() else { continue };
-        if *most >= 0.001 { results.push((*most, format!("{} {} from {}", leaf(name), mv(*most), leaf(&b.nets[x.net])))) }
+        if *most >= 0.001 { results.push((*most, format!("{}: {} from {}", leaf(name), mv(*most), leaf(&b.nets[x.net])))) }
         if *most <= f(s.noise) / 1e3 { continue }
         let (peak, p, k) = l.iter().max_by(|a, b| a.0.total_cmp(&b.0)).copied().unwrap();
         let beside: f64 = l.iter().filter(|i| i.0 > 0.2 * peak).map(|i| i.1.len).sum();
@@ -219,5 +219,5 @@ pub(super) fn check(v: &mut View, s: &Settings, out: &mut Report, errs: &mut Vec
     }
     if full { v.skipped.push("crosstalk: not every place, the tracks' surroundings differ too much".into()) }
     results.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-    if !results.is_empty() { out.findings.push(note("crosstalk-result", "info", "Noise on sensitive tracks", format!("At each edge of the other: {}. Nets not known to be noisy or sensitive can be named with `noisy NET VOLTS` and `quiet NET` in the board's .kicad_formal file.", some(&results.into_iter().map(|r| r.1).collect::<Vec<_>>(), 10)), "")) }
+    if let Some(top) = results.first().map(|r| r.1.clone()) { out.findings.push(note("noise_levels", "info", &top, format!("At each edge of the other: {}. Nets not known to be noisy or sensitive can be named with `noisy NET VOLTS` and `quiet NET` in the board's .kicad_formal file.", some(&results.into_iter().map(|r| r.1).collect::<Vec<_>>(), 10)), "")) }
 }

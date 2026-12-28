@@ -1,5 +1,5 @@
 //! The board checks on small boards written here, each with one thing wrong (or nothing).
-use super::derive::{self, check, is_ground, Report, Settings};
+use super::derive::{self, both, check, is_ground, over, Report, Settings};
 use super::extract;
 use super::supply::Copper;
 
@@ -59,14 +59,14 @@ fn supplied(gap: f64) -> String {
     let feed = part("J1", 1.0, 1.0, &[("1", 0.0, 0.0, "VDD", "power_in"), ("2", 0.0, 2.0, "GND", "power_in")]);
     let r = check(&board(TWO, &(u.clone() + &feed)), "");
     // the connector's own supply pin asks for none; it is what feeds U1
-    assert_eq!(rules(&r), ["decoupling", "supply-currents"]); assert!(r.findings[0].title.starts_with("U1: no decoupling capacitor on VDD"));
+    assert_eq!(rules(&r), ["decoupling", "supply_currents"]); assert!(r.findings[0].title.starts_with("U1: no decoupling capacitor on VDD"));
     // a capacitor between two supplies is not one to ground
     let between = part("C1", 11.0, 10.0, &[("1", 0.0, 0.0, "VDD", "passive"), ("2", 1.0, 0.0, "VCC", "passive")]);
     assert_eq!(rules(&check(&board(TWO, &(u.clone() + &feed + &between)), "auto off supply")), ["decoupling"]);
     // the capacitor is there, its track is not: said once, as not checked
     let c = part("C1", 11.0, 10.0, &[("1", 0.0, 0.0, "VDD", "passive"), ("2", 1.0, 0.0, "GND", "passive")]);
     let r = check(&board(TWO, &(u + &feed + &c)), "auto off supply");
-    assert_eq!(rules(&r), ["not-checked"]); assert_eq!(r.findings[0].severity, "info");
+    assert_eq!(rules(&r), ["not_checked"]); assert_eq!(r.findings[0].severity, "info");
 }
 
 /// Tracks whose copper touches are joined though their middle lines do not meet; a corner is no second way.
@@ -124,15 +124,15 @@ pub(super) fn pair(under: &str, extra: f64) -> String {
     // a slot of 6 mm under the pair
     let gap = zone("GND", "B.Cu", -5.0, 0.0, 12.0, 30.0) + &zone("GND", "B.Cu", 18.0, 0.0, 35.0, 30.0);
     let r = shape(&board(TWO, &pair(&gap, 0.0)), "");
-    assert_eq!(rules(&r), ["return-path"]);
+    assert_eq!(rules(&r), ["return_path"]);
     // the pair is reported whole, once: the longer side's stretch (one piece of D-, two of D+ on either side of x = 15)
     assert!(r.findings[0].detail.contains(" runs 6.0 mm") || r.findings[0].detail.contains(" runs 6.1 mm"), "{}", r.findings[0].detail);
     // a hair's gap between two supplies' planes is short, and still the end of the plane
     let split = zone("GND", "B.Cu", -5.0, 0.0, 9.0, 30.0) + &zone("+5V", "B.Cu", 9.3, 0.0, 35.0, 30.0);
     let r = shape(&board(TWO, &pair(&split, 0.0)), "");
-    assert_eq!(rules(&r), ["return-path"]); assert!(r.findings[0].title.ends_with("crosses a split in its plane") && (r.findings[0].anchors[0].x - 9.3).abs() < 0.2);
+    assert_eq!(rules(&r), ["return_path"]); assert!(r.findings[0].title.ends_with("crosses a split in its plane") && (r.findings[0].anchors[0].x - 9.3).abs() < 0.2);
     // the plane two layers down is not next to the track
-    assert_eq!(rules(&shape(&board(FOUR, &pair(&zone("GND", "In2.Cu", -5.0, 0.0, 35.0, 30.0), 0.0)), "")), ["return-path"]);
+    assert_eq!(rules(&shape(&board(FOUR, &pair(&zone("GND", "In2.Cu", -5.0, 0.0, 35.0, 30.0), 0.0)), "")), ["return_path"]);
 }
 
 #[test] fn a_pairs_sides_are_compared_between_its_two_ends() {
@@ -221,22 +221,22 @@ fn pad_at(r: &str, x: f64, y: f64) -> String { part(r, x, y, &[("1", 0.0, 0.0, "
     // U1 makes +3V3; U2 and U3 hang on one 0.25 mm track of 20 mm (43 mΩ)
     let b = board(FOUR, &(part("U1", 0.0, 0.0, &[("1", 0.0, 0.0, "+3V3", "power_out")]) + &part("U2", 20.0, 0.0, &[("1", 0.0, 0.0, "+3V3", "power_in")]) + &part("U3", 20.0, 5.0, &[("1", 0.0, 0.0, "+3V3", "power_in")])
         + &part("C1", 20.0, 2.0, &[("1", 0.0, 0.0, "+3V3", "passive"), ("2", 1.0, 0.0, "GND", "passive")]) + &track("+3V3", "F.Cu", 0.25, &[(0.0, 0.0), (20.0, 0.0)]) + &track("+3V3", "F.Cu", 2.0, &[(20.0, 0.0), (20.0, 5.0)])));
-    assert_eq!(rules(&check(&b, "")), ["supply-currents"]);
+    assert_eq!(rules(&check(&b, "")), ["supply_currents"]);
     let ok = check(&b, "load U2 +3V3 400\nload U3 +3V3 300");
-    assert_eq!(rules(&ok), ["supply-result"]); assert_eq!(ok.checked.supplies, 1);
+    assert_eq!(rules(&ok), ["supply_voltages"]); assert_eq!(ok.checked.supplies, 1);
     assert!(ok.findings[0].severity == "info" && ok.findings[0].detail.contains("+3V3 from U1.1: U3 3.270 V (-30 mV), U2 3.270 V (-30 mV)"), "{}", ok.findings[0].detail);
     // both at 1 A: 86 mV and more, under 3 % of 3.3 V; the track carries 2 A
     let r = check(&b, "load U2 +3V3 1000\nload U3 +3V3 1000");
-    assert_eq!(rules(&r), ["supply-heat", "supply-result"]);
+    assert_eq!(rules(&r), ["supply_heat", "supply_voltages"]);
     let f = &r.findings[0]; assert!(f.detail.contains("0.25 mm track on F.Cu near (10.000, 0.000) carries 2.00 A") && f.detail.contains("U2 1.00 A, U3 1.00 A"), "{}", f.detail);
     // the width it asks for is one that passes
     let need: f64 = f.detail.split("needs a track ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
     assert!(super::supply::rise(2.0, (need + 0.005) * 0.035, false) <= 20.0 && super::supply::rise(2.0, (need - 0.02) * 0.035, false) > 20.0, "{need}");
-    assert_eq!(rules(&check(&b, "load U2 +3V3 1000\nload U3 +3V3 1000\nlimit drop 2.5\nauto off heat +3V3")), ["supply-drop", "supply-result"]);
-    assert_eq!(rules(&check(&b, "load U2 +3V3 1000\nload U3 +3V3 1000\nlimit heat 90")), ["supply-result"]);
+    assert_eq!(rules(&check(&b, "load U2 +3V3 1000\nload U3 +3V3 1000\nlimit drop 2.5\nauto off heat +3V3")), ["supply_drop", "supply_voltages"]);
+    assert_eq!(rules(&check(&b, "load U2 +3V3 1000\nload U3 +3V3 1000\nlimit heat 90")), ["supply_voltages"]);
     assert_eq!(rules(&check(&b, "load U2 +3V3 1000\nauto off supply")), Vec::<&str>::new());
     let d = check(&b, "load U3 +3V3 3000\nlimit heat 999").findings; let d = &d[0];
-    assert!(d.rule == "supply-drop" && d.anchors[0].pin == "U3.1" && d.detail.contains("U3 is left with 3.17 V: 130 mV (3.9 %)"), "{}", d.detail);
+    assert!(d.rule == "supply_drop" && d.anchors[0].pin == "U3.1" && d.detail.contains("U3 is left with 3.17 V: 130 mV (3.9 %)"), "{}", d.detail);
     // what is declared wrongly is said, not dropped
     let r = check(&b, "load U9 +3V3 100\nload U2 +5V 100\nload U2 +3V3 lots\nlimit decap\nauto of\nvoltage +3V3 high\nvoltage +9V 9");
     let d = &r.findings.iter().find(|f| f.rule == "rules").unwrap().detail;
@@ -251,18 +251,18 @@ fn pad_at(r: &str, x: f64, y: f64) -> String { part(r, x, y, &[("1", 0.0, 0.0, "
         + &part("U2", 40.0, 0.0, &[("1", 0.0, 0.0, "+3V3", "power_in"), ("2", 0.0, 5.0, "GND", "power_in"), ("3", 0.0, 9.0, "GND", "input")])
         + &track("+5V", "F.Cu", 4.0, &[(0.0, 0.0), (20.0, 0.0)]) + &track("+3V3", "F.Cu", 4.0, &[(22.0, 0.0), (40.0, 0.0)]) + &track("GND", "F.Cu", 0.25, &[(0.0, 5.0), (40.0, 5.0)]) + &track("GND", "F.Cu", 0.25, &[(40.0, 5.0), (40.0, 9.0)]);
     let b = board(FOUR, &row);
-    let said = |text: &str| { let r = check(&b, &format!("limit heat 999\nlimit drop 90\n{text}")); r.findings.iter().find(|f| f.rule == "supply-result").unwrap().detail.clone() };
+    let said = |text: &str| { let r = check(&b, &format!("limit heat 999\nlimit drop 90\n{text}")); r.findings.iter().find(|f| f.rule == "supply_voltages").unwrap().detail.clone() };
     // U2's current ends at U1, U1's own at the connector: 42 mV each, as each crosses one piece
     let d = said("load U1 +5V 1000\nload U2 +3V3 1000");
     assert!(d.contains("U1 4.955 V (-45 mV, 42 in GND)") && d.contains("U2 3.255 V (-45 mV, 42 in GND)"), "{d}");
     // said to end at the connector instead, it crosses both pieces
     let d = said("source +3V3 U1.3 J1.2\nload U2 +3V3 1000"); assert!(d.contains("U2 3.21") && d.contains(", 85 in GND"), "{d}");
     // too much of it in the ground: the advice is about the ground; so is the heat
-    let r = check(&b, "load U2 +3V3 1000\nlimit drop 1"); let f = r.findings.iter().find(|f| f.rule == "supply-drop").unwrap();
+    let r = check(&b, "load U2 +3V3 1000\nlimit drop 1"); let f = r.findings.iter().find(|f| f.rule == "supply_drop").unwrap();
     assert!(f.detail.contains("on the way back, in GND") && f.fix.starts_with("Give U2 a wider way back to GND"), "{f:?}");
-    let r = check(&b, "load U2 +3V3 2500"); let f = r.findings.iter().find(|f| f.rule == "supply-heat").unwrap();
+    let r = check(&b, "load U2 +3V3 2500"); let f = r.findings.iter().find(|f| f.rule == "supply_heat").unwrap();
     assert!(f.title.starts_with("GND: ") && f.detail.contains("0.25 mm track on F.Cu") && f.detail.contains("carries 2.50 A") && f.detail.contains("Coming back at once: +3V3 2.50 A"), "{f:?}");
-    assert!(!rules(&check(&b, "load U2 +3V3 2500\nauto off heat GND")).contains(&"supply-heat"));
+    assert!(!rules(&check(&b, "load U2 +3V3 2500\nauto off heat GND")).contains(&"supply_heat"));
 }
 #[test] fn a_way_back_that_is_not_known_is_said() {
     let feed = |r: &str| part(r, 0.0, 0.0, &[("1", 0.0, 0.0, "VCC", "passive")]);
@@ -279,14 +279,14 @@ fn pad_at(r: &str, x: f64, y: f64) -> String { part(r, x, y, &[("1", 0.0, 0.0, "
 #[test] fn a_coils_way_back_is_its_converters() {
     let b = board(TWO, &(part("U1", 0.0, 0.0, &[("1", 0.0, 0.0, "SW", "output"), ("2", 0.0, 5.0, "GND", "power_in"), ("3", 0.0, 8.0, "GND", "input")]) + &part("L1", 5.0, 0.0, &[("1", 0.0, 0.0, "SW", "passive"), ("2", 2.0, 0.0, "+5V", "passive")])
         + &part("U2", 20.0, 0.0, &[("1", 0.0, 0.0, "+5V", "power_in"), ("2", 0.0, 5.0, "GND", "power_in")]) + &track("SW", "F.Cu", 1.0, &[(0.0, 0.0), (5.0, 0.0)]) + &track("+5V", "F.Cu", 4.0, &[(7.0, 0.0), (20.0, 0.0)]) + &track("GND", "F.Cu", 0.25, &[(0.0, 5.0), (20.0, 5.0)])));
-    let r = check(&b, "load U2 +5V 1000\nlimit heat 999"); let d = &r.findings.iter().find(|f| f.rule == "supply-result").unwrap().detail;
+    let r = check(&b, "load U2 +5V 1000\nlimit heat 999"); let d = &r.findings.iter().find(|f| f.rule == "supply_voltages").unwrap().detail;
     assert!(d.contains("+5V from L1.2 (taken to be its source): U2 4.95") && d.contains("42 in GND"), "{d}");
 }
 
 /// A part that makes a supply and uses it draws through its other pins.
 #[test] fn a_part_may_feed_itself() {
     let b = board(TWO, &(part("U1", 0.0, 0.0, &[("1", 0.0, 0.0, "+1V8", "power_out"), ("2", 20.0, 0.0, "+1V8", "power_in")]) + &track("+1V8", "F.Cu", 0.25, &[(0.0, 0.0), (20.0, 0.0)])));
-    let r = check(&b, "load U1 +1V8 1000"); assert!(r.findings.iter().any(|f| f.rule == "supply-result" && f.detail.contains("U1 1.758 V (-42 mV)")), "{:?}", r.findings);
+    let r = check(&b, "load U1 +1V8 1000"); assert!(r.findings.iter().any(|f| f.rule == "supply_voltages" && f.detail.contains("U1 1.758 V (-42 mV)")), "{:?}", r.findings);
 }
 
 /// Where a supply is fed is only guessed when one place is likely: a filter's coil or one of two connectors is not it.
@@ -300,7 +300,7 @@ fn pad_at(r: &str, x: f64, y: f64) -> String { part(r, x, y, &[("1", 0.0, 0.0, "
     says(u("power_in") + &pad_at("J1", 0.0, 0.0) + &pad_at("J2", 20.0, 0.0), "source VCC REF.PAD");
     says(u("power_in") + &pad_at("FB1", 0.0, 0.0), "source VCC REF.PAD");
     // and before any current is given, the note names such a supply and asks for the line; with it, only for the currents
-    let b = board(TWO, &(u("power_in") + &pad_at("FB1", 0.0, 0.0))); let asks = |text: &str| check(&b, text).findings.iter().find(|f| f.rule == "supply-currents").map(|f| (f.detail.contains("Supplies: VCC, OTHER."), f.detail.contains("not clear what feeds VCC, OTHER")));
+    let b = board(TWO, &(u("power_in") + &pad_at("FB1", 0.0, 0.0))); let asks = |text: &str| check(&b, text).findings.iter().find(|f| f.rule == "supply_currents").map(|f| (f.detail.contains("Supplies: VCC, OTHER."), f.detail.contains("not clear what feeds VCC, OTHER")));
     assert_eq!(asks(""), Some((true, true))); assert!(asks("source VCC FB1.1\nsource OTHER U1.2").is_some_and(|(_, unclear)| !unclear));
 }
 
@@ -308,11 +308,11 @@ fn pad_at(r: &str, x: f64, y: f64) -> String { part(r, x, y, &[("1", 0.0, 0.0, "
 #[test] fn a_load_is_not_a_wire() {
     let b = board(TWO, &(pad_at("J1", 0.0, 0.0) + &part("U1", 10.0, 0.0, &[("1", 0.0, 0.0, "VCC", "power_in"), ("2", 10.0, 0.0, "VCC", "power_in")]) + &pad_at("U2", 30.0, 0.0)
         + &track("VCC", "F.Cu", 0.25, &[(0.0, 0.0), (10.0, 0.0)]) + &track("VCC", "F.Cu", 0.25, &[(20.0, 0.0), (30.0, 0.0)])));
-    let r = check(&b, "load U2 VCC 100"); assert_eq!(rules(&r).iter().filter(|r| **r == "not-checked").count(), 1); assert_eq!(r.checked.supplies, 0);
+    let r = check(&b, "load U2 VCC 100"); assert_eq!(rules(&r).iter().filter(|r| **r == "not_checked").count(), 1); assert_eq!(r.checked.supplies, 0);
     // fed from the connector, for want of anything better; the voltage is not known, so the loss is held to 100 mV
-    let r = check(&b, "load U1 VCC 5000\nlimit heat 999"); let d = r.findings.iter().find(|f| f.rule == "supply-drop").unwrap();
+    let r = check(&b, "load U1 VCC 5000\nlimit heat 999"); let d = r.findings.iter().find(|f| f.rule == "supply_drop").unwrap();
     assert!(d.detail.contains("J1.1") && d.detail.contains("voltage is not known"), "{}", d.detail);
-    assert!(!rules(&check(&b, "load U1 VCC 5000\nlimit heat 999\nvoltage VCC 12")).contains(&"supply-drop"));
+    assert!(!rules(&check(&b, "load U1 VCC 5000\nlimit heat 999\nvoltage VCC 12")).contains(&"supply_drop"));
 }
 
 #[test] fn voltages_by_name() {
@@ -323,7 +323,7 @@ fn pad_at(r: &str, x: f64, y: f64) -> String { part(r, x, y, &[("1", 0.0, 0.0, "
 #[test] fn unfilled_zones_are_said_and_the_checks_can_be_turned_off() {
     let body = supplied(12.0) + "(zone (net \"GND\") (layer \"B.Cu\") (polygon (pts (xy 0 0) (xy 9 0) (xy 9 9))))";
     let r = check(&board(TWO, &body), "");
-    assert_eq!(rules(&r), ["not-checked"]); assert!(r.findings[0].detail.contains("not filled"));
+    assert_eq!(rules(&r), ["not_checked"]); assert!(r.findings[0].detail.contains("not filled"));
     let b = board(TWO, &supplied(12.0));
     assert!(check(&b, "auto off").idle());
     for off in ["auto off decap", "auto off decap U1", "auto off decap +3V3", "auto off decap /+3V3", "limit decap 12.5"] { assert!(check(&b, &format!("auto off supply\n{off}")).findings.is_empty(), "{off}") }
@@ -363,3 +363,12 @@ fn pad_at(r: &str, x: f64, y: f64) -> String { part(r, x, y, &[("1", 0.0, 0.0, "
         for f in &r.findings { eprintln!("  {} {} | {} | {}", f.severity, f.rule, f.title, f.detail) }
     }
 }
+#[test] fn names_read_as_kicad_shows_them() {
+    assert_eq!([both("USB_D+", "USB_D-"), both("CANH", "CANL"), both("TXP_1", "TXN_1"), both("P", "N")], ["USB_D+/-", "CANH/L", "TXP_1 / TXN_1", "P / N"]);
+    // a slash in a net's name is "{slash}" in the file: shown as a slash, found by either, and the anchor keeps the file's
+    let b = board(TWO, &(part("U1", 0.0, 0.0, &[("1", 0.0, 0.0, "/A{slash}VDD", "power_in"), ("2", 0.0, 5.0, "GND", "power_in")]) + &part("J1", 9.0, 0.0, &[("1", 0.0, 0.0, "/A{slash}VDD", "passive")])));
+    let r = check(&b, "auto off supply"); let x = &r.findings[0];
+    assert!(x.title == "U1: no decoupling capacitor on A/VDD" && !x.detail.contains("{slash}") && x.anchors[0].net == "/A{slash}VDD", "{x:?}");
+    for n in ["A/VDD", "A{slash}VDD", "/A/VDD"] { assert!(rules(&check(&b, &format!("auto off supply\nauto off decap {n}"))).is_empty(), "{n}") }
+}
+#[test] fn a_hair_over_a_limit_is_within_it() { assert_eq!([10_000_000, 10_040_000, 10_060_000, 9_000_000].map(|v| over(v, 10_000_000)), [false, false, true, false]); }
