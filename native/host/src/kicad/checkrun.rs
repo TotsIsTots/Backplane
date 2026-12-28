@@ -1333,13 +1333,35 @@ async fn finish(hub: &Arc<Hub>, pro: &str, s: &str, rev: &str, o: Outcome, took:
     if s == "drc" && ran { formal_after_drc(hub, pro).await }
     wake();
 }
-/// The proved invariants (kicad/formal: what DRC does not check, each check sound by a Lean theorem) of a board that has a rules
-/// file beside it (`<board>.kicad_formal`), as their own source, read again after each DRC of the board. No rules file: nothing.
+/// What kicad/formal finds on a board that DRC does not look for, read again after each DRC of it: the board checks (`derive`: found on
+/// the board itself, no rules needed) and, with a rules file beside it (`<board>.kicad_formal`), the proved invariants it asks for. Each
+/// is a source of its own; one with nothing to say about this board (no rules file, no supply pins or pairs) leaves the list.
 async fn formal_after_drc(hub: &Arc<Hub>, pro: &str) {
+    use super::formal::{self, derive};
     let Some(pcb) = with(pro, |p| p.files.pcb.clone()).filter(|p| !p.is_empty()) else { return };
     let path = std::path::PathBuf::from(pcb);
-    let Some(fs) = tokio::task::spawn_blocking(move || super::formal::rules_path(&path).is_file().then(|| super::formal::check_file(&path))).await.unwrap_or_default() else { return };
-    let _ = set_findings(hub, pro, super::formal::SOURCE, fs.iter().map(formal_finding).collect(), json!({"label": "Proved invariants"})).await;
+    let Ok((proved, report)) = tokio::task::spawn_blocking(move || {
+        let rules = formal::rules_text(&path);
+        let board = std::fs::read(&path).ok().and_then(|b| formal::extract::pcb(&b));
+        (rules.is_some().then(|| formal::check_file(&path)), board.map(|b| derive::check(&b, rules.as_deref().unwrap_or(""))))
+    }).await else { return };
+    match proved {
+        Some(fs) => { let _ = set_findings(hub, pro, formal::SOURCE, fs.iter().map(formal_finding).collect(), json!({"label": "Proved invariants"})).await; }
+        None => drop_source(hub, pro, formal::SOURCE).await,
+    }
+    match report {
+        Some(r) if !r.idle() => {
+            let meta = json!({"label": derive::LABEL, "checked": {"pins": r.checked.pins, "pairs": r.checked.pairs, "supplies": r.checked.supplies}});
+            let _ = set_findings(hub, pro, derive::SOURCE, r.findings, meta).await;
+        }
+        Some(_) => drop_source(hub, pro, derive::SOURCE).await,
+        None => {} // the board cannot be read just now (KiCad is saving it): what was found stays, and reads stale
+    }
+}
+/// A source that no longer applies to a project leaves its list, with its findings.
+async fn drop_source(hub: &Arc<Hub>, pro: &str, source: &str) {
+    { let mut m = state().lock().unwrap(); let Some(p) = m.get_mut(pro) else { return }; if p.ext.remove(source).is_none() { return } save(hub, pro, p); }
+    publish(hub, pro).await;
 }
 /// A proved check's finding in the list's form: its invariant as the rule, its place as the anchor.
 pub fn formal_finding(f: &super::checks::Finding) -> Finding {
@@ -1647,6 +1669,40 @@ mod tests {
     }
 
     /// Six edits in a row: each starts from the check the one before ended with, until any file that check read is another one.
+    /// The board checks reach the list with no rules file; one beside the board adds the proved invariants and changes the limits; without
+    /// it they leave again, and a board with nothing to check has no row for either.
+    #[tokio::test(flavor = "multi_thread")] async fn board_checks_need_no_rules_file() {
+        use crate::files::kicad::formal::{self, derive};
+        let d = crate::plat::tmp::dir("checkrun-derive"); let (p, home) = (d.join("p"), d.join("hub"));
+        std::fs::create_dir_all(&p).unwrap(); std::fs::create_dir_all(&home).unwrap();
+        let (pro, pcb) = (p.join("a.kicad_pro"), p.join("a.kicad_pcb"));
+        let board = |body: &str| format!("(kicad_pcb (version 20241229) (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal)) {body})");
+        let part = |r: &str, x: u32, a: &str| format!("(footprint \"x\" (layer \"F.Cu\") (at {x} 10) (property \"Reference\" \"{r}\") (pad \"1\" smd rect (at 0 0) (size 1 1) (layers \"F.Cu\") (net \"VCC\") (pintype \"{a}\")) (pad \"2\" smd rect (at 0 3) (size 1 1) (layers \"F.Cu\") (net \"GND\") (pintype \"passive\")))");
+        std::fs::write(&pro, "{}").unwrap();
+        std::fs::write(&pcb, board(&format!("{} {} (segment (start 10 10) (end 40 10) (width 0.2) (layer \"F.Cu\") (net \"VCC\"))", part("U1", 10, "power_in"), part("C1", 40, "passive")))).unwrap();
+        let cfg = crate::hub::Cfg { home, version: "0.0.0".into(), commit: "c".into(), listen: "127.0.0.1:0".into(), os: "linux".into(), arch: "x64".into() };
+        let hub = Hub::start(cfg, Arc::new(crate::presenter::Canned { reply: json!({}) })).await.unwrap();
+        hub.commit(&json!({"$":"ProjectCreated","id":"p1","title":"a","root":p.to_string_lossy(),"at":1})).await.unwrap();
+        let pro = named(&hub, &json!({"project": pro.to_string_lossy()})).await.unwrap();
+        let rows = |s: &str| with(&pro, |x| x.ext.get(s).map(|e| e.findings.iter().map(|f| f.rule.clone()).collect::<Vec<_>>())).unwrap();
+        formal_after_drc(&hub, &pro).await;
+        assert_eq!(rows(derive::SOURCE), Some(vec!["decoupling".to_string()])); assert_eq!(rows(formal::SOURCE), None);
+        let v = with(&pro, |x| summary(&pro, x, now_ms())).unwrap();
+        assert_eq!((&v["sources"][derive::SOURCE]["label"], &v["sources"][derive::SOURCE]["counts"]["warning"]), (&json!(derive::LABEL), &json!(1)));
+        assert!(!find(&pro, &with(&pro, |x| x.ext[derive::SOURCE].findings[0].id.clone()).unwrap()).unwrap().fix.is_empty(), "the agent is told what to do");
+        let rules = formal::rules_path(&pcb);
+        std::fs::write(&rules, "\u{feff}limit decap 31\r\nmoat 1 20 5 25 15\r\n").unwrap();
+        formal_after_drc(&hub, &pro).await;
+        assert_eq!(rows(derive::SOURCE), Some(vec![]), "checked, and nothing found"); assert_eq!(rows(formal::SOURCE), Some(vec!["moat".to_string()]));
+        std::fs::write(&pcb, "(kicad_pcb").unwrap();
+        formal_after_drc(&hub, &pro).await;
+        assert_eq!(rows(derive::SOURCE), Some(vec![]), "a board half written changes nothing");
+        std::fs::remove_file(&rules).unwrap();
+        std::fs::write(&pcb, board("")).unwrap();
+        formal_after_drc(&hub, &pro).await;
+        assert_eq!((rows(derive::SOURCE), rows(formal::SOURCE)), (None, None));
+    }
+
     #[cfg(unix)] #[tokio::test(flavor = "multi_thread")] async fn an_edits_check_is_the_next_edits_before_until_a_file_it_read_changes() {
         let d = crate::plat::tmp::dir("checkrun-kept"); let (p, home) = (d.join("p"), d.join("hub"));
         for f in ["sheets", "own.pretty"] { std::fs::create_dir_all(p.join(f)).unwrap() } std::fs::create_dir_all(&home).unwrap();

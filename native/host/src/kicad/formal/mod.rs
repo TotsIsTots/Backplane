@@ -19,10 +19,15 @@
 //! | `schematic` | `Eda/Schematic.lean` | `checkRefine_sound`, `checkSchGeom_sound` |
 //! | `ir` | `Eda/IR.lean` | the serialized board and the report: Lean and Rust print the same text |
 //!
+//! `derive` is the part that needs no rules file: it finds the supply pins, capacitors and differential pairs of a board itself and
+//! checks them against default limits (docs/board-checks.md). It uses the kernels above, but its limits are engineering defaults
+//! and what it takes for a pair or a supply is a guess from names and pin types, so what it reports are warnings, not proofs.
+//!
 //! `extract` reads a real .kicad_pcb / .kicad_sch through `kicad::sexpr` into that IR, and `findings` turns the report into
 //! `checks::Finding`s. The agreement of the two implementations is tested (`tests.rs`): on written corner cases, on generated
 //! ones, and on real boards, against the Lean program (`lake exe edacheck`) and against its recorded output.
 pub mod creepage;
+pub mod derive;
 pub mod engineering;
 pub mod extract;
 pub mod geom;
@@ -34,6 +39,7 @@ pub mod polygon;
 pub mod power;
 pub mod schematic;
 pub mod signal;
+#[cfg(test)] mod derive_tests;
 #[cfg(test)] mod tests;
 
 use super::checks::{finding, Finding};
@@ -109,9 +115,22 @@ pub fn check_board(pcb: &[u8], rules: &str) -> Result<(Vec<Finding>, String), St
 /// The rules file of a board: `<board>.kicad_formal` beside `<board>.kicad_pcb`.
 pub fn rules_path(pcb: &std::path::Path) -> std::path::PathBuf { pcb.with_extension("kicad_formal") }
 
+/// A rules file's text as an editor left it (None: there is none). Windows editors put a byte-order mark first, and a PowerShell
+/// redirect writes UTF-16: read as plain UTF-8 the first would spoil the first rule and the second the whole file.
+pub fn rules_text(pcb: &std::path::Path) -> Option<String> { std::fs::read(rules_path(pcb)).ok().map(|b| decode(&b)) }
+fn decode(b: &[u8]) -> String {
+    let wide = |b: &[u8], f: fn([u8; 2]) -> u16| String::from_utf16_lossy(&b.chunks_exact(2).map(|c| f([c[0], c[1]])).collect::<Vec<u16>>());
+    match b {
+        [0xEF, 0xBB, 0xBF, r @ ..] => String::from_utf8_lossy(r).into_owned(),
+        [0xFF, 0xFE, r @ ..] => wide(r, u16::from_le_bytes),
+        [0xFE, 0xFF, r @ ..] => wide(r, u16::from_be_bytes),
+        _ => String::from_utf8_lossy(b).into_owned(),
+    }
+}
+
 /// The findings of a saved board with a rules file beside it (none without one), and of its schematic if the rules ask.
 pub fn check_file(pcb: &std::path::Path) -> Vec<Finding> {
-    let Ok(rules) = std::fs::read_to_string(rules_path(pcb)) else { return vec![] };
+    let Some(rules) = rules_text(pcb) else { return vec![] };
     let mut fs = match std::fs::read(pcb).map_err(|e| e.to_string()).and_then(|bytes| check_board(&bytes, &rules)) {
         Ok((fs, _)) => fs,
         Err(e) => vec![finding(SOURCE, "error", "formal/input", &e, &pcb.to_string_lossy())],

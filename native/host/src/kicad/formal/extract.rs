@@ -33,9 +33,10 @@ fn xy(x: &Sx) -> Pt { pt(nmf(x, 0), nmf(x, 1)) }
 /// Millimetres as text, for messages.
 pub fn mm(v: Z) -> String { let s = if v < 0 { "-" } else { "" }; let a = v.abs(); format!("{}{}.{:03}", s, a / 1_000_000, a % 1_000_000 / 1000) }
 
-/// A footprint pad as the rules name it ("U3.4"), with its index in `Board.pads`.
+/// A footprint pad as the rules name it ("U3.4"), with its index in `Board.pads`, its footprint's in `Pcb.refs` and the schematic
+/// pin's type as KiCad wrote it on the pad ("power_in"; "" on a board that did not come from a schematic).
 #[derive(Clone, Debug)]
-pub struct PadRef { pub name: String, pub pad: usize, pub centre: Pt }
+pub struct PadRef { pub name: String, pub pad: usize, pub centre: Pt, pub part: usize, pub kind: String }
 
 /// A board read from a .kicad_pcb.
 #[derive(Clone, Debug, Default)]
@@ -48,6 +49,8 @@ pub struct Pcb {
     pub pads: Vec<PadRef>,
     /// footprint references, by `Box3.id` and by the pad ids' footprint
     pub refs: Vec<String>,
+    /// each footprint's library name ("Connector_USB:USB_A"), as `refs`
+    pub libs: Vec<String>,
     /// tracks as drawn (the IR's diagonal tracks are cut into collinear pieces, see `split`)
     pub raw_tracks: Vec<Track>,
     /// track drill of each via, by position in `Board.vias`
@@ -55,6 +58,8 @@ pub struct Pcb {
     /// Edge.Cuts rectangles: the outline and milled slots drawn as rectangles or as four lines
     pub edge_rects: Vec<Rect>,
     pub thickness: Z,
+    /// zones of a net that hold no filled copper in the file
+    pub unfilled: usize,
     /// what a track, via, pad or fill id points at, for messages: (kind, text)
     pub what: HashMap<(usize, usize), String>,
 }
@@ -160,6 +165,7 @@ pub fn pcb(bytes: &[u8]) -> Option<Pcb> {
             }
             "zone" => {
                 let net = b.net_id(&net_name(&x, &table));
+                if net != 0 && x.all("filled_polygon").next().is_none() { b.unfilled += 1 }
                 for fp in x.all("filled_polygon") {
                     let Some(layer) = b.layer(fp.attr("layer")) else { continue };
                     let poly: Vec<Pt> = fp.get("pts").all("xy").map(xy).collect();
@@ -201,6 +207,7 @@ fn footprint(b: &mut Pcb, x: &Sx, table: &HashMap<String, String>) {
         .or_else(|| x.args().iter().find(|c| c.name() == "fp_text" && c.arg(0) == "reference").map(|c| c.arg(1).to_string())).unwrap_or_default();
     let fp_index = b.refs.len();
     b.refs.push(refd.clone());
+    b.libs.push(x.arg(0).to_string());
     let back = x.attr("layer") == "B.Cu";
     let last = b.layers.len() - 1;
     for p in x.all("pad") {
@@ -222,7 +229,7 @@ fn footprint(b: &mut Pcb, x: &Sx, table: &HashMap<String, String>) {
         let name = format!("{}.{}", refd, p.arg(0));
         b.what.insert((2, id), format!("pad {} [{}]", name, b.nets[net]));
         b.model.board.pads.push(Pad { id, net, l0, l1, r: Rect::new(c.x - hx, c.y - hy, c.x + hx, c.y + hy) });
-        b.pads.push(PadRef { name, pad: id, centre: c });
+        b.pads.push(PadRef { name, pad: id, centre: c, part: fp_index, kind: p.attr("pintype").to_string() });
     }
     // the courtyard's bounding box, as a component envelope of the default height (a rule `height REF MM` sets it)
     let side = if back { "B.CrtYd" } else { "F.CrtYd" };
@@ -251,13 +258,16 @@ const JOIN_MA: Z = 1_000_000;
 /// A net's copper as a graph: nodes are pads, vias, zone fills and track ends; an edge is `(u, v, ampacity mA, length nm)`.
 ///  - a track is cut at every track end and via of the net lying on its centre line, each piece an edge of the track's ampacity
 ///    (`trace_ampacity`) and floor length;
-///  - a track end or via inside a pad joins it (no limit, no length); a track crossing a pad joins it at the track's ampacity; a track end on a via joins it at the barrel's ampacity
+///  - a track end or via inside a pad joins it (no limit, no length); a pad a track crosses cuts it, as a via does; a track end on a via joins it at the barrel's ampacity
 ///    (`via_ampacity`), so vias in parallel add up and one via is a neck;
 ///  - everything of the net inside one zone fill on its layer (a pad also when the fill's thermal spokes reach into it) is joined pairwise at `PLANE_MA`, by the straight distance between
 ///    the two (a lower bound of the way through the plane).
-pub struct NetGraph { pub n: usize, pub edges: Vec<(usize, usize, Z, Z)>, pub pad_node: HashMap<usize, usize> }
+/// `at`: where each node is.
+pub struct NetGraph { pub n: usize, pub edges: Vec<(usize, usize, Z, Z)>, pub pad_node: HashMap<usize, usize>, pub at: Vec<Pt> }
 
-pub fn net_graph(b: &Pcb, net: usize) -> NetGraph {
+pub fn net_graph(b: &Pcb, net: usize) -> NetGraph { net_graph_rated(b, net, &|_, w| trace_ampacity(w)) }
+/// `net_graph` with the ampacity of a track given by its layer and width.
+pub fn net_graph_rated(b: &Pcb, net: usize, rated: &dyn Fn(usize, Z) -> Z) -> NetGraph {
     let bd = &b.model.board;
     let mut n = 0usize;
     let mut edges: Vec<(usize, usize, Z, Z)> = vec![];
@@ -273,22 +283,22 @@ pub fn net_graph(b: &Pcb, net: usize) -> NetGraph {
     // tracks, cut where another end or a via sits on them
     for t in &tracks {
         let mut on: Vec<(Z, usize)> = point.iter().filter(|((l, p), _)| *l == t.layer && on_seg(*p, t.a, t.b)).map(|((_, p), i)| (dist2(t.a, *p), *i)).collect();
+        // a pad the track runs across without ending in it (a row of pins strapped by one track) cuts it where it passes nearest the
+        // pad's middle: copper on both sides of the pad, and the way to the pad as long from either end as it is
+        on.extend(pads.iter().filter(|pd| pd.l0 <= t.layer && t.layer <= pd.l1 && !pd.r.has(t.a) && !pd.r.has(t.b) && !seg_avoids_rect(t.a, t.b, &pd.r)).map(|pd| {
+            let (dx, dy, l2) = (t.b.x - t.a.x, t.b.y - t.a.y, dist2(t.a, t.b).max(1));
+            let k = (((pd.r.x0 + pd.r.x1) / 2 - t.a.x) * dx + ((pd.r.y0 + pd.r.y1) / 2 - t.a.y) * dy).clamp(0, l2);
+            (dist2(t.a, pt(t.a.x + dx * k / l2, t.a.y + dy * k / l2)), pad_node[&pd.id])
+        }));
         on.extend(vias.iter().zip(&via_node).filter(|((_, v), _)| v.l0 <= t.layer && t.layer <= v.l1 && on_seg(v.c, t.a, t.b) && !point.contains_key(&(t.layer, v.c))).map(|((_, v), i)| (dist2(t.a, v.c), *i)));
         on.sort();
-        for w in on.windows(2) { if w[0].1 != w[1].1 { edges.push((w[0].1, w[1].1, trace_ampacity(t.w), isqrt(w[1].0).unwrap_or(0) - isqrt(w[0].0).unwrap_or(0))) } }
+        for w in on.windows(2) { if w[0].1 != w[1].1 { edges.push((w[0].1, w[1].1, rated(t.layer, t.w), isqrt(w[1].0).unwrap_or(0) - isqrt(w[0].0).unwrap_or(0))) } }
     }
     // joins
     for ((layer, p), i) in &point {
         for pd in &pads { if pd.l0 <= *layer && *layer <= pd.l1 && pd.r.has(*p) { edges.push((*i, pad_node[&pd.id], JOIN_MA, 0)) } }
         for ((vi, v), vn) in vias.iter().zip(&via_node) { if v.l0 <= *layer && *layer <= v.l1 && dist2(v.c, *p) <= (v.dia / 2) * (v.dia / 2) { edges.push((*i, *vn, via_ampacity(b.drills[*vi]), 0)) } }
     }
-    // a track that runs across a pad without ending in it (a row of pins strapped by one track) joins it where it passes
-    for t in &tracks { for pd in &pads {
-        if pd.l0 <= t.layer && t.layer <= pd.l1 && !pd.r.has(t.a) && !pd.r.has(t.b) && !seg_avoids_rect(t.a, t.b, &pd.r) {
-            let c = pt((pd.r.x0 + pd.r.x1) / 2, (pd.r.y0 + pd.r.y1) / 2);
-            edges.push((point[&(t.layer, t.a)], pad_node[&pd.id], trace_ampacity(t.w), len(t.a, c)));
-        }
-    } }
     for ((vi, v), vn) in vias.iter().zip(&via_node) { for pd in &pads { if pd.l0 <= v.l1 && v.l0 <= pd.l1 && pd.r.has(v.c) { edges.push((*vn, pad_node[&pd.id], via_ampacity(b.drills[*vi]), 0)) } } }
     // planes
     for f in bd.fills.iter().filter(|f| f.net == net) {
@@ -301,7 +311,11 @@ pub fn net_graph(b: &Pcb, net: usize) -> NetGraph {
         for i in 0..inside.len() { for j in i + 1..inside.len() { edges.push((inside[i].0, inside[j].0, PLANE_MA, len(inside[i].1, inside[j].1))) } }
     }
     edges.sort();
-    NetGraph { n, edges, pad_node }
+    let mut at = vec![pt(0, 0); n];
+    for p in &pads { at[pad_node[&p.id]] = pt((p.r.x0 + p.r.x1) / 2, (p.r.y0 + p.r.y1) / 2) }
+    for ((_, v), i) in vias.iter().zip(&via_node) { at[*i] = v.c }
+    for ((_, p), i) in &point { at[*i] = *p }
+    NetGraph { n, edges, pad_node, at }
 }
 
 /// A board's rules: one per line, names and millimetres, `#` starts a comment. Read into IR specs against the board:
@@ -320,6 +334,7 @@ pub fn net_graph(b: &Pcb, net: usize) -> NetGraph {
 /// imp ID NET LAYER ETCH ZLO_OHM ZHI_OHM W_MM:Z_OHM W_MM:Z_OHM...
 /// skew ID NETP NETN TPD_LO TPD_HI BUDGET                ps/mm, ps/mm, ps
 /// stack ..., divider ..., thermal ...                   integer fields as in the IR
+/// load, source, limit, auto                             read by `derive` (the checks that need no rules)
 /// ```
 /// Errors (an unknown net, pad or layer) are returned as lines; a rule with an error is left out.
 pub fn rules(b: &mut Pcb, text: &str) -> Vec<String> {
@@ -352,6 +367,7 @@ fn rule(b: &mut Pcb, t: &[&str]) -> Result<Option<Spec>, String> {
             Spec::Loop(LoopSpec { id: id(1)?, amax2: d(2)? * 2_000_000, net: net(3)?, l0: layer(4)?, l1: layer(5)?, sens: net(6)?, keep: rect(7)?, poly })
         }
         "keepout3d" => Spec::Keepout3d(id(1)?),
+        k if super::derive::WORDS.contains(&k) => return Ok(None),
         "schematic" => return Ok(None), // read by `check_file`: the sheet beside the board
         "height" => {
             let (r, h) = (t.get(1).copied().unwrap_or(""), d(2)?);

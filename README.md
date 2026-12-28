@@ -175,7 +175,7 @@ The native desktop app (**GPUI**, `native/gpui`), browser UI (`web/`), and nativ
 | Topic | Guides |
 | --- | --- |
 | **Getting started** | [Install](docs/install.md) · [Onboarding](docs/onboarding.md) · [Settings](docs/settings.md) · [Secrets](docs/secrets.md) · [Telemetry](docs/telemetry.md) |
-| **CAD & fabrication** | [KiCad IPC](docs/kicad-ipc.md) · [Mechanical CAD](docs/mechanical.md) · [Design review](docs/design-review.md) · [Ordering](docs/order.md) |
+| **CAD & fabrication** | [KiCad IPC](docs/kicad-ipc.md) · [Mechanical CAD](docs/mechanical.md) · [Design review](docs/design-review.md) · [Board checks](docs/board-checks.md) · [Ordering](docs/order.md) |
 | **Orchestration** | [Bots, rooms & routines](docs/bots.md) · [Swarms](docs/SWARM.md) · [Uberbot](docs/uber.md) · [Git & worktrees](docs/git.md) · [Terminals](docs/terminal.md) · [Voice](docs/voice.md) |
 | **Development** | [`AGENTS.md`](AGENTS.md) · [Hub API](docs/HUB-API.md) · [Phone protocol](docs/PHONE-DATA.md) · [Mobile apps](mobile/README.md) · [iOS build](docs/ios-build.md) |
 

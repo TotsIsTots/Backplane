@@ -35,4 +35,4 @@ Not proved, and stated so:
 - impedance comes from the fabricator's width table, not from a field solver.
 
 A board's rules are a text file beside it, `<board>.kicad_formal` (format in `extract.rs`); with one, the findings appear after
-each DRC as the source `formal`.
+each DRC as the source `formal`. The checks that need no rules file (`derive.rs`, source `layout`) are not proofs: `docs/board-checks.md`.
