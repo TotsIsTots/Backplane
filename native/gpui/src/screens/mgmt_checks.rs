@@ -205,7 +205,7 @@ pub fn select(app: &mut Backplane, id: &str, cx: &mut Context<Backplane>) {
         let probe = format!("difference;at={}", s(&f, "at")); // i18n-ok: a probe's text, not drawn
         let _ = app.tx.try_send(Command::Action("view-probe".into(), probe.clone()));
         // zoomed on once the page shows that probe (xprobe::zoom_pending)
-        app.screens.xprobe.zoom = Some((probe, std::time::Instant::now()));
+        (app.screens.xprobe.zoom, app.screens.xprobe.place) = (Some((probe, std::time::Instant::now())), None);
         app.ui_epoch += 1; cx.notify(); return
     }
     let _ = app.tx.try_send(Command::Rpc("kicad.checks.focus".into(), Secret(json!({"project": project(app), "id": id})), "xsel"));

@@ -123,11 +123,14 @@ pub fn got_select(app: &mut Backplane, v: &Value) {
     eprintln!("GPUI_LOG {}", json!({"event": "xprobe_select", "ok": v["ok"], "kicad": r["kicad"], "via": r["via"], "found": r["found"], "not_found": r["not_found"], "probe": r["probe"], "error": v["error"]}));
     if let Some(z) = app.screens.xprobe.zoom.as_mut() { if z.0.is_empty() { z.0 = r["probe"].as_str().unwrap_or("").to_string(); } }
     if r["probe"].as_str().map_or(true, str::is_empty) { app.screens.xprobe.zoom = None; }
+    app.screens.xprobe.place = place(r).filter(|_| app.screens.xprobe.zoom.is_some());
 }
+/// The place in a select's answer, when it gives one.
+pub fn place(r: &Value) -> Option<[f32; 2]> { Some([r["at"][0].as_f64()? as f32, r["at"][1].as_f64()? as f32]) }
 /// While drawing the viewer: a zoom waiting for the hub's probe, done once the page shows it with a drawing and a size (given up after 15 s).
 pub fn zoom_pending(app: &mut Backplane) {
     let Some((want, at)) = app.screens.xprobe.zoom.clone() else { return };
-    if at.elapsed() > std::time::Duration::from_secs(15) { app.screens.xprobe.zoom = None; return }
+    if at.elapsed() > std::time::Duration::from_secs(15) { (app.screens.xprobe.zoom, app.screens.xprobe.place) = (None, None); return }
     let v = app.data["thread"]["viewer"].clone();
     if want.is_empty() || v["probe"].as_str() != Some(want.as_str()) { return }
     let panes = v["panes"].as_array().cloned().unwrap_or_default();
@@ -139,7 +142,12 @@ pub fn zoom_pending(app: &mut Backplane) {
     app.screens.xprobe.zoom = None;
     eprintln!("GPUI_LOG {}", json!({"event": "xprobe_zoom", "probe": want, "slots": slots.iter().map(|s| s.0).collect::<Vec<_>>()}));
     let card = super::plot::card(&want);
-    for (s, _) in slots { app.screens.pv(s).card = card.clone(); super::plotview::bring_into_view(app, s); }
+    let place = app.screens.xprobe.place.take();
+    for (s, k) in slots {
+        app.screens.pv(s).card = card.clone();
+        // the place is the board's (its plot's key starts with 0); the schematic beside it shows the net as ever
+        match place.filter(|_| k.starts_with("0|")) { Some(p) => super::plotview::show_place(app, s, p), None => super::plotview::bring_into_view(app, s) }
+    }
 }
 /// A piece tapped in a viewer, selected in the KiCad open for the project (the hub skips it when none is; the viewers keep their own probe).
 pub fn tapped(app: &mut Backplane, card: &super::plot::Card) {
@@ -158,5 +166,7 @@ pub struct State {
     pub design: std::rc::Rc<Design>,
     /// A zoom waiting for the hub's probe ("" until the select answers), and since when.
     pub zoom: Option<(String, std::time::Instant)>,
+    /// Where on the board that zoom goes (millimetres), when what is lit runs too far to say: a finding on a net.
+    pub place: Option<[f32; 2]>,
 }
 

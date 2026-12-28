@@ -295,6 +295,12 @@ pub fn select_params(f: &Finding) -> Value {
     json!({"references": refs, "pins": pins, "nets": nets, "show": if doc == "sch" { "SCH" } else { "PCB" }, "zoom": true})
 }
 
+/// Where on the board a finding of a net alone is, in millimetres: a net can run over all of it, so its name does not say where to look.
+/// None when a part or pin does.
+pub fn spot(f: &Finding) -> Option<[f64; 2]> {
+    if f.anchors.iter().any(|a| !a.pin.is_empty() || !a.reference.is_empty()) { return None }
+    f.anchors.first().filter(|a| a.doc == "pcb" && a.at).map(|a| [a.x, a.y])
+}
 /// The message "Fix with agent" sends: everything the agent needs to find and fix this one finding, by name and place.
 pub fn fix_message(f: &Finding, pro: &str) -> String {
     // a file's finding (fab output against its board): the fix is the task (re-export), the finding where and why
@@ -465,6 +471,10 @@ pub fn chip(drc: Option<(&str, Counts, bool)>, erc: Option<(&str, Counts, bool)>
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn a_net_is_shown_where_the_finding_is_and_a_part_by_its_name() {
+        let at = |reference: &str, doc: &str| spot(&Finding { anchors: vec![Anchor { doc: doc.into(), net: "USB_D+".into(), reference: reference.into(), x: 80.1, y: 68.9, at: true, ..Default::default() }], ..Default::default() });
+        assert_eq!((at("", "pcb"), at("U5", "pcb"), at("", "sch")), (Some([80.1, 68.9]), None, None)); assert_eq!(spot(&Finding::default()), None);
+    }
     #[test] fn the_agent_is_told_what_a_board_check_found() {
         let f = |source: &str| Finding { source: source.into(), severity: "warning".into(), rule: "crosstalk".into(), title: "FB: disturbed by SW".into(), detail: "By about 119 mV.".into(), ..Default::default() };
         let m = fix_message(&f("layout"), "/p/a.kicad_pro");

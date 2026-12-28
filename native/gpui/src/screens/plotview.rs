@@ -1714,6 +1714,14 @@ pub fn bring_into_view(app: &mut Backplane, slot: usize) {
     let lit = app.screens.pv(slot).lit.clone();
     frame_on(app, slot, &lit);
 }
+/// The box shown round a place on the board (its millimetres; a plot is in micrometres): 16 mm across, enough to know where one is.
+pub fn place_box([x, y]: [f32; 2]) -> [f32; 4] { [(x - 8.) * 1000., (y - 8.) * 1000., (x + 8.) * 1000., (y + 8.) * 1000.] }
+/// The camera of canvas `slot` on a place on the board.
+pub fn show_place(app: &mut Backplane, slot: usize, at: [f32; 2]) {
+    let pv = app.screens.pv(slot);
+    let Some(bounds) = pv.bounds else { return };
+    pv.view = Some(View::fit(place_box(at), f32::from(bounds.size.width).max(10.), f32::from(bounds.size.height).max(10.))); pv.touched = true;
+}
 /// The camera of canvas `slot` on these pieces, no closer than 12 times the whole drawing's fit.
 pub fn frame_on(app: &mut Backplane, slot: usize, pieces: &[(usize, usize)]) {
     let key = slot_key(app, slot).unwrap_or_default();
@@ -1781,6 +1789,12 @@ mod tests {
     use crate::viewers::layers::Masks;
     use core::prelude::v1::test;
 
+    #[test] fn a_finding_on_a_net_is_shown_where_it_is() {
+        let at = super::super::xprobe::place(&serde_json::json!({"probe": "net USB_D+", "at": [80.1, 68.9]})).unwrap();
+        let v = View::fit(place_box(at), 400., 300.);
+        assert!((v.cx - 80_100.).abs() < 1. && (v.cy - 68_900.).abs() < 1.); let (x, y) = v.to_px(80_100., 68_900., 400., 300.); assert!((x - 200.).abs() < 0.5 && (y - 150.).abs() < 0.5);
+        assert_eq!(super::super::xprobe::place(&serde_json::json!({"probe": "footprint U5;ref=U5"})), None);
+    }
     #[test] fn a_layer_toggle_recomposites_the_fade_and_order_and_copies_no_paths() {
         let mk = |layer: u32, color: u32, alpha: f32| std::sync::Arc::new(Chunk { layer, color, alpha, caps: vec![0., 0., 100., 0., 0.5], ..Default::default() });
         let copper = mk(0, 0xc83434, 1.0); let silk = mk(26, 0xb0b0b0, 0.9);

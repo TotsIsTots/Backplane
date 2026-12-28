@@ -1475,6 +1475,7 @@ pub async fn request(hub: &Arc<Hub>, method: &str, p: &Value) -> Result<Value, S
             }
             let mut out = super::xprobe::select(hub, &sel).await?;
             out["id"] = json!(f.id); out["select"] = sel;
+            if let Some(at) = fd::spot(&f) { out["at"] = json!(at) }
             Ok(out)
         }
         "kicad.checks.fix" => {
