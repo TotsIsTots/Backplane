@@ -5541,6 +5541,7 @@ gpui.mgmt.bom.shared = このシートは複数回使われており、KiCadは�
 gpui.mgmt.fab.review = レビュー：必須{must}・推奨{should}・メモ{notes}
 gpui.mgmt.fab.stackup = 層構成 {id}、外層50 Ωの線幅 {w} mm
 gpui.mgmt.fab.proposed = 提案：
+gpui.mgmt.fab.taken = 製造元が未選択のため {fab} を使用中：
 gpui.mgmt.fab.use = 使う
 gpui.keys.mgmt.bom = 設計の横のBOMパネルを開く・閉じる
 gpui.keys.mgmt.checks = 設計の横のチェックパネルを開く・閉じる

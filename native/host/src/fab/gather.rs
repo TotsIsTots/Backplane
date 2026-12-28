@@ -267,7 +267,7 @@ pub const PCBWAY: Adapter = Adapter { fab: "pcbway", stackups: None, images: &[]
     r!(CAP, PCB, "board_max_x", "free", r#"{"layers":[4,32]}"#, Row("Maximum PCB Size(Dimension)", "Multilayer PCB:", 1, 1.0)),
     r!(CAP, PCB, "board_max_y", "free", r#"{"layers":[4,32]}"#, Row("Maximum PCB Size(Dimension)", "Multilayer PCB:", 0, 1.0)),
 ]};
-const L2: &str = r#"{"layers":[1,2]}"#; const L4: &str = r#"{"layers":[4,4]}"#;
+const L2: &str = r#"{"layers":[1,2]}"#; const L4: &str = r#"{"layers":[4,4]}"#; const L6: &str = r#"{"layers":[6,6]}"#;
 macro_rules! osh { ($page:expr, $w:expr) => { [
     r!($page, PCB, "track_min", "free", $w, Row("Trace Width", "(", 0, 1.0)),
     r!($page, PCB, "space_min", "free", $w, Row("Trace Spacing", "(", 0, 1.0)),
@@ -285,10 +285,12 @@ macro_rules! osh { ($page:expr, $w:expr) => { [
 ] } }
 const OSH2: [Rule; 13] = osh!("two", L2);
 const OSH4: [Rule; 13] = osh!("four", L4);
-const OSH4X: [Rule; 1] = [r!("four", PCB, "pth_to_inner_copper_min", "free", L4, Row("Plated Drill to Internal Layer Copper Clearance", "(", 0, 1.0))];
-const OSH_RULES: [Rule; 27] = { let mut v = [OSH2[0]; 27]; let mut i = 0; while i < 13 { v[i] = OSH2[i]; v[13 + i] = OSH4[i]; i += 1 } v[26] = OSH4X[0]; v };
-/// A third fab: its two- and four-layer service pages.
-pub const OSHPARK: Adapter = Adapter { fab: "oshpark", stackups: None, images: &[], pages: &[("two", "https://docs.oshpark.com/services/two-layer/"), ("four", "https://docs.oshpark.com/services/four-layer/")], rules: &OSH_RULES };
+const OSH6: [Rule; 13] = osh!("six", L6);
+const INNER: Read = Row("Plated Drill to Internal Layer Copper Clearance", "(", 0, 1.0);
+const OSH_X: [Rule; 2] = [r!("four", PCB, "pth_to_inner_copper_min", "free", L4, INNER), r!("six", PCB, "pth_to_inner_copper_min", "free", L6, INNER)];
+const OSH_RULES: [Rule; 41] = { let mut v = [OSH2[0]; 41]; let mut i = 0; while i < 13 { v[i] = OSH2[i]; v[13 + i] = OSH4[i]; v[26 + i] = OSH6[i]; i += 1 } v[39] = OSH_X[0]; v[40] = OSH_X[1]; v };
+/// A third fab: its two-, four- and six-layer service pages.
+pub const OSHPARK: Adapter = Adapter { fab: "oshpark", stackups: None, images: &[], pages: &[("two", "https://docs.oshpark.com/services/two-layer/"), ("four", "https://docs.oshpark.com/services/four-layer/"), ("six", "https://docs.oshpark.com/services/six-layer/")], rules: &OSH_RULES };
 /// A fourth fab: its design classification page, whose pattern and drill class table is an image (read once into the baseline; watched).
 pub const EUROCIRCUITS: Adapter = Adapter { fab: "eurocircuits", stackups: None, images: &[("classes", "classification")],
     pages: &[("classes", "https://www.eurocircuits.com/pcb-design-guidelines-classification/")], rules: &[
@@ -494,3 +496,15 @@ pub async fn refresh_said(hub: &Arc<crate::hub::Hub>, fab: &str) -> Result<Value
 /// A real refresh into the home FAB_LIVE_HOME (a temp home), by hand only: it reaches the fab's pages.
 #[cfg(test)]
 #[test] #[ignore] fn fab_gather_live_refresh() { let Ok(h) = std::env::var("FAB_LIVE_HOME") else { return }; std::env::remove_var("BACKPLANE_AGENTS"); match refresh(Path::new(&h), &std::env::var("FAB_LIVE_FAB").unwrap_or("jlcpcb".into())) { Ok((p, r)) => println!("LIVE rev {} {}", p.rev, r.json()), Err(e) => println!("LIVE error {e}") } }
+
+/// The bundled OSH Park values are what its six-layer page says, each found by its rule.
+#[cfg(test)]
+#[test] fn fab_gather_reads_the_six_layer_page() {
+    let page = include_str!("../../../../test/fab/fixtures/oshpark/six-layer.html");
+    let old = store::baseline("oshpark").unwrap();
+    let (new, rep) = apply(&old, &OSHPARK, &[("two", None), ("four", None), ("six", Some(page.into()))], "2026-12-28");
+    assert_eq!((rep.read, rep.changes.len()), (14, 0), "{:?} {:?}", rep.missing, rep.changes.iter().map(Change::line).collect::<Vec<_>>());
+    assert!(rep.missing.is_empty(), "{:?}", rep.missing); assert_eq!(new.rev, old.rev);
+    let six = super::model::select(&new, "pcb", &super::model::Opts { layers: 6.0, ..Default::default() });
+    assert_eq!(super::model::free_num(&six, "drill_min"), Some(0.2032));
+}

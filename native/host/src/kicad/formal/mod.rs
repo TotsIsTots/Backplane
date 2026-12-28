@@ -37,6 +37,7 @@ pub mod extract;
 pub mod geom;
 pub mod graph;
 pub mod interval;
+pub mod made;
 pub mod ir;
 pub mod pcb;
 pub mod polygon;
@@ -47,6 +48,7 @@ pub mod supply;
 #[cfg(test)] mod crosstalk_tests;
 #[cfg(test)] mod derive_tests;
 #[cfg(test)] mod impedance_tests;
+#[cfg(test)] mod made_tests;
 #[cfg(test)] mod tests;
 
 use super::checks::{finding, Finding};

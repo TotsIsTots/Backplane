@@ -1338,13 +1338,18 @@ async fn finish(hub: &Arc<Hub>, pro: &str, s: &str, rev: &str, o: Outcome, took:
 /// is a source of its own; one with nothing to say about this board (no rules file, no supply pins or pairs) leaves the list.
 async fn formal_after_drc(hub: &Arc<Hub>, pro: &str) {
     use super::formal::{self, derive};
+    // two may run at once (another fab chosen while one works): only what the last to start finds is kept
+    static STARTED: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
+    let turn = { let mut m = STARTED.lock().unwrap(); let n = m.entry(pro.to_string()).or_default(); *n += 1; *n };
     let Some(pcb) = with(pro, |p| p.files.pcb.clone()).filter(|p| !p.is_empty()) else { return };
     let path = std::path::PathBuf::from(pcb);
+    let (root, home) = (crate::fab::panel::root_of_pro(hub, pro).await, hub.cfg.home.clone());
     let Ok((proved, report)) = tokio::task::spawn_blocking(move || {
         let rules = formal::rules_text(&path);
         let board = std::fs::read(&path).ok().and_then(|b| formal::extract::pcb(&b));
-        (rules.as_deref().is_some_and(derive::has_rules).then(|| formal::check_file(&path)), board.map(|b| derive::check(&b, rules.as_deref().unwrap_or(""))))
+        (rules.as_deref().is_some_and(derive::has_rules).then(|| formal::check_file(&path)), board.map(|b| derive::check_for(&b, rules.as_deref().unwrap_or(""), root.and_then(|r| fab_of(&home, &r)).as_ref())))
     }).await else { return };
+    if STARTED.lock().unwrap().get(pro) != Some(&turn) { return }
     match proved {
         Some(fs) => { let _ = set_findings(hub, pro, formal::SOURCE, fs.iter().map(formal_finding).collect(), json!({"label": "Proved invariants"})).await; }
         None => drop_source(hub, pro, formal::SOURCE).await,
@@ -1357,6 +1362,18 @@ async fn formal_after_drc(hub: &Arc<Hub>, pro: &str) {
         Some(_) => drop_source(hub, pro, derive::SOURCE).await,
         None => {} // the board cannot be read just now (KiCad is saving it): what was found stays, and reads stale
     }
+}
+/// The fab a project's board is held against, with the builds it publishes: a rigid board's (they are for those).
+fn fab_of(home: &std::path::Path, root: &std::path::Path) -> Option<super::formal::made::Fab> {
+    let c = crate::fab::choice(root);
+    if c.kind != "pcb" { return None }
+    let p = crate::fab::store::load(home, &c.fab)?;
+    Some(super::formal::made::Fab { id: p.fab, picked: c.by == "picked", stackup: c.options["stackup"].as_str().map(String::from), all: p.stackups })
+}
+/// The board checks once more, for the boards under `root` that have them, when what they rest on beside the board changed (its fab).
+pub async fn board_checks_again(hub: &Arc<Hub>, root: &std::path::Path) {
+    let all: Vec<String> = state().lock().unwrap().iter().filter(|(pro, p)| Path::new(pro).starts_with(root) && p.ext.contains_key(super::formal::derive::SOURCE)).map(|(pro, _)| pro.clone()).collect();
+    for pro in all { formal_after_drc(hub, &pro).await }
 }
 /// A source that no longer applies to a project leaves its list, with its findings.
 async fn drop_source(hub: &Arc<Hub>, pro: &str, source: &str) {
@@ -1711,6 +1728,32 @@ mod tests {
         std::fs::write(&pcb, board("")).unwrap();
         formal_after_drc(&hub, &pro).await;
         assert_eq!((rows(derive::SOURCE), rows(formal::SOURCE)), (None, None));
+    }
+
+    /// The board's stackup is held against the project's fab, and again when another one is chosen, without a new DRC.
+    #[tokio::test(flavor = "multi_thread")] async fn the_stackup_is_held_against_the_projects_fab() {
+        use crate::files::kicad::formal::derive;
+        let d = crate::plat::tmp::dir("checkrun-fab"); let (p, home) = (d.join("p"), d.join("hub"));
+        std::fs::create_dir_all(&p).unwrap(); std::fs::create_dir_all(&home).unwrap();
+        let ply = |n: &str, k: &str, t: f64| format!("(layer \"{n}\" (type \"{k}\") (thickness {t}))");
+        let stack: String = [ply("F.Cu", "copper", 0.035), ply("d1", "core", 0.48), ply("In1.Cu", "copper", 0.035), ply("d2", "core", 0.48), ply("In2.Cu", "copper", 0.035), ply("d3", "core", 0.48), ply("B.Cu", "copper", 0.035)].concat();
+        let side = |n: &str, y: f64| format!("(segment (start 0 {y}) (end 30 {y}) (width 0.2) (layer \"F.Cu\") (net \"{n}\"))");
+        std::fs::write(p.join("a.kicad_pro"), "{}").unwrap();
+        std::fs::write(p.join("a.kicad_pcb"), format!("(kicad_pcb (version 20241229) (general (thickness 1.6))\n\t(layers\n\t\t(0 \"F.Cu\" signal)\n\t\t(4 \"In1.Cu\" signal)\n\t\t(6 \"In2.Cu\" signal)\n\t\t(2 \"B.Cu\" signal)\n\t)\n(setup (stackup {stack})) {} {} (zone (net \"GND\") (layer \"In1.Cu\") (filled_polygon (layer \"In1.Cu\") (pts (xy -9 -9) (xy 40 -9) (xy 40 9) (xy -9 9)))))", side("USB_D+", 0.0), side("USB_D-", 0.4))).unwrap();
+        let cfg = crate::hub::Cfg { home, version: "0.0.0".into(), commit: "c".into(), listen: "127.0.0.1:0".into(), os: "linux".into(), arch: "x64".into() };
+        let hub = Hub::start(cfg, Arc::new(crate::presenter::Canned { reply: json!({}) })).await.unwrap();
+        hub.commit(&json!({"$":"ProjectCreated","id":"p1","title":"a","root":p.to_string_lossy(),"at":1})).await.unwrap();
+        let pro = named(&hub, &json!({"project": p.join("a.kicad_pro").to_string_lossy()})).await.unwrap();
+        let said = || with(&pro, |x| x.ext.get(derive::SOURCE).and_then(|e| e.findings.iter().find(|f| f.rule == "stackup").map(|f| f.detail.clone()))).unwrap().unwrap_or_default();
+        formal_after_drc(&hub, &pro).await;
+        assert!(said().contains("so jlcpcb is taken") && said().contains("Made so: USB_D+/- "), "{}", said());
+        crate::fab::act(&hub, "", "p1", &json!({"action": "pick", "fab": "oshpark"})).await.unwrap();
+        for _ in 0..200 { if said().contains("oshpark-4layer") { break } tokio::time::sleep(std::time::Duration::from_millis(50)).await }
+        assert!(said().contains("The figures of these checks are for oshpark-4layer"), "{}", said());
+        // two choices, one right after the other: the last holds, whichever is worked out first
+        tokio::join!(async { crate::fab::project::write(&p, "oshpark", "pcb", &json!({}), "free", 1).unwrap(); formal_after_drc(&hub, &pro).await },
+            async { tokio::time::sleep(std::time::Duration::from_millis(5)).await; crate::fab::project::write(&p, "jlcpcb", "pcb", &json!({}), "free", 1).unwrap(); formal_after_drc(&hub, &pro).await });
+        assert!(said().contains("The figures of these checks are for JLC04161H-7628"), "{}", said());
     }
 
     #[cfg(unix)] #[tokio::test(flavor = "multi_thread")] async fn an_edits_check_is_the_next_edits_before_until_a_file_it_read_changes() {

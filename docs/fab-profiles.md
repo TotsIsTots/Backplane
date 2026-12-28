@@ -31,7 +31,8 @@ A value that cannot be read again keeps its old value and date: never a guess.
 - `native/host/src/fab/baseline/<fab>.json`: the bundled baseline, as read when this Backplane was built, so a fresh install has profiles
   offline.
 - `<home>/fab/profiles/<fab>.json`: the current one as gathered; `<home>/fab/history/<fab>/<rev>.json`: every stored revision.
-- The newer (by `updated`, then `rev`) of the bundled and the stored one is the profile.
+- The newer (by `updated`, then `rev`) of the bundled and the stored one is the profile. A stored one also gets what the bundled one has
+  besides, or read later (`Profile::renew`): a gather renews only the values it has a rule for.
 
 ## A project's fab (`fab/project.rs`)
 
@@ -89,7 +90,7 @@ marked section, merged, never overwritten:
 ## Gathering (`fab/gather.rs`)
 
 Fabs with a profile and an adapter: `jlcpcb` (the fab Backplane orders from: rigid, flex, HDI and metal-core pages, assembly, impedance
-stackups) `pcbway` (its standard PCB table), `oshpark` (its two- and four-layer service pages, with its 4-layer stackup) and `eurocircuits`
+stackups) `pcbway` (its standard PCB table), `oshpark` (its two-, four- and six-layer service pages, with their stackups and the 2 oz one's, read into the baseline by hand) and `eurocircuits`
 (its pattern and drill classes: the free values are what every service makes, the costs-more ones its pool services' finest); pick one with `fab_profile {action: "pick", fab: "<id>"}` to design against it. Per fab an adapter: its published pages and, per value of the profile, where on which page it is (a table row's label, the words
 before the number, which number after them, a factor for a mil or a ring). More fabs are a baseline file plus an adapter.
 
@@ -116,11 +117,11 @@ before the number, which number after them, a factor for a mil or a ring). More 
 
 ## The Fab panel (`fab/panel.rs`)
 
-A management panel beside the design (docs/MANAGEMENT.md), info `mgmt.fab.<digest>`: `{badge, fab, rev, updated, by, tier, board,
+A management panel beside the design (docs/MANAGEMENT.md), info `mgmt.fab.<digest>`: `{badge, fab, fabs, rev, updated, by, tier, board,
 gathered, missing, drc: {state: current|stale|none|noproject, file}, suggestions, conflicts, changed, limits: [{key, label, free: {text,
 source, fetched, confidence, note}, extra, changed, inherited}], stackups}`. The badge counts conflicts (bad), suggestions, changes since
 the project last looked and a stale section (warnings). Its buttons are `fab.profile {pro, action}` (`drc`, `apply` with `key`, `seen`,
-`refresh`); the hub publishes the panel again after each, and after a gather that changed a profile.
+`refresh`, `stackup` with `id`, `pick` with `fab`: one of `fabs`, lit when `by` is `picked`); the hub publishes the panel again after each, and after a gather that changed a profile.
 
 ## The review prompt
 
@@ -129,6 +130,8 @@ its own. Where Backplane recommends more than the fab's limit (tracks and gaps 0
 0.3 mm from the edge) a design between the two is a note, not a must-change.
 
 ## Stackup and impedance (`fab/stackup.rs`)
+
+The board file's own stackup is held against the published ones after each DRC: `docs/board-checks.md`, "The fab's stackup".
 
 The view's `stackup`: `{chosen, by: picked|proposed, thickness_mm, source, fetched, needs: {single, diff, gap_mm, given}, layers,
 proposals, estimate}`.

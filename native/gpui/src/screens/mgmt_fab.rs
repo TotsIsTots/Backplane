@@ -48,6 +48,15 @@ pub fn press_stackup(app: &mut Backplane, id: &str, cx: &mut Context<Backplane>)
     let _ = app.tx.try_send(Command::Rpc("fab.profile".into(), Secret(json!({"pro": pro, "action": "stackup", "id": id})), "mgmt"));
     app.ui_epoch += 1; cx.notify();
 }
+/// Another fab for the project: `fab.profile {pro, action: "pick", fab}`.
+pub fn press_fab(app: &mut Backplane, fab: &str, cx: &mut Context<Backplane>) {
+    let pro = app.screens.mgmt.project.clone(); if pro.is_empty() { return }
+    eprintln!("GPUI_LOG {}", json!({"event": "fab_press", "action": "pick", "key": fab}));
+    let _ = app.tx.try_send(Command::Rpc("fab.profile".into(), Secret(json!({"pro": pro, "action": "pick", "fab": fab})), "mgmt"));
+    app.ui_epoch += 1; cx.notify();
+}
+/// The fabs to choose from, and whether each is the project's: chosen by a person, not only the one taken until then.
+pub fn fabs(d: &Value) -> Vec<(String, bool)> { d["fabs"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|f| (f.to_string(), f == s(d, "fab") && s(d, "by") == "picked")).collect() }
 /// The e2e harness's controls: the DRC button, each Apply, Seen and Refresh (`mgmt:fab:<what>`).
 pub fn controls(m: &super::mgmt::Mgmt) -> Vec<(String, String, String)> {
     if m.peek()["open"] != "fab" { return vec![] }
@@ -55,6 +64,7 @@ pub fn controls(m: &super::mgmt::Mgmt) -> Vec<(String, String, String)> {
     if drc_words(s(&d["drc"], "state")).1.is_some() { v.push(("mgmt:fab:drc".into(), "DRC".into(), "fab:drc".into())) } // i18n-ok: English the draw passes through trs
     for x in d["suggestions"].as_array().into_iter().flatten() { v.push((format!("mgmt:fab:apply:{}", s(x, "key")), s(x, "key").into(), format!("fab:apply:{}", s(x, "key")))) }
     if d["changed"].as_array().map_or(false, |a| !a.is_empty()) { v.push(("mgmt:fab:seen".into(), "Seen".into(), "fab:seen".into())) } // i18n-ok: ctl ids
+    for (f, on) in fabs(&d) { if !on { v.push((format!("mgmt:fab:pick:{f}"), f.clone(), format!("fab:pick:{f}"))) } }
     v.push(("mgmt:fab:refresh".into(), "Refresh".into(), "fab:refresh".into())); // i18n-ok: ctl ids
     if d["review"]["running"] != true { v.push(("mgmt:fab:review".into(), "Review".into(), "fab:review".into())) } // i18n-ok: ctl ids
     if !d["review"]["at"].is_null() { v.push(("mgmt:fab:checks".into(), "Findings".into(), "fab:checks".into())) } // i18n-ok: ctl ids
@@ -62,7 +72,7 @@ pub fn controls(m: &super::mgmt::Mgmt) -> Vec<(String, String, String)> {
     v
 }
 pub fn act(app: &mut Backplane, a: &str, cx: &mut Context<Backplane>) {
-    match a { "drc" | "seen" | "refresh" | "review" => press(app, a, "", cx), "checks" => crate::screens::mgmt::toggle(app, "checks", cx), "judge" => judge(app, cx), _ => if let Some(k) = a.strip_prefix("apply:") { press(app, "apply", k, cx) } }
+    match a { "drc" | "seen" | "refresh" | "review" => press(app, a, "", cx), "checks" => crate::screens::mgmt::toggle(app, "checks", cx), "judge" => judge(app, cx), _ => if let Some(k) = a.strip_prefix("apply:") { press(app, "apply", k, cx) } else if let Some(f) = a.strip_prefix("pick:") { press_fab(app, f, cx) } }
 }
 
 fn btn(cx: &mut Context<Backplane>, light: bool, id: String, label: &str, on: impl Fn(&mut Backplane, &mut Context<Backplane>) + 'static) -> AnyElement {
@@ -102,6 +112,19 @@ pub fn body(_app: &mut Backplane, d: &Value, light: bool, cx: &mut Context<Backp
         .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().text_color(c("faint")).child(format!("{} · {}", s(d, "board"), trs(tier_words(s(d, "tier"))))))
         .child(btn(cx, light, "mgmt:fab:refresh".into(), "Refresh", |a, cx| press(a, "refresh", "", cx))); // i18n-ok: English the draw passes through trs
     let mut list = div().id("fab-rows").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().text_size(crate::scale::tpx(12.));
+    // which fab: the one chosen is lit; none is until somebody chooses, and the limits are those of the fab taken till then
+    let all = fabs(d);
+    if all.len() > 1 {
+        let chosen = all.iter().any(|f| f.1);
+        list = list.child(div().flex_shrink_0().flex().flex_wrap().items_center().gap_1().px_2().py_1().border_b_1().border_color(c("line"))
+            .children((!chosen).then(|| div().flex_shrink_0().pr_1().text_color(c("warn")).child(tf("gpui.mgmt.fab.taken", &[("fab", s(d, "fab").to_string().into())]))))
+            .children(all.into_iter().map(|(f, on)| {
+                let (id, rect, pick) = (format!("mgmt:fab:pick:{f}"), format!("mgmt:fab:pick:{f}"), f.clone());
+                crate::ui::with_rect(div().id(SharedString::from(id)), move || rect).flex_shrink_0().h(crate::scale::tpx(22.)).px_2().flex().items_center().text_size(crate::scale::tpx(11.)).border_1()
+                    .border_color(c(if on { "accent" } else { "line" })).text_color(c(if on { "text" } else { "dim" })).child(f)
+                    .when(!on, |x| x.cursor_pointer().hover(|s| s.bg(c("raise"))).on_click(cx.listener(move |this, _, _, cx| press_fab(this, &pick, cx))))
+            })));
+    }
     // the design review: its last run's verdict and counts; its findings are in the Checks list
     let rv = &d["review"];
     let running = rv["running"] == true;
@@ -168,6 +191,12 @@ pub fn body(_app: &mut Backplane, d: &Value, light: bool, cx: &mut Context<Backp
 
 #[cfg(test)]
 mod tests {
+    #[test] fn a_fab_is_lit_only_when_somebody_chose_it() {
+        let d = |by: &str| serde_json::json!({"fab": "jlcpcb", "by": by, "fabs": ["jlcpcb", "oshpark"]});
+        let on = |by: &str| super::fabs(&d(by)).iter().map(|f| f.1).collect::<Vec<_>>();
+        assert_eq!((on("picked"), on("board")), (vec![true, false], vec![false, false]));
+        assert!(super::fabs(&serde_json::json!({"fab": "jlcpcb"})).is_empty(), "a hub that lists none");
+    }
     #[cfg(target_os = "linux")]
     use super::*;
     #[cfg(target_os = "linux")]

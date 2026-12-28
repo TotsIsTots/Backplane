@@ -228,9 +228,34 @@ pub fn select_assembly(p: &Profile, service: &str, o: &Opts) -> Vec<Sel> { p.ass
 pub fn get<'a>(sel: &'a [Sel], key: &str) -> Option<&'a Limit> { sel.iter().find(|s| s.key == key).and_then(|s| s.free.as_ref().or(s.extra.as_ref())) }
 pub fn free_num(sel: &[Sel], key: &str) -> Option<f64> { sel.iter().find(|s| s.key == key).and_then(|s| s.free.as_ref()).and_then(Limit::num) }
 
+impl Stackup {
+    /// Whether it is for boards of so many copper layers and this thickness: what the fab calls it, or what its plies add up to (what
+    /// KiCad makes the board's thickness once they are entered).
+    pub fn fits(&self, layers: f64, mm: f64) -> bool {
+        let sum: f64 = self.seq.iter().map(|p| p.thickness_mm).sum();
+        (self.layers as f64 - layers).abs() < 0.5 && ((self.thickness_mm - mm).abs() < 0.05 || (sum - mm).abs() < 0.05)
+    }
+}
+impl Profile {
+    /// Every value by its newer reading: what the bundled profile `b` has that this one lacks, or read later. A gather only renews the
+    /// values it has a rule for, and dates the whole profile by its day.
+    pub fn renew(&mut self, b: &Profile) {
+        for (id, p) in &b.pages { self.pages.entry(id.clone()).or_insert_with(|| p.clone()); }
+        for (mine, theirs) in [(&mut self.kinds, &b.kinds), (&mut self.assembly, &b.assembly)] {
+            for (k, s) in theirs {
+                let Some(own) = mine.get_mut(k) else { mine.insert(k.clone(), s.clone()); continue };
+                for l in &s.limits { match own.limits.iter_mut().find(|x| x.id() == l.id()) { Some(x) => if l.fetched > x.fetched { *x = l.clone() }, None => own.limits.push(l.clone()) } }
+            }
+        }
+        // (one the fab has dropped since stays dropped)
+        let last = self.stackups.iter().map(|s| s.fetched.clone()).max().unwrap_or_default();
+        for s in &b.stackups { match self.stackups.iter_mut().find(|x| x.id == s.id) { Some(x) => if s.fetched > x.fetched { *x = s.clone() }, None => if s.fetched > last { self.stackups.push(s.clone()) } } }
+    }
+}
+
 /// The stackups that fit a board (its layer count and thickness).
 pub fn stackups<'a>(p: &'a Profile, o: &Opts) -> Vec<&'a Stackup> {
-    p.stackups.iter().filter(|s| (s.layers as f64 - o.layers).abs() < 0.5 && (s.thickness_mm - o.thickness_mm).abs() < 0.05).collect()
+    p.stackups.iter().filter(|s| s.fits(o.layers, o.thickness_mm)).collect()
 }
 
 /// One difference between two profiles.

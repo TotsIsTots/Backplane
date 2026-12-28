@@ -132,6 +132,7 @@ pub async fn act_in(hub: &Arc<Hub>, root: Option<PathBuf>, a: &Value) -> Result<
         return Ok(v)
     }
     let home = hub.cfg.home.clone(); let a = a.clone(); let root2 = root.clone();
+    let again = root.clone().filter(|_| matches!(sv(&a, "action"), "pick" | "stackup"));
     let mut out = tokio::task::spawn_blocking(move || {
         let action = match sv(&a, "action") { "" => "get", x => x };
         match action {
@@ -172,6 +173,8 @@ pub async fn act_in(hub: &Arc<Hub>, root: Option<PathBuf>, a: &Value) -> Result<
             out["drc"]["written"] = json!(true); out["drc"]["via"] = how["via"].clone(); out["drc"]["current"] = json!(true);
         }
     }
+    // the board checks hold the board's stackup against the fab's
+    if let Some(r) = again { let h = hub.clone(); tokio::spawn(async move { crate::files::kicad::checkrun::board_checks_again(&h, &r).await }); }
     Ok(out)
 }
 

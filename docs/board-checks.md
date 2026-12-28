@@ -13,15 +13,33 @@ board file itself, at every run, so they follow the board as it is saved. The fi
 | `stitch` | a pair's via that changes ground plane with no ground via or through pad beside it | 3 mm |
 | `skew` | the two sides of a pair differing in length between the same two parts | 3.8 mm (USB 2.0) |
 | `impedance` | a fast pair whose tracks do not have the impedance its interface wants, for more than 10 mm | 15 % either way |
+| `stackup` | a stackup in the board file that the project's fab does not make, when that changes what the checks of the copper find | - |
 | `crosstalk` | a sensitive track that a switching node or a clock beside, over or under it moves too much at each edge | 100 mV |
 | `drop` | a part left with too little of its supply's voltage by the copper on the way there and back through ground | 3 % of the supply (100 mV when its voltage is not known) |
 | `heat` | a track or via, of a supply or of ground, that its current warms too much | 20 °C above the board round it |
 
-The first six need no input. A pair's impedance is wanted by its name: USB 90 Ω, PCI Express 85 Ω, HDMI, Ethernet, LVDS, MIPI and SATA
+`drop` and `heat` aside they need no input. A pair's impedance is wanted by its name: USB 90 Ω, PCI Express 85 Ω, HDMI, Ethernet, LVDS, MIPI and SATA
 100 Ω; of others the figure is given in a note, without a judgement, and an `impedance` line says what it should be. The warning names the
 track width that would be right. A board file does not say what a part draws, so `drop` and `heat` wait for currents: until there are some,
 one note says which supplies could be checked, and which of them need a `source` line too. An agent can fill them in from the datasheets. With them, a note lists the voltage each
 part is left with and the warmest copper of each supply, also when all is well.
+
+## The fab's stackup
+
+Impedance, crosstalk, voltage and heat rest on the board file's stackup, and that is often KiCad's own, which no fab makes. So it is held
+against the builds the project's fab publishes for the board's layers and thickness (`docs/fab-profiles.md`; `formal/made.rs`). The fab is
+the one chosen in the Fab tab, or by an agent with `fab_profile`; until one is, the one Backplane orders from, and the finding says so.
+
+- The file's stackup is the fab's usual one, give or take (laminate 10 %, a thick core 20 %, permittivity 10 %, copper 25 %): nothing is said.
+- It is another of the fab's: a note says which to order, and what would change if the order does not ask for it.
+- It is none of them: a warning says what differs and what the figures would be (a note, when only voltages move). With a fab somebody
+  chose, all these checks take its usual build, or the one picked with it, as that is how the board will be made; else they take the file's.
+- The file has none, and the board has more than two layers: the fab's usual build is taken, and a note says so.
+- The fab publishes none for such a board: said among what could not be checked.
+
+When a line misses its impedance as the board would be made, the fab's other builds are tried with the tracks as they are, and one that
+makes every line right is named. Nothing is said where no figure rests on the stackup, or none changes by much (5 % of an impedance, a
+tenth and 5 mV of a voltage). Choosing another fab or stackup runs the checks again. `auto off stackup` ends all of it.
 
 A picked finding says in full what was found and what to do: under the list on the desktop, on the board's card or in the row on the phones.
 "Fix with agent" sends the same words.
@@ -47,6 +65,7 @@ limit drop 2              # percent of the supply's voltage
 limit heat 10             # °C
 limit impedance 10        # percent, either way
 limit crosstalk 50        # mV
+auto off stackup          # do not hold the stackup against the fab's
 auto off decap U7         # not this part (or net); without a name, not this check; `auto off` alone, none
 ```
 
@@ -78,8 +97,7 @@ The same file holds the hand-written rules of the proved checks (`moat`, `creep`
 - Impedance comes from the electric field in a cut across the tracks every 0.5 mm, with what the board has there: planes and their gaps,
   ground poured beside the tracks, the stackup's laminate and the solder mask (`impedance.rs`). It is within 2 % of the exact solutions
   for thin tracks, and within 3 % of a separate program on cuts of two real boards. It is worked out from the board file's stackup, so
-  it is as right as that is: a board of more than two layers without one is not checked, and one with equally thick laminate throughout
-  is pointed out, as few fabs make it. A fab's own spread (usually 10 %) comes on top, and its calculator is the reference for an order.
+  it is as right as that is: see the fab's stackup, above. A fab's own spread (usually 10 %) comes on top, and its calculator is the reference for an order.
 - A pair whose sides are far apart, or on different layers, counts as two tracks of their own. Other signals' copper nearby, and what
   vias and connectors do, are left out. How fast a signal really is a board does not say: USB at 12 Mbit/s does not mind.
 - Crosstalk is the noisy net's swing times the capacitance between the two nets, over all of the sensitive net's own: its copper, 5 pF for
@@ -95,4 +113,4 @@ The same file holds the hand-written rules of the proved checks (`moat`, `creep`
 ## Setting the limits by real boards
 
 `BOARD_CHECKS=<folder> scripts/cargo-q test --offline --bin backplane-hub boards_of_a_folder -- --nocapture` (in `native/host`) prints
-what the checks say of every `.kicad_pcb` in a folder.
+what the checks say of every `.kicad_pcb` in a folder; with `BOARD_FAB=<fab>`, held against that fab's stackups.

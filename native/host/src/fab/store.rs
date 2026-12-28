@@ -25,12 +25,13 @@ pub fn fabs(home: &Path) -> Vec<String> {
 /// The fab Backplane orders from.
 pub fn ordering_fab() -> String { BASELINE.iter().find(|(_, t)| Profile::parse(t).map_or(false, |p| p.orders)).map_or("jlcpcb", |(f, _)| f).to_string() }
 
-/// The profile of a fab: the stored one unless the bundled baseline is newer (a Backplane built after it was last gathered).
+/// The profile of a fab: the stored one, with what the bundled baseline read later or has besides, unless all of that is newer (a
+/// Backplane built after it was last gathered).
 pub fn load(home: &Path, fab: &str) -> Option<Profile> {
     if !ok_id(fab) { return None }
     let stored = std::fs::read_to_string(current_path(home, fab)).ok().and_then(|t| Profile::parse(&t).ok());
     match (stored, baseline(fab)) {
-        (Some(s), Some(b)) => Some(if (b.updated.as_str(), b.rev) > (s.updated.as_str(), s.rev) { b } else { s }),
+        (Some(mut s), Some(b)) => Some(if (b.updated.as_str(), b.rev) > (s.updated.as_str(), s.rev) { b } else { s.renew(&b); s }),
         (s, b) => s.or(b),
     }
 }
@@ -55,6 +56,7 @@ pub fn save(home: &Path, p: &Profile) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     #[test] fn fab_store_a_fresh_home_has_the_bundled_profile_and_a_newer_one_wins() {
         let h = crate::plat::tmp::dir("fab-store"); let home: &Path = &h;
         let b = load(home, "jlcpcb").unwrap(); assert_eq!((b.rev, fabs(home)), (1, vec!["jlcpcb".to_string(), "pcbway".to_string(), "oshpark".to_string(), "eurocircuits".to_string()]));
@@ -63,6 +65,13 @@ mod tests {
         assert_eq!(load(home, "jlcpcb").unwrap().rev, 2); assert_eq!(revision(home, "jlcpcb", 2).unwrap().updated, "2099-01-01"); assert_eq!(revision(home, "jlcpcb", 1).unwrap().rev, 1, "the bundled revision");
         let mut old = b.clone(); old.rev = 3; old.updated = "2000-01-01".into(); save(home, &old).unwrap();
         assert_eq!(load(home, "jlcpcb").unwrap().updated, b.updated, "a stored profile older than the bundled one loses to it");
+        // one gathered later keeps its values, and gets what a newer Backplane knows besides: the pages read since
+        let o = baseline("oshpark").unwrap(); let mut s = o.clone(); s.updated = "2099-01-01".into(); s.stackups.truncate(1); s.stackups[0].fetched = "2026-11-12".into(); s.pages.remove("six");
+        let l = &mut s.kinds.get_mut("pcb").unwrap().limits; l.retain(|l| l.page != "six"); l[1].value = json!(0.2); l[1].fetched = "2099-01-01".into(); save(home, &s).unwrap();
+        let g = load(home, "oshpark").unwrap(); let (gl, ol) = (&g.kinds["pcb"].limits, &o.kinds["pcb"].limits);
+        assert_eq!((g.stackups.len(), gl.len(), &gl[1].value, g.pages.contains_key("six")), (o.stackups.len(), ol.len(), &json!(0.2), true));
+        let mut j = b.clone(); j.rev = 9; j.updated = "2099-01-01".into(); j.stackups.pop(); for s in &mut j.stackups { s.fetched = "2099-01-01".into() } save(home, &j).unwrap();
+        assert_eq!(load(home, "jlcpcb").unwrap().stackups.len(), b.stackups.len() - 1, "one the fab dropped stays dropped");
         assert!(load(home, "../x").is_none()); assert!(load(home, "nofab").is_none());
         let mut other = b.clone(); other.fab = "otherfab".into(); save(home, &other).unwrap(); assert_eq!(fabs(home), ["jlcpcb", "pcbway", "oshpark", "eurocircuits", "otherfab"]);
     }

@@ -4,7 +4,7 @@
 //! edge's speed and the length do not come into it otherwise. Both come from the field in cuts across the track (`impedance.rs`).
 //! A sensitive net with a capacitor to ground or a supply is held by that, and left out; so is one an output drives. Which nets are
 //! which is read from the parts, pin names and net names; `noisy` and `quiet` lines add others.
-use super::derive::{anchor, f, inside, leaf, letters, named_volts, note, place, some, stack, tidy, warn, Report, Settings, View};
+use super::derive::{anchor, f, inside, leaf, letters, named_volts, note, place, some, stack, tidy, warn, Figure, Report, Settings, Unit, View};
 use super::geom::{dist2, Pt, Rect};
 use super::impedance::{capacitance, Cut, Stack};
 use super::interval::isqrt;
@@ -197,6 +197,7 @@ pub(super) fn check(v: &mut View, s: &Settings, out: &mut Report, errs: &mut Vec
         let mut hits: Vec<(f64, &Loud, Vec<(f64, &Piece, usize)>)> = to.into_iter().filter_map(|(n, l)| { let x = loud.iter().find(|x| x.net == n)?; Some((x.volts * l.iter().map(|(m, p, _)| m * p.len).sum::<f64>() / total, x, l)) }).collect();
         hits.sort_by(|a, b| b.0.total_cmp(&a.0));
         let Some((most, x, l)) = hits.first() else { continue };
+        out.figures.push(Figure { unit: Unit::Moved, name: format!("{} by {}", leaf(name), leaf(&b.nets[x.net])), value: *most, want: None });
         if *most >= 0.001 { results.push((*most, format!("{}: {} from {}", leaf(name), mv(*most), leaf(&b.nets[x.net])))) }
         if *most <= f(s.noise) / 1e3 { continue }
         let (peak, p, k) = l.iter().max_by(|a, b| a.0.total_cmp(&b.0)).copied().unwrap();

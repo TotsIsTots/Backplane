@@ -5520,6 +5520,7 @@ gpui.mgmt.bom.shared = Su hoja se usa más de una vez y KiCad guarda un solo val
 gpui.mgmt.fab.review = Revisión: {must} obligatorias · {should} recomendadas · {notes} notas
 gpui.mgmt.fab.stackup = apilado {id}, línea externa 50 Ω {w} mm
 gpui.mgmt.fab.proposed = Propuesto:
+gpui.mgmt.fab.taken = Ningún fabricante elegido, se toma {fab}:
 gpui.mgmt.fab.use = Usar
 gpui.keys.mgmt.bom = Panel BOM junto al diseño: abrir o cerrar
 gpui.keys.mgmt.checks = Panel de comprobaciones junto al diseño: abrir o cerrar

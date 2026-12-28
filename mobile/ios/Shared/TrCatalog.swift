@@ -5391,6 +5391,7 @@ gpui.mgmt.bom.shared	Its sheet is used more than once and KiCad keeps one value 
 gpui.mgmt.fab.review	Review: {must} must · {should} should · {notes} notes	レビュー：必須{must}・推奨{should}・メモ{notes}	Revisión: {must} obligatorias · {should} recomendadas · {notes} notas
 gpui.mgmt.fab.stackup	stackup {id}, 50 Ω outer line {w} mm	層構成 {id}、外層50 Ωの線幅 {w} mm	apilado {id}, línea externa 50 Ω {w} mm
 gpui.mgmt.fab.proposed	Proposed:	提案：	Propuesto:
+gpui.mgmt.fab.taken	No fab chosen, {fab} is taken:	製造元が未選択のため {fab} を使用中：	Ningún fabricante elegido, se toma {fab}:
 gpui.mgmt.fab.use	Use	使う	Usar
 gpui.keys.mgmt.bom	BOM panel beside the design: open or close	設計の横のBOMパネルを開く・閉じる	Panel BOM junto al diseño: abrir o cerrar
 gpui.keys.mgmt.checks	Checks panel beside the design: open or close	設計の横のチェックパネルを開く・閉じる	Panel de comprobaciones junto al diseño: abrir o cerrar
@@ -10681,6 +10682,9 @@ export10.why.runtime	KiCad 10 export needs a healthy Backplane KiCad runtime wit
 
     /// gpui.mgmt.fab.stackup = stackup {id}, 50 Ω outer line {w} mm
     static func gpui_mgmt_fab_stackup(id: String, w: String) -> String { f("gpui.mgmt.fab.stackup", ["id": id, "w": w]) }
+
+    /// gpui.mgmt.fab.taken = No fab chosen, {fab} is taken:
+    static func gpui_mgmt_fab_taken(fab: String) -> String { f("gpui.mgmt.fab.taken", ["fab": fab]) }
 
     /// gpui.mgmt.checks.behind = after {what}
     static func gpui_mgmt_checks_behind(what: String) -> String { f("gpui.mgmt.checks.behind", ["what": what]) }

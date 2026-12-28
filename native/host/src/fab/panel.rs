@@ -35,7 +35,7 @@ pub fn data(v: &Value) -> Value {
     let changed: Vec<Value> = v["changed"].as_array().cloned().unwrap_or_default();
     let n_bad = conf.len(); let n_warn = sugg.len() + changed.len() + usize::from(drc == "stale");
     json!({"badge": {"n": n_bad + n_warn, "tone": if n_bad > 0 { "bad" } else if n_warn > 0 { "warn" } else { "" }},
-        "fab": v["fab"], "rev": v["rev"], "updated": v["updated"], "by": ch["by"], "tier": ch["tier"], "board": board,
+        "fab": v["fab"], "fabs": v["fabs"], "rev": v["rev"], "updated": v["updated"], "by": ch["by"], "tier": ch["tier"], "board": board,
         "gathered": v["gathered"]["at"], "missing": v["gathered"]["report"]["missing"].as_array().map_or(0, Vec::len), "notes": v["gathered"]["report"]["notes"],
         "drc": {"state": drc, "file": d["file"]}, "suggestions": sugg, "conflicts": conf, "changed": changed, "limits": limits,
         "stackups": v["stackups"].as_array().map_or(0, Vec::len),

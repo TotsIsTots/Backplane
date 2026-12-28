@@ -1,5 +1,5 @@
 //! The board checks on small boards written here, each with one thing wrong (or nothing).
-use super::derive::{self, both, check, is_ground, over, Report, Settings};
+use super::derive::{self, both, check, check_for, is_ground, over, Report, Settings};
 use super::extract;
 use super::supply::Copper;
 
@@ -350,17 +350,19 @@ fn pad_at(r: &str, x: f64, y: f64) -> String { part(r, x, y, &[("1", 0.0, 0.0, "
     assert!(extract::rules(&mut board(TWO, &supplied(3.0)), text).is_empty());
 }
 
-/// `BOARD_CHECKS=<folder>`: what the checks say of every .kicad_pcb in it, for setting the default limits by real boards.
+/// `BOARD_CHECKS=<folder>`: what the checks say of every .kicad_pcb in it, for setting the default limits by real boards; with
+/// `BOARD_FAB=<fab>`, held against that fab's stackups.
 #[test] fn boards_of_a_folder() {
     let Some(dir) = std::env::var_os("BOARD_CHECKS") else { return };
+    let fab = std::env::var("BOARD_FAB").ok().map(|id| super::made::Fab { all: crate::fab::store::baseline(&id).expect("a fab").stackups, id, picked: false, stackup: None });
     let mut ps: Vec<_> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "kicad_pcb")).collect();
     ps.sort();
     for p in ps {
         let bytes = std::fs::read(&p).unwrap(); let t = std::time::Instant::now();
         let Some(b) = extract::pcb(&bytes) else { eprintln!("{}: not a board", p.display()); continue };
-        let read = t.elapsed(); let r = check(&b, &super::rules_text(&p).unwrap_or_default());
+        let read = t.elapsed(); let r = check_for(&b, &super::rules_text(&p).unwrap_or_default(), fab.as_ref());
         eprintln!("\n== {} ({} layers) read {read:?} checked {:?} {:?}", p.file_name().unwrap().to_string_lossy(), b.layers.len(), t.elapsed() - read, r.checked);
-        for f in &r.findings { eprintln!("  {} {} | {} | {}", f.severity, f.rule, f.title, f.detail) }
+        for f in &r.findings { eprintln!("  {} {} | {} | {} | {}", f.severity, f.rule, f.title, f.detail, f.fix) }
     }
 }
 #[test] fn names_read_as_kicad_shows_them() {
