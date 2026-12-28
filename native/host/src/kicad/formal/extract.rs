@@ -278,9 +278,122 @@ fn nearest(a: Pt, b: Pt, r: &Rect) -> Pt {
     pt(a.x + dx * k / l2, a.y + dy * k / l2)
 }
 
+/// Where a track's middle line lies in a rectangle, in mm from its start.
+pub fn span_rect(t: &Track, r: &Rect) -> Option<(f64, f64)> {
+    let mm = |z: Z| z as f64 / 1e6;
+    let l = (dist2(t.a, t.b) as f64).sqrt() / 1e6;
+    if l <= 0.0 { return None }
+    let (mut s0, mut s1) = (0.0f64, l);
+    for (o, u, lo, hi) in [(mm(t.a.x), mm(t.b.x - t.a.x) / l, mm(r.x0), mm(r.x1)), (mm(t.a.y), mm(t.b.y - t.a.y) / l, mm(r.y0), mm(r.y1))] {
+        if u.abs() < 1e-9 { if o < lo || o > hi { return None } } else { let (p, q) = ((lo - o) / u, (hi - o) / u); s0 = s0.max(p.min(q)); s1 = s1.min(p.max(q)) }
+    }
+    (s0 <= s1).then_some((s0, s1))
+}
+/// Where a track's middle line lies in a via's land, in mm from its start.
+pub fn span_via(t: &Track, v: &Via) -> Option<(f64, f64)> {
+    let mm = |z: Z| z as f64 / 1e6;
+    let l = (dist2(t.a, t.b) as f64).sqrt() / 1e6;
+    if l <= 0.0 { return None }
+    let (ux, uy, dx, dy, r) = (mm(t.b.x - t.a.x) / l, mm(t.b.y - t.a.y) / l, mm(v.c.x - t.a.x), mm(v.c.y - t.a.y), mm(v.dia) / 2.0);
+    let (m, off) = (dx * ux + dy * uy, (dx * uy - dy * ux).abs());
+    let w = (r * r - off * off).max(0.0).sqrt();
+    (off < r && m + w > 0.0 && m - w < l).then(|| ((m - w).max(0.0), (m + w).min(l)))
+}
+
+/// What a track's copper touches.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Onto { Track(usize, Pt), Via(usize), Pad(usize) }
+/// Copper of a net that touches without its middle lines meeting: a wide track that stops short of the next one, one that ends beside
+/// another, two that cross. `track` (in `raw_tracks`) at `at`; `w` nm the width of the contact, `d` nm the way from middle line to
+/// middle line (or to the land's edge).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Overlap { pub track: usize, pub at: Pt, pub onto: Onto, pub w: Z, pub d: Z }
+
+/// The overlaps of a net's tracks that are a way of their own. Tracks that share an end overlap too, round the corner: what the net
+/// already joins within the two widths is left out.
+pub fn overlaps(b: &Pcb, net: usize) -> Vec<Overlap> {
+    let bd = &b.model.board;
+    let ids: Vec<usize> = (0..b.raw_tracks.len()).filter(|i| b.raw_tracks[*i].net == net && b.raw_tracks[*i].a != b.raw_tracks[*i].b).collect();
+    let t = |k: usize| &b.raw_tracks[ids[k]];
+    let vias: Vec<(usize, &Via)> = bd.vias.iter().enumerate().filter(|v| v.1.net == net).collect();
+    let pads: Vec<&Pad> = bd.pads.iter().filter(|p| p.net == net).collect();
+    let len = |a: Pt, c: Pt| (dist2(a, c) as f64).sqrt();
+    // the point of a track nearest to one, and the way to it (nm)
+    let foot = |x: &Track, p: Pt| { let k = (((p.x - x.a.x) * (x.b.x - x.a.x) + (p.y - x.a.y) * (x.b.y - x.a.y)) as f64 / dist2(x.a, x.b) as f64).clamp(0.0, 1.0);
+        let q = pt(x.a.x + ((x.b.x - x.a.x) as f64 * k).round() as Z, x.a.y + ((x.b.y - x.a.y) as f64 * k).round() as Z); (q, len(p, q)) };
+    let cross = |x: &Track, y: &Track| { let (r, s) = ((x.b.x - x.a.x, x.b.y - x.a.y), (y.b.x - y.a.x, y.b.y - y.a.y)); let den = r.0 * s.1 - r.1 * s.0;
+        if den == 0 { return None }
+        let (ex, ey) = (y.a.x - x.a.x, y.a.y - x.a.y);
+        let (k, m) = ((ex * s.1 - ey * s.0) as f64 / den as f64, (ex * r.1 - ey * r.0) as f64 / den as f64);
+        ((0.0..=1.0).contains(&k) && (0.0..=1.0).contains(&m)).then(|| pt(x.a.x + (r.0 as f64 * k).round() as Z, x.a.y + (r.1 as f64 * k).round() as Z)) };
+    // round ends side by side touch in a lens, as wide as its chord; one that has its middle in the other touches with all its width
+    let wide = |d: f64, i: usize, onto: Onto| { let Onto::Track(j, _) = onto else { return t(i).w };
+        let (r0, r1) = (t(i).w.min(t(j).w) as f64 / 2.0, t(i).w.max(t(j).w) as f64 / 2.0);
+        let m = if d > 0.0 { ((d * d + r0 * r0 - r1 * r1) / (2.0 * d)).max(0.0) } else { 0.0 };
+        ((2.0 * (r0 * r0 - m * m).max(0.0).sqrt()) as Z).max(1000) };
+    // (the way, track, where, onto what: a track by its place in `ids`)
+    let mut found: Vec<(f64, usize, Pt, Onto)> = vec![];
+    for i in 0..ids.len() {
+        let x = t(i);
+        for j in i + 1..ids.len() {
+            let y = t(j);
+            let r = (x.w + y.w) / 2;
+            if x.layer != y.layer || x.a.x.min(x.b.x) - r > y.a.x.max(y.b.x) || y.a.x.min(y.b.x) - r > x.a.x.max(x.b.x) || x.a.y.min(x.b.y) - r > y.a.y.max(y.b.y) || y.a.y.min(y.b.y) - r > x.a.y.max(x.b.y) { continue }
+            if let Some(p) = cross(x, y) { found.push((0.0, i, p, Onto::Track(j, p))) }
+            for (k, p, m, o) in [(i, x.a, j, y), (i, x.b, j, y), (j, y.a, i, x), (j, y.b, i, x)] { let (q, d) = foot(o, p); if d < r as f64 { found.push((d, k, p, Onto::Track(m, q))) } }
+        }
+        for p in [x.a, x.b] {
+            for (k, (_, v)) in vias.iter().enumerate() { let d = len(p, v.c) - v.dia as f64 / 2.0; if v.l0 <= x.layer && x.layer <= v.l1 && d > 0.0 && d < x.w as f64 / 2.0 { found.push((d, i, p, Onto::Via(k))) } }
+            for (k, pd) in pads.iter().enumerate() { let d = len(p, pt(p.x.clamp(pd.r.x0, pd.r.x1), p.y.clamp(pd.r.y0, pd.r.y1))); if pd.l0 <= x.layer && x.layer <= pd.l1 && d > 0.0 && d < x.w as f64 / 2.0 { found.push((d, i, p, Onto::Pad(k))) } }
+        }
+    }
+    if found.is_empty() { return vec![] }
+    // the widest contact first, so two wide tracks are not joined by way of a thin one that touches both
+    found.sort_by(|a, b| wide(b.0, b.1, b.3).cmp(&wide(a.0, a.1, a.3)).then(a.0.total_cmp(&b.0)).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    // what lies on each track, from where to where (mm): the vias, the pads, then the track ends
+    let mut on: Vec<Vec<(f64, f64, usize)>> = vec![vec![]; ids.len()];
+    let mut of: Vec<Vec<usize>> = vec![vec![]; vias.len() + pads.len()];
+    let mut end: HashMap<(usize, Pt), usize> = HashMap::new();
+    for i in 0..ids.len() { for p in [t(i).a, t(i).b] { end.entry((t(i).layer, p)).or_insert_with(|| { of.push(vec![]); of.len() - 1 }); } }
+    for i in 0..ids.len() {
+        let x = t(i);
+        for (k, (_, v)) in vias.iter().enumerate() { if v.l0 <= x.layer && x.layer <= v.l1 { if let Some((p, q)) = span_via(x, v) { on[i].push((p, q, k)) } } }
+        for (k, pd) in pads.iter().enumerate() { if pd.l0 <= x.layer && x.layer <= pd.l1 { if let Some((p, q)) = span_rect(x, &pd.r) { on[i].push((p, q, vias.len() + k)) } } }
+        for ((l, p), n) in &end { if *l == x.layer && on_seg(*p, x.a, x.b) { let s = len(x.a, *p) / 1e6; on[i].push((s, s, *n)) } }
+        for (_, _, n) in &on[i] { of[*n].push(i) }
+    }
+    let gap = |s: f64, x: &(f64, f64, usize)| (x.0 - s).max(s - x.1).max(0.0);
+    let mut out = vec![];
+    for (d, i, p, onto) in found {
+        let s = len(t(i).a, p) / 1e6;
+        let (goal, most) = match onto { Onto::Track(j, _) => (None, t(i).w + t(j).w), Onto::Via(k) => (Some(k), 2 * t(i).w), Onto::Pad(k) => (Some(vias.len() + k), 2 * t(i).w) };
+        let most = most as f64 / 1e6;
+        // the nearest first, no further than the two widths
+        let (mut open, mut done): (Vec<(f64, usize)>, Vec<usize>) = (on[i].iter().map(|x| (gap(s, x), x.2)).filter(|x| x.0 <= most).collect(), vec![]);
+        let mut joined = false;
+        while let Some(k) = (0..open.len()).min_by(|a, b| open[*a].0.total_cmp(&open[*b].0)) {
+            let (way, n) = open.swap_remove(k);
+            if done.contains(&n) { continue }
+            done.push(n);
+            joined = match onto { Onto::Track(j, q) => { let e = len(t(j).a, q) / 1e6; on[j].iter().any(|x| x.2 == n && way + gap(e, x) <= most) } _ => goal == Some(n) };
+            if joined { break }
+            for k in &of[n] { for x in on[*k].iter().filter(|x| x.2 == n) { for y in &on[*k] { let w = way + (y.0 - x.1).max(x.0 - y.1).max(0.0); if w <= most && !done.contains(&y.2) { open.push((w, y.2)) } } } }
+        }
+        if joined { continue }
+        let place = match onto { Onto::Track(_, q) => q, Onto::Via(k) => vias[k].1.c, Onto::Pad(k) => { let r = &pads[k].r; pt((r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2) } };
+        if bd.fills.iter().any(|f| f.net == net && f.layer == t(i).layer && inside_eo(&f.poly, p) && inside_eo(&f.poly, place)) { continue }
+        let n = match goal { Some(n) => n, None => { of.push(vec![]); of.len() - 1 } };
+        on[i].push((s, s, n)); of[n].push(i);
+        if let Onto::Track(j, q) = onto { let e = len(t(j).a, q) / 1e6; on[j].push((e, e, n)); of[n].push(j) }
+        out.push(Overlap { track: ids[i], at: p, onto: match onto { Onto::Track(j, q) => Onto::Track(ids[j], q), Onto::Via(k) => Onto::Via(vias[k].0), Onto::Pad(k) => Onto::Pad(pads[k].id) }, w: wide(d, i, onto), d: d as Z });
+    }
+    out
+}
+
 /// A net's copper as a graph: nodes are pads, vias, zone fills and track ends; an edge is `(u, v, ampacity mA, length nm)`.
 ///  - a track is cut at every track end and via of the net lying on its centre line, each piece an edge of the track's ampacity
 ///    (`trace_ampacity`) and floor length;
+///  - tracks whose copper touches elsewhere (`overlaps`) are joined there, at the ampacity of the contact's width;
 ///  - a track end or via inside a pad joins it (no limit, no length); a pad a track crosses cuts it, as a via does; a track end on a via joins it at the barrel's ampacity
 ///    (`via_ampacity`), so vias in parallel add up and one via is a neck;
 ///  - everything of the net inside one zone fill on its layer (a pad also when the fill's thermal spokes reach into it) is joined pairwise at `PLANE_MA`, by the straight distance between
@@ -297,16 +410,28 @@ pub fn net_graph(b: &Pcb, net: usize) -> NetGraph {
     let vias: Vec<(usize, &Via)> = bd.vias.iter().enumerate().filter(|v| v.1.net == net).collect();
     let via_node: Vec<usize> = vias.iter().map(|_| { n += 1; n - 1 }).collect();
     let mut point: HashMap<(usize, Pt), usize> = HashMap::new();
-    let tracks: Vec<&Track> = b.raw_tracks.iter().filter(|t| t.net == net).collect();
-    for t in &tracks { for e in [t.a, t.b] { point.entry((t.layer, e)).or_insert_with(|| { n += 1; n - 1 }); } }
+    let tracks: Vec<(usize, &Track)> = b.raw_tracks.iter().enumerate().filter(|t| t.1.net == net).collect();
+    for (_, t) in &tracks { for e in [t.a, t.b] { point.entry((t.layer, e)).or_insert_with(|| { n += 1; n - 1 }); } }
     let len = |a: Pt, c: Pt| isqrt(dist2(a, c)).unwrap_or(0);
+    // copper that touches between the ends: a cut in both, and the way across
+    let mut cuts: HashMap<usize, Vec<(Pt, usize)>> = HashMap::new();
+    for o in overlaps(b, net) {
+        let mut cut = |track: usize, p: Pt| { let k = *point.entry((b.raw_tracks[track].layer, p)).or_insert_with(|| { n += 1; n - 1 }); cuts.entry(track).or_default().push((p, k)); k };
+        let i = cut(o.track, o.at);
+        match o.onto {
+            Onto::Track(j, q) => { let j = cut(j, q); if i != j { edges.push((i, j, trace_ampacity(o.w), o.d)) } }
+            Onto::Via(v) => if let Some(k) = vias.iter().position(|x| x.0 == v) { edges.push((i, via_node[k], via_ampacity(b.drills[v]), o.d)) },
+            Onto::Pad(p) => edges.push((i, pad_node[&p], trace_ampacity(o.w), o.d)),
+        }
+    }
     // tracks, cut where another end or a via sits on them
-    for t in &tracks {
+    for (ti, t) in &tracks {
         let mut on: Vec<(Z, usize)> = point.iter().filter(|((l, p), _)| *l == t.layer && on_seg(*p, t.a, t.b)).map(|((_, p), i)| (dist2(t.a, *p), *i)).collect();
         // a pad the track runs across without ending in it (a row of pins strapped by one track) cuts it where it passes nearest the
         // pad's middle: copper on both sides of the pad, and the way to the pad as long from either end as it is
         on.extend(pads.iter().filter(|pd| pd.l0 <= t.layer && t.layer <= pd.l1 && !pd.r.has(t.a) && !pd.r.has(t.b) && !seg_avoids_rect(t.a, t.b, &pd.r)).map(|pd| (dist2(t.a, nearest(t.a, t.b, &pd.r)), pad_node[&pd.id])));
         on.extend(vias.iter().zip(&via_node).filter(|((_, v), _)| v.l0 <= t.layer && t.layer <= v.l1 && on_seg(v.c, t.a, t.b) && !point.contains_key(&(t.layer, v.c))).map(|((_, v), i)| (dist2(t.a, v.c), *i)));
+        on.extend(cuts.get(ti).into_iter().flatten().map(|(p, i)| (dist2(t.a, *p), *i)));
         on.sort();
         for w in on.windows(2) { if w[0].1 != w[1].1 { edges.push((w[0].1, w[1].1, trace_ampacity(t.w), isqrt(w[1].0).unwrap_or(0) - isqrt(w[0].0).unwrap_or(0))) } }
     }

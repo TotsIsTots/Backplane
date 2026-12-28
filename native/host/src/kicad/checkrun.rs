@@ -1343,7 +1343,7 @@ async fn formal_after_drc(hub: &Arc<Hub>, pro: &str) {
     let Ok((proved, report)) = tokio::task::spawn_blocking(move || {
         let rules = formal::rules_text(&path);
         let board = std::fs::read(&path).ok().and_then(|b| formal::extract::pcb(&b));
-        (rules.is_some().then(|| formal::check_file(&path)), board.map(|b| derive::check(&b, rules.as_deref().unwrap_or(""))))
+        (rules.as_deref().is_some_and(derive::has_rules).then(|| formal::check_file(&path)), board.map(|b| derive::check(&b, rules.as_deref().unwrap_or(""))))
     }).await else { return };
     match proved {
         Some(fs) => { let _ = set_findings(hub, pro, formal::SOURCE, fs.iter().map(formal_finding).collect(), json!({"label": "Proved invariants"})).await; }
@@ -1686,17 +1686,20 @@ mod tests {
         let pro = named(&hub, &json!({"project": pro.to_string_lossy()})).await.unwrap();
         let rows = |s: &str| with(&pro, |x| x.ext.get(s).map(|e| e.findings.iter().map(|f| f.rule.clone()).collect::<Vec<_>>())).unwrap();
         formal_after_drc(&hub, &pro).await;
-        assert_eq!(rows(derive::SOURCE), Some(vec!["decoupling".to_string()])); assert_eq!(rows(formal::SOURCE), None);
+        assert_eq!(rows(derive::SOURCE), Some(vec!["decoupling".to_string(), "supply-currents".to_string()])); assert_eq!(rows(formal::SOURCE), None);
         let v = with(&pro, |x| summary(&pro, x, now_ms())).unwrap();
         assert_eq!((&v["sources"][derive::SOURCE]["label"], &v["sources"][derive::SOURCE]["counts"]["warning"]), (&json!(derive::LABEL), &json!(1)));
         assert!(!find(&pro, &with(&pro, |x| x.ext[derive::SOURCE].findings[0].id.clone()).unwrap()).unwrap().fix.is_empty(), "the agent is told what to do");
         let rules = formal::rules_path(&pcb);
-        std::fs::write(&rules, "\u{feff}limit decap 31\r\nmoat 1 20 5 25 15\r\n").unwrap();
+        std::fs::write(&rules, "\u{feff}limit decap 31\r\nauto off supply\r\nmoat 1 20 5 25 15\r\n").unwrap();
         formal_after_drc(&hub, &pro).await;
         assert_eq!(rows(derive::SOURCE), Some(vec![]), "checked, and nothing found"); assert_eq!(rows(formal::SOURCE), Some(vec!["moat".to_string()]));
         std::fs::write(&pcb, "(kicad_pcb").unwrap();
         formal_after_drc(&hub, &pro).await;
         assert_eq!(rows(derive::SOURCE), Some(vec![]), "a board half written changes nothing");
+        std::fs::write(&rules, "# currents only\nauto off supply # none known\n").unwrap();
+        formal_after_drc(&hub, &pro).await;
+        assert_eq!(rows(formal::SOURCE), None, "no proved check is asked for, so none is shown as passed");
         std::fs::remove_file(&rules).unwrap();
         std::fs::write(&pcb, board("")).unwrap();
         formal_after_drc(&hub, &pro).await;

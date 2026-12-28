@@ -37,6 +37,8 @@ pub const LABEL: &str = "Board checks";
 /// auto off [CHECK [NAME]]          no such check (all of them, one, or one for a part or a net)
 /// ```
 pub const WORDS: [&str; 5] = ["load", "source", "voltage", "limit", "auto"];
+/// Whether a rules file asks for a proved check: a line that is not one of these settings.
+pub fn has_rules(text: &str) -> bool { text.lines().filter_map(|l| l.split('#').next()?.split_whitespace().next()).any(|w| !WORDS.contains(&w)) }
 const CHECKS: [&str; 7] = ["decap", "return", "stitch", "skew", "supply", "drop", "heat"];
 
 const MM: Z = 1_000_000;
@@ -511,11 +513,17 @@ pub fn check(b: &Pcb, text: &str) -> Report {
         supply(&mut v, &s, &mut out, &mut errs);
     } else { v.skipped.push("the zones are not filled: fill them in KiCad (B) and save".into()) }
     if poured && s.loads.is_empty() {
-        // a supply that feeds parts, from a place that can be told: its copper can be checked once the currents are known
-        let made: Vec<String> = (1..b.nets.len()).filter(|n| v.supply[*n] && s.on("supply", &[&b.nets[*n]]))
-            .filter(|n| !v.feed(*n).is_empty() && v.pads[*n].iter().any(|i| b.pads[*i].kind.starts_with("power_in") && !v.passes_on(*i))).map(|n| leaf(&b.nets[n]).to_string()).collect();
-        if !made.is_empty() { out.findings.push(note("supply-currents", "info", "Voltage drop and heating are not checked: no currents given", format!("Supplies: {}. With the current each part draws, the voltage left at each part and the heating of tracks and vias are worked out.", some(&made, 8)),
-            "Add a line `load REF NET MA` for each part that draws from a supply, with its maximum supply current from the datasheet, to the .kicad_formal file beside the board (same name as the .kicad_pcb). `auto off supply` ends this note")) }
+        // a supply that feeds parts can be checked once the currents are known, and where it comes from when that cannot be told
+        let (made, unfed): (Vec<usize>, Vec<usize>) = (1..b.nets.len()).filter(|n| v.supply[*n] && s.on("supply", &[&b.nets[*n]]))
+            .filter(|n| v.pads[*n].iter().any(|i| b.pads[*i].kind.starts_with("power_in") && !v.passes_on(*i)))
+            .partition(|n| !v.feed(*n).is_empty() || s.sources.iter().any(|(m, _)| v.net(m) == Some(*n)));
+        let names = |l: &[usize]| some(&l.iter().map(|n| leaf(&b.nets[*n]).to_string()).collect::<Vec<_>>(), 8);
+        if !made.is_empty() || !unfed.is_empty() {
+            let both = names(&[made, unfed.clone()].concat());
+            let ask = if unfed.is_empty() { String::new() } else { format!(" It is not clear what feeds {}: that needs a `source` line too.", names(&unfed)) };
+            out.findings.push(note("supply-currents", "info", "Voltage drop and heating are not checked: no currents given", format!("Supplies: {both}. With the current each part draws, the voltage left at each part and the heating of tracks and vias are worked out.{ask}"),
+                &format!("Add a line `load REF NET MA` for each part that draws from a supply, with its maximum supply current from the datasheet, to the .kicad_formal file beside the board (same name as the .kicad_pcb).{} `auto off supply` ends this note", if unfed.is_empty() { "" } else { " Say where a supply comes in with `source NET REF.PAD`." })))
+        }
     }
     if !errs.is_empty() { out.findings.push(note("rules", "warning", "Lines of the .kicad_formal file are not used", errs.join("; "), "Correct the lines: `load REF NET MA`, `source NET REF.PAD`, `voltage NET VOLTS`, `limit decap|return|stitch|skew MM`, `limit drop PERCENT`, `limit heat DEGREES`, `auto off CHECK NAME`")) }
     v.skipped.sort(); v.skipped.dedup();

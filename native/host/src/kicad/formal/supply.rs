@@ -7,7 +7,7 @@
 //!
 //! What it leaves out: the ground's own drop, contact and solder resistance, and how heat spreads: a track's rise is IPC-2221's for a
 //! long track alone, so a short narrow piece runs cooler than said.
-use super::extract::Pcb;
+use super::extract::{self, span_rect, span_via, Onto, Pcb};
 use super::geom::{dist2, Pt, Rect};
 use super::interval::isqrt;
 use super::pcb::Fill;
@@ -71,6 +71,19 @@ impl<'a> Copper<'a> {
         let tracks: Vec<usize> = (0..b.raw_tracks.len()).filter(|i| b.raw_tracks[*i].net == net).collect();
         let mut point: HashMap<(usize, Pt), usize> = HashMap::new();
         for i in &tracks { let t = &b.raw_tracks[*i]; for e in [t.a, t.b] { if !point.contains_key(&(t.layer, e)) { let n = c.node(); point.insert((t.layer, e), n); } } }
+        // copper that touches between the ends: a place on both tracks, and the way across
+        let mut cuts: Vec<(usize, Pt, usize)> = vec![];
+        for o in extract::overlaps(b, net) {
+            let layer = b.raw_tracks[o.track].layer;
+            let mut cut = |c: &mut Self, track: usize, p: Pt| { let n = *point.entry((layer, p)).or_insert_with(|| c.node()); cuts.push((track, p, n)); n };
+            let i = cut(&mut c, o.track, o.at);
+            match o.onto {
+                Onto::Track(j, q) => { let k = cut(&mut c, j, q); let l = f(o.d);
+                    if l < 1e-5 { c.join(i, k) } else { let thin = if b.raw_tracks[j].w < b.raw_tracks[o.track].w { j } else { o.track }; c.parts.push((i, k, f(o.w) * f(b.copper[layer]) / (RHO * l), What::Track(thin, o.at))) } }
+                Onto::Via(v) => if let Some(k) = vias.iter().position(|x| x.0 == v) { let n = barrel[k][layer - vias[k].1.l0]; c.join(i, n) },
+                Onto::Pad(p) => { let n = c.pads[&p]; c.join(i, n) }
+            }
+        }
         let mut points: Vec<((usize, Pt), usize)> = point.into_iter().collect();
         points.sort();
         for ((l, p), n) in &points {
@@ -91,20 +104,9 @@ impl<'a> Copper<'a> {
             let at = |s: f64| Pt { x: t.a.x + (s * ux * 1e6).round() as Z, y: t.a.y + (s * uy * 1e6).round() as Z };
             // (from, to, node), in mm from the track's start
             let mut on: Vec<(f64, f64, usize)> = points.iter().filter(|((l, p), _)| *l == t.layer && on_seg(*p, t.a, t.b)).map(|((_, p), n)| (along(*p), along(*p), *n)).collect();
-            for ((_, v), ns) in vias.iter().zip(&barrel) {
-                if v.l0 > t.layer || t.layer > v.l1 { continue }
-                let (m, r) = ((f(v.c.x) - ax) * ux + (f(v.c.y) - ay) * uy, f(v.dia) / 2.0);
-                let off = ((f(v.c.x) - ax) * uy - (f(v.c.y) - ay) * ux).abs();
-                if off < r { let w = (r * r - off * off).sqrt(); if m + w > 0.0 && m - w < whole { on.push(((m - w).max(0.0), (m + w).min(whole), ns[t.layer - v.l0])) } }
-            }
-            for pd in &pads {
-                if pd.l0 > t.layer || t.layer > pd.l1 { continue }
-                let (mut s0, mut s1) = (0.0f64, whole);
-                for (o, u, lo, hi) in [(ax, ux, f(pd.r.x0), f(pd.r.x1)), (ay, uy, f(pd.r.y0), f(pd.r.y1))] {
-                    if u.abs() < 1e-9 { if o < lo || o > hi { s1 = -1.0 } } else { let (p, q) = ((lo - o) / u, (hi - o) / u); s0 = s0.max(p.min(q)); s1 = s1.min(p.max(q)) }
-                }
-                if s0 <= s1 { on.push((s0, s1, c.pads[&pd.id])) }
-            }
+            on.extend(cuts.iter().filter(|x| x.0 == *i).map(|(_, p, n)| (along(*p), along(*p), *n)));
+            for ((_, v), ns) in vias.iter().zip(&barrel) { if v.l0 <= t.layer && t.layer <= v.l1 { if let Some((p, q)) = span_via(t, v) { on.push((p, q, ns[t.layer - v.l0])) } } }
+            for pd in &pads { if pd.l0 <= t.layer && t.layer <= pd.l1 { if let Some((p, q)) = span_rect(t, &pd.r) { on.push((p, q, c.pads[&pd.id])) } } }
             let mut within: Vec<(f64, f64)> = vec![];
             for (k, x) in fills.iter().enumerate() {
                 if x.layer != t.layer { continue }

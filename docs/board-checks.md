@@ -16,7 +16,7 @@ board file itself, at every run, so they follow the board as it is saved. The fi
 | `heat` | a track or via that its current warms too much | 20 °C above the board round it |
 
 The first four need no input. A board file does not say what a part draws, so `drop` and `heat` wait for currents: until there are some,
-one note says which supplies could be checked. An agent can fill them in from the datasheets. With them, a note lists the voltage each
+one note says which supplies could be checked, and which of them need a `source` line too. An agent can fill them in from the datasheets. With them, a note lists the voltage each
 part is left with and the warmest copper of each supply, also when all is well.
 
 Findings are warnings. The limits are common practice, not the part's datasheet, and the hub takes nets for supplies and pairs by their
@@ -48,7 +48,8 @@ The same file holds the hand-written rules of the proved checks (`moat`, `creep`
 - A distance through a plane is a straight line, so the true way is at least as long as the one reported.
 - Voltages come from solving the supply's copper as a network of resistors: tracks and via barrels by their size, zones as a grid (up to
   80,000 squares a net, 0.1 mm at the finest). Copper is at 45 °C and as thick as the board's stackup says (35 µm without one); via walls
-  are 20 µm. Held against a separate program that draws all the copper on a fine grid, two real two-layer boards agree to 1 % and 5 %.
+  are 20 µm. Held against a separate program that draws all the copper on a fine grid, three real boards agree to 1 %, 5 % and 10 %,
+  erring to too much lost. Tracks whose copper overlaps count as joined, though their middle lines do not meet.
 - The ground's own drop is not included: a part whose ground is a thin track has less than the list says.
 - Heating is IPC-2221's for a long track by itself, inner tracks and vias at half an outer track's current. A very short narrow piece runs
   cooler than that, a track beside other warm ones hotter. The heating of zones is not looked at.

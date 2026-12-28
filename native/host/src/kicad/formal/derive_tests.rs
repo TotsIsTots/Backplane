@@ -32,9 +32,9 @@ fn supplied(gap: f64) -> String {
 }
 
 #[test] fn a_capacitor_is_measured_along_the_copper() {
-    let near = check(&board(TWO, &supplied(3.0)), "");
+    let near = check(&board(TWO, &supplied(3.0)), "auto off supply");
     assert!(near.findings.is_empty(), "{:?}", near.findings); assert_eq!(near.checked.pins, 1);
-    let far = check(&board(TWO, &supplied(12.0)), "");
+    let far = check(&board(TWO, &supplied(12.0)), "auto off supply");
     assert_eq!(rules(&far), ["decoupling"]);
     let f = &far.findings[0];
     assert!(f.severity == "warning" && f.detail.contains("U1.1 on /+3V3 is C1, 12.0 mm away"), "{f:?}");
@@ -65,6 +65,38 @@ fn supplied(gap: f64) -> String {
     let c = part("C1", 11.0, 10.0, &[("1", 0.0, 0.0, "VDD", "passive"), ("2", 1.0, 0.0, "GND", "passive")]);
     let r = check(&board(TWO, &(u + &feed + &c)), "auto off supply");
     assert_eq!(rules(&r), ["not-checked"]); assert_eq!(r.findings[0].severity, "info");
+}
+
+/// Tracks whose copper touches are joined though their middle lines do not meet; a corner is no second way.
+#[test] fn wide_tracks_that_overlap_are_one_copper() {
+    let ends = |x1: f64, y1: f64| pad_at("J1", 0.0, 0.0) + &pad_at("U1", x1, y1);
+    let b = |body: String| board(TWO, &body);
+    let lost = |b: &extract::Pcb| Copper::with(b, 1, 6000.0).solve(&[0], &[(1, 1.0)]).map(|s| s.lost[&1]);
+    let whole = lost(&b(ends(20.0, 0.0) + &track("VCC", "F.Cu", 4.0, &[(0.0, 0.0), (20.0, 0.0)]))).unwrap();
+    // half a millimetre short of the next, 4 mm wide: the round ends overlap
+    let short = b(ends(20.0, 0.0) + &track("VCC", "F.Cu", 4.0, &[(0.0, 0.0), (10.0, 0.0)]) + &track("VCC", "F.Cu", 4.0, &[(10.5, 0.0), (20.0, 0.0)]));
+    assert_eq!(extract::overlaps(&short, 1).len(), 1);
+    assert!((lost(&short).unwrap() / whole - 1.0).abs() < 0.01, "{:?} {whole}", lost(&short));
+    let g = extract::net_graph(&short, 1); let far = super::graph::sssp(g.n, &g.edges.iter().map(|e| (e.0, e.1, e.3)).collect::<Vec<_>>(), g.pad_node[&0], 1 << 60).unwrap()[g.pad_node[&1]];
+    assert_eq!(far, 20_000_000);
+    // a narrow track that ends well inside a wide one touches it with all its width; a thin one that touches both does not carry the rest
+    let o = extract::overlaps(&b(track("VCC", "F.Cu", 4.0, &[(0.0, 0.0), (20.0, 0.0)]) + &track("VCC", "F.Cu", 1.0, &[(10.0, 0.5), (10.0, 9.0)])), 1);
+    assert_eq!(o.iter().map(|o| (o.w, o.d)).collect::<Vec<_>>(), [(1_000_000, 500_000)]);
+    let both = b(ends(20.0, 0.0) + &track("VCC", "F.Cu", 4.0, &[(0.0, 0.0), (10.0, 0.0)]) + &track("VCC", "F.Cu", 0.3, &[(10.2, 3.0), (10.2, 0.2)]) + &track("VCC", "F.Cu", 4.0, &[(10.5, 0.0), (20.0, 0.0)]));
+    assert!((lost(&both).unwrap() / whole - 1.0).abs() < 0.01, "{:?} {whole}", lost(&both));
+    // too far apart to touch
+    let apart = b(ends(20.0, 0.0) + &track("VCC", "F.Cu", 0.4, &[(0.0, 0.0), (10.0, 0.0)]) + &track("VCC", "F.Cu", 0.4, &[(10.5, 0.0), (20.0, 0.0)]));
+    assert!(extract::overlaps(&apart, 1).is_empty() && Copper::with(&apart, 1, 6000.0).reached(&[0]) == [0]);
+    // one that ends beside another, two that cross, one that ends just off a pad
+    for body in [track("VCC", "F.Cu", 1.0, &[(0.0, 0.0), (20.0, 0.0)]) + &track("VCC", "F.Cu", 1.0, &[(10.0, 0.4), (10.0, 9.0)]),
+                 track("VCC", "F.Cu", 1.0, &[(0.0, 0.0), (20.0, 0.0)]) + &track("VCC", "F.Cu", 1.0, &[(10.0, -3.0), (10.0, 9.0)]),
+                 track("VCC", "F.Cu", 1.0, &[(0.0, 0.0), (10.0, 0.0), (10.0, 8.5)])] {
+        let b = b(ends(10.0, 9.0) + &body);
+        assert_eq!(extract::overlaps(&b, 1).len(), 1, "{body}"); assert_eq!(Copper::with(&b, 1, 6000.0).reached(&[0]), [0, 1], "{body}");
+    }
+    // corners, a branch, a bend in short pieces: joined already
+    let bent = b(ends(9.0, 9.0) + &track("VCC", "F.Cu", 2.0, &[(0.0, 0.0), (5.0, 0.0), (5.3, 0.1), (5.5, 0.3), (5.6, 0.6), (5.6, 9.0), (9.0, 9.0)]) + &track("VCC", "F.Cu", 1.0, &[(3.0, 0.0), (3.0, 4.0)]) + &track("VCC", "F.Cu", 1.0, &[(5.6, 5.0), (8.0, 7.0)]));
+    assert_eq!(extract::overlaps(&bent, 1), []);
 }
 
 /// A track through a row of pads reaches each at its own distance, from either end, and carries its own current past them, not twice.
@@ -225,6 +257,9 @@ fn pad_at(r: &str, x: f64, y: f64) -> String { part(r, x, y, &[("1", 0.0, 0.0, "
     says(u("power_in") + &coil(0.0) + &pad_at("J1", 20.0, 0.0), "VCC from J1.1"); // the coil filters U1's other supply
     says(u("power_in") + &pad_at("J1", 0.0, 0.0) + &pad_at("J2", 20.0, 0.0), "source VCC REF.PAD");
     says(u("power_in") + &pad_at("FB1", 0.0, 0.0), "source VCC REF.PAD");
+    // and before any current is given, the note names such a supply and asks for the line; with it, only for the currents
+    let b = board(TWO, &(u("power_in") + &pad_at("FB1", 0.0, 0.0))); let asks = |text: &str| check(&b, text).findings.iter().find(|f| f.rule == "supply-currents").map(|f| (f.detail.contains("Supplies: VCC, OTHER."), f.detail.contains("not clear what feeds VCC, OTHER")));
+    assert_eq!(asks(""), Some((true, true))); assert!(asks("source VCC FB1.1\nsource OTHER U1.2").is_some_and(|(_, unclear)| !unclear));
 }
 
 /// A part's pins are not joined through the part: current for another load does not take a short cut through it.
@@ -249,8 +284,8 @@ fn pad_at(r: &str, x: f64, y: f64) -> String { part(r, x, y, &[("1", 0.0, 0.0, "
     assert_eq!(rules(&r), ["not-checked"]); assert!(r.findings[0].detail.contains("not filled"));
     let b = board(TWO, &supplied(12.0));
     assert!(check(&b, "auto off").idle());
-    for off in ["auto off decap", "auto off decap U1", "auto off decap +3V3", "auto off decap /+3V3", "limit decap 12.5"] { assert!(check(&b, off).findings.is_empty(), "{off}") }
-    assert_eq!(check(&b, "auto off decap U2").findings.len(), 1);
+    for off in ["auto off decap", "auto off decap U1", "auto off decap +3V3", "auto off decap /+3V3", "limit decap 12.5"] { assert!(check(&b, &format!("auto off supply\n{off}")).findings.is_empty(), "{off}") }
+    assert_eq!(check(&b, "auto off supply\nauto off decap U2").findings.len(), 1);
     assert!(check(&board(TWO, &track("A", "F.Cu", 0.2, &[(0.0, 0.0), (1.0, 0.0)])), "").idle());
 }
 
