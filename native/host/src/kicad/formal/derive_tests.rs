@@ -1,6 +1,7 @@
 //! The board checks on small boards written here, each with one thing wrong (or nothing).
-use super::derive::{check, is_ground, Report, Settings};
+use super::derive::{self, check, is_ground, Report, Settings};
 use super::extract;
+use super::supply::Copper;
 
 fn board(layers: &str, body: &str) -> extract::Pcb {
     let text = format!("(kicad_pcb (version 20241229) (generator \"pcbnew\") (general (thickness 1.6)) (layers {layers}) (net 0 \"\")\n{body}\n)");
@@ -55,14 +56,14 @@ fn supplied(gap: f64) -> String {
     let u = part("U1", 10.0, 10.0, &[("1", 0.0, 0.0, "VDD", "power_in"), ("2", 0.0, 2.0, "GND", "power_in")]);
     let feed = part("J1", 1.0, 1.0, &[("1", 0.0, 0.0, "VDD", "power_in"), ("2", 0.0, 2.0, "GND", "power_in")]);
     let r = check(&board(TWO, &(u.clone() + &feed)), "");
-    // the connector's own supply pin asks for none
-    assert_eq!(rules(&r), ["decoupling"]); assert!(r.findings[0].title.starts_with("U1: no decoupling capacitor on VDD"));
+    // the connector's own supply pin asks for none; it is what feeds U1
+    assert_eq!(rules(&r), ["decoupling", "supply-currents"]); assert!(r.findings[0].title.starts_with("U1: no decoupling capacitor on VDD"));
     // a capacitor between two supplies is not one to ground
     let between = part("C1", 11.0, 10.0, &[("1", 0.0, 0.0, "VDD", "passive"), ("2", 1.0, 0.0, "VCC", "passive")]);
-    assert_eq!(rules(&check(&board(TWO, &(u.clone() + &feed + &between)), "")), ["decoupling"]);
+    assert_eq!(rules(&check(&board(TWO, &(u.clone() + &feed + &between)), "auto off supply")), ["decoupling"]);
     // the capacitor is there, its track is not: said once, as not checked
     let c = part("C1", 11.0, 10.0, &[("1", 0.0, 0.0, "VDD", "passive"), ("2", 1.0, 0.0, "GND", "passive")]);
-    let r = check(&board(TWO, &(u + &feed + &c)), "");
+    let r = check(&board(TWO, &(u + &feed + &c)), "auto off supply");
     assert_eq!(rules(&r), ["not-checked"]); assert_eq!(r.findings[0].severity, "info");
 }
 
@@ -121,28 +122,125 @@ fn pair(under: &str, extra: f64) -> String {
     assert_eq!(rules(&check(&board(FOUR, &body(&via("GND", 15.0, 10.5))), "")), ["stitching"]);
 }
 
-#[test] fn declared_currents_are_drawn_together() {
-    // U1 makes +3V3; U2 and U3 hang on one 0.254 mm track (900 mA outside, half that inside), both ends in reach
-    let body = |layer: &str| part("U1", 0.0, 0.0, &[("1", 0.0, 0.0, "+3V3", "power_out")]) + &part("U2", 20.0, 0.0, &[("1", 0.0, 0.0, "+3V3", "power_in")]) + &part("U3", 20.0, 5.0, &[("1", 0.0, 0.0, "+3V3", "power_in")])
-        + &part("C1", 20.0, 2.0, &[("1", 0.0, 0.0, "+3V3", "passive"), ("2", 1.0, 0.0, "GND", "passive")])
-        + &if layer == "F.Cu" { track("+3V3", "F.Cu", 0.254, &[(0.0, 0.0), (20.0, 0.0)]) } else { track("+3V3", "F.Cu", 2.0, &[(0.0, 0.0), (2.0, 0.0)]) + &via("+3V3", 2.0, 0.0) + &track("+3V3", layer, 0.254, &[(2.0, 0.0), (18.0, 0.0)]) + &via("+3V3", 18.0, 0.0) + &track("+3V3", "F.Cu", 2.0, &[(18.0, 0.0), (20.0, 0.0)]) }
-        + &track("+3V3", "F.Cu", 2.0, &[(20.0, 0.0), (20.0, 5.0)]);
-    let b = board(FOUR, &body("F.Cu"));
+/// The copper's own numbers, by hand: 1.89e-5 Ω·mm at 45 °C, 35 µm thick.
+const SHEET: f64 = 1.72e-5 * 1.09825 / 0.035;
+fn near(a: f64, b: f64, by: f64) -> bool { (a - b).abs() <= by * b.abs() }
+/// Volts lost at each pad of the first net, 1 A drawn at the pad `to`, fed at pad 0.
+fn lost(b: &extract::Pcb, to: usize) -> (super::supply::Solved, f64) { let s = Copper::with(b, 1, 6_000.0).solve(&[0], &[(to, 1.0)]).expect("solved"); let v = s.lost[&to]; (s, v) }
+fn pad_at(r: &str, x: f64, y: f64) -> String { part(r, x, y, &[("1", 0.0, 0.0, "VCC", "power_in")]) }
+
+#[test] fn resistances_are_ohms_law() {
+    // a track 0.25 wide between pads 20 mm apart, 0.4 wide: 19.6 mm of it is between them, 78.4 squares
+    let one = |extra: &str| board(TWO, &(pad_at("U1", 0.0, 0.0) + &pad_at("U2", 20.0, 0.0) + &track("VCC", "F.Cu", 0.25, &[(0.0, 0.0), (20.0, 0.0)]) + extra));
+    let (s, v) = lost(&one(""), 1);
+    assert!(near(v, 78.4 * SHEET, 1e-6), "{v}"); assert_eq!((s.hot.len(), s.share[0]), (1, 1.0)); assert!(near(s.hot[0].amps, 1.0, 1e-6));
+    // a second way of 39.6 mm takes its share
+    let (s, v) = lost(&one(&track("VCC", "F.Cu", 0.25, &[(0.0, 0.0), (0.0, 10.0), (20.0, 10.0), (20.0, 0.0)])), 1);
+    let part = 19.6 / (19.6 + 39.6); assert!(near(v, 158.4 * SHEET * part, 1e-6), "{v}"); assert!(near(s.hot[0].amps, 1.0 - part, 1e-6) && near(s.hot.last().unwrap().amps, part, 1e-6));
+    // two vias and a track below, 19.4 mm of it between their lands: the barrels are 1.6 mm of a 20 µm wall round a 0.3 mm hole
+    let b = board(TWO, &(pad_at("U1", 0.0, 0.0) + &pad_at("U2", 20.0, 0.0) + &via("VCC", 0.0, 0.0) + &via("VCC", 20.0, 0.0) + &track("VCC", "B.Cu", 0.25, &[(0.0, 0.0), (20.0, 0.0)])));
+    let (s, v) = lost(&b, 1); let barrel = 1.72e-5 * 1.09825 * 1.6 / (std::f64::consts::PI * 0.32 * 0.02);
+    assert!(near(v, 77.6 * SHEET + 2.0 * barrel, 1e-6), "{v}"); assert_eq!(s.hot.iter().filter(|h| h.via).count(), 2);
+    // the stackup's copper is the board's: half as thick, twice the loss
+    let half = one("(setup (stackup (layer \"F.Cu\" (type \"copper\") (thickness 0.0175)) (layer \"dielectric 1\" (type \"core\") (thickness 1.5)) (layer \"B.Cu\" (type \"copper\") (thickness 0.0175))))");
+    assert!(near(lost(&half, 1).1, 156.8 * SHEET, 1e-6)); assert_eq!((half.copper.clone(), half.depth.clone()), (vec![17_500, 17_500], vec![17_500, 1_535_000]));
+}
+
+#[test] fn a_zone_is_a_sheet_with_its_necks() {
+    // pads as wide as a strip of 40 x 10 mm at its two ends: 39 mm between their edges is 3.9 squares
+    let bar = |r: &str, x: f64| format!("(footprint \"x\" (layer \"F.Cu\") (at {x} 5) (property \"Reference\" \"{r}\") (pad \"1\" smd rect (at 0 0) (size 1 10) (layers \"F.Cu\") (net \"VCC\") (pintype \"power_in\")))");
+    let ends = bar("U1", 0.0) + &bar("U2", 40.0);
+    let b = board(TWO, &(ends.clone() + &zone("VCC", "F.Cu", 0.0, 0.0, 40.0, 10.0)));
+    let (s, v) = lost(&b, 1); assert!(near(v, 3.9 * SHEET, 0.02), "{} squares", v / SHEET); assert!(s.share[2] > 0.999);
+    // a slot that leaves 1 mm of it for 10 mm: ten squares more, and what the current takes to gather and spread
+    let neck = "(zone (net \"VCC\") (layer \"F.Cu\") (filled_polygon (layer \"F.Cu\") (pts (xy 0 0) (xy 40 0) (xy 40 10) (xy 25 10) (xy 25 1) (xy 15 1) (xy 15 10) (xy 0 10))))";
+    let v = lost(&board(TWO, &(ends + neck)), 1).1 / SHEET; assert!(v > 12.5 && v < 17.0, "{v} squares");
+}
+
+/// A track in a zone of its own net is that zone's copper, not a second sheet on it; one that enters it does so at the edge.
+#[test] fn a_track_in_a_zone_is_the_zone() {
+    let bar = |r: &str, x: f64| format!("(footprint \"x\" (layer \"F.Cu\") (at {x} 5) (property \"Reference\" \"{r}\") (pad \"1\" smd rect (at 0 0) (size 1 10) (layers \"F.Cu\") (net \"VCC\") (pintype \"power_in\")))");
+    let strip = bar("U1", 0.0) + &bar("U2", 40.0) + &zone("VCC", "F.Cu", 0.0, 0.0, 40.0, 10.0);
+    let (alone, with) = (lost(&board(TWO, &strip), 1).1, lost(&board(TWO, &(strip + &track("VCC", "F.Cu", 2.0, &[(0.0, 5.0), (40.0, 5.0)]))), 1));
+    assert!(near(with.1, alone, 0.02) && with.0.hot.is_empty(), "{} {alone}", with.1);
+    // out of the zone at x = 10, then 9.8 mm of track to the pad
+    let b = board(TWO, &(bar("U1", 0.0) + &zone("VCC", "F.Cu", 0.0, 0.0, 10.0, 10.0) + &pad_at("U2", 20.0, 5.0) + &track("VCC", "F.Cu", 0.5, &[(5.0, 5.0), (20.0, 5.0)])));
+    let (s, v) = lost(&b, 1); let v = v / SHEET; assert_eq!(s.hot.len(), 1); assert!(v > 9.8 / 0.5 + 0.95 && v < 9.8 / 0.5 + 2.6, "{v} squares");
+}
+
+/// Two small pads on a wide square plane: the hard case for a grid, whose squares are as large as the pads or larger. The answer is
+/// known: a pad and its mirror images in the plane's edges, each spreading by ln(distance) / 2π.
+#[test] fn current_spreads_from_a_pad_as_it_should() {
+    for (side, pad) in [(20.0f64, 0.4f64), (40.0, 0.4), (60.0, 0.4), (100.0, 0.4), (60.0, 0.8), (60.0, 1.2), (60.0, 2.0), (60.0, 5.0)] {
+        let m = side / 2.0 + 0.03; let (a, b) = ((m - 5.0, m), (m + 5.0, m));
+        let p = |r: &str, at: (f64, f64)| format!("(footprint \"x\" (layer \"F.Cu\") (at {} {}) (property \"Reference\" \"{r}\") (pad \"1\" smd rect (at 0 0) (size {pad} {pad}) (layers \"F.Cu\") (net \"VCC\") (pintype \"power_in\")))", at.0, at.1);
+        let v = lost(&board(TWO, &(p("U1", a) + &p("U2", b) + &zone("VCC", "F.Cu", 0.0, 0.0, side, side))), 1).1 / SHEET;
+        // a square pad spreads like a disc of 0.59 of its side
+        let near_ln = |x: (f64, f64), s: (f64, f64)| { let mut t = 0.0; for i in -40..=40 { for j in -40..=40 { for (sx, sy) in [(1.0, 1.0), (-1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)] {
+            t += ((2.0 * side * i as f64 + sx * s.0 - x.0).hypot(2.0 * side * j as f64 + sy * s.1 - x.1)).max(0.59 * pad).ln() } } } t };
+        let want = ((near_ln(a, b) - near_ln(a, a)) + (near_ln(b, a) - near_ln(b, b))) / std::f64::consts::TAU;
+        eprintln!("{side} mm, pads of {pad}: {v:.3} squares, {want:.3} expected"); assert!(near(v, want, 0.08), "{side}, {pad}: {v} squares, {want} expected");
+    }
+}
+
+#[test] fn declared_currents_give_the_voltage_left_and_the_heat() {
+    // U1 makes +3V3; U2 and U3 hang on one 0.25 mm track of 20 mm (43 mΩ)
+    let b = board(FOUR, &(part("U1", 0.0, 0.0, &[("1", 0.0, 0.0, "+3V3", "power_out")]) + &part("U2", 20.0, 0.0, &[("1", 0.0, 0.0, "+3V3", "power_in")]) + &part("U3", 20.0, 5.0, &[("1", 0.0, 0.0, "+3V3", "power_in")])
+        + &part("C1", 20.0, 2.0, &[("1", 0.0, 0.0, "+3V3", "passive"), ("2", 1.0, 0.0, "GND", "passive")]) + &track("+3V3", "F.Cu", 0.25, &[(0.0, 0.0), (20.0, 0.0)]) + &track("+3V3", "F.Cu", 2.0, &[(20.0, 0.0), (20.0, 5.0)])));
     assert_eq!(rules(&check(&b, "")), ["supply-currents"]);
-    let ok = check(&b, "load U2 +3V3 500\nload U3 +3V3 400");
-    assert!(ok.findings.is_empty(), "{:?}", ok.findings); assert_eq!(ok.checked.supplies, 1);
-    // either alone is carried, both are not
-    let r = check(&b, "load U2 +3V3 500\nload U3 +3V3 500");
-    assert_eq!(rules(&r), ["supply-copper"]); assert!(r.findings[0].detail.contains("carries 900 mA"), "{}", r.findings[0].detail);
-    assert_eq!((r.findings[0].anchors[0].x, r.findings[0].anchors[0].y), (10.0, 0.0));
-    let inner = board(FOUR, &body("In1.Cu"));
-    assert!(check(&inner, "load U2 +3V3 450").findings.is_empty());
-    assert!(check(&inner, "load U2 +3V3 451").findings[0].detail.contains("carries 450 mA"));
+    let ok = check(&b, "load U2 +3V3 400\nload U3 +3V3 300");
+    assert_eq!(rules(&ok), ["supply-result"]); assert_eq!(ok.checked.supplies, 1);
+    assert!(ok.findings[0].severity == "info" && ok.findings[0].detail.contains("+3V3 from U1.1: U3 3.270 V (-30 mV), U2 3.270 V (-30 mV)"), "{}", ok.findings[0].detail);
+    // both at 1 A: 86 mV and more, under 3 % of 3.3 V; the track carries 2 A
+    let r = check(&b, "load U2 +3V3 1000\nload U3 +3V3 1000");
+    assert_eq!(rules(&r), ["supply-heat", "supply-result"]);
+    let f = &r.findings[0]; assert!(f.detail.contains("0.25 mm track on F.Cu near (10.000, 0.000) carries 2.00 A") && f.detail.contains("U2 1.00 A, U3 1.00 A"), "{}", f.detail);
+    // the width it asks for is one that passes
+    let need: f64 = f.detail.split("needs a track ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
+    assert!(super::supply::rise(2.0, (need + 0.005) * 0.035, false) <= 20.0 && super::supply::rise(2.0, (need - 0.02) * 0.035, false) > 20.0, "{need}");
+    assert_eq!(rules(&check(&b, "load U2 +3V3 1000\nload U3 +3V3 1000\nlimit drop 2.5\nauto off heat +3V3")), ["supply-drop", "supply-result"]);
+    assert_eq!(rules(&check(&b, "load U2 +3V3 1000\nload U3 +3V3 1000\nlimit heat 90")), ["supply-result"]);
+    assert_eq!(rules(&check(&b, "load U2 +3V3 1000\nauto off supply")), Vec::<&str>::new());
+    let d = check(&b, "load U3 +3V3 3000\nlimit heat 999").findings; let d = &d[0];
+    assert!(d.rule == "supply-drop" && d.anchors[0].pin == "U3.1" && d.detail.contains("U3 is left with 3.17 V: 130 mV (3.9 %)"), "{}", d.detail);
     // what is declared wrongly is said, not dropped
-    let r = check(&b, "load U9 +3V3 100\nload U2 +5V 100\nload U2 +3V3 lots\nlimit decap\nauto of");
-    assert_eq!(r.findings.iter().filter(|f| f.rule == "rules").count(), 1);
+    let r = check(&b, "load U9 +3V3 100\nload U2 +5V 100\nload U2 +3V3 lots\nlimit decap\nauto of\nvoltage +3V3 high\nvoltage +9V 9");
     let d = &r.findings.iter().find(|f| f.rule == "rules").unwrap().detail;
-    for w in ["load U9", "no net +5V", "line 3", "line 4", "line 5"] { assert!(d.contains(w), "{w}: {d}") }
+    for w in ["load U9", "no net +5V", "line 3", "line 4", "line 5", "line 6", "voltage +9V"] { assert!(d.contains(w), "{w}: {d}") }
+}
+
+/// A part that makes a supply and uses it draws through its other pins.
+#[test] fn a_part_may_feed_itself() {
+    let b = board(TWO, &(part("U1", 0.0, 0.0, &[("1", 0.0, 0.0, "+1V8", "power_out"), ("2", 20.0, 0.0, "+1V8", "power_in")]) + &track("+1V8", "F.Cu", 0.25, &[(0.0, 0.0), (20.0, 0.0)])));
+    let r = check(&b, "load U1 +1V8 1000"); assert!(r.findings.iter().any(|f| f.rule == "supply-result" && f.detail.contains("U1 1.758 V (-42 mV)")), "{:?}", r.findings);
+}
+
+/// Where a supply is fed is only guessed when one place is likely: a filter's coil or one of two connectors is not it.
+#[test] fn a_feed_is_guessed_only_when_it_is_clear() {
+    let u = |kind: &str| part("U1", 10.0, 0.0, &[("1", 0.0, 0.0, "VCC", "power_in"), ("2", 0.0, 3.0, "OTHER", kind)]) + &track("VCC", "F.Cu", 1.0, &[(0.0, 0.0), (20.0, 0.0)]);
+    let coil = |x: f64| part("L1", x, 0.0, &[("1", 0.0, 0.0, "VCC", "passive"), ("2", 0.0, 3.0, "OTHER", "passive")]);
+    let says = |body: String, what: &str| { let r = check(&board(TWO, &body), "load U1 VCC 100"); let all: String = r.findings.iter().map(|f| f.detail.clone()).collect(); assert!(all.contains(what), "{what}: {all}") };
+    says(u("output") + &coil(0.0) + &pad_at("J1", 20.0, 0.0), "VCC from L1.1 (taken to be its source)"); // a converter's
+    says(u("output") + &coil(0.0) + &pad_at("J1", 20.0, 0.0) + &part("C1", 5.0, 0.0, &[("1", 0.0, 3.0, "OTHER", "passive"), ("2", 0.0, 4.0, "GND", "passive")]), "VCC from J1.1"); // a filter's: a capacitor stands behind it
+    says(u("power_in") + &coil(0.0) + &pad_at("J1", 20.0, 0.0), "VCC from J1.1"); // the coil filters U1's other supply
+    says(u("power_in") + &pad_at("J1", 0.0, 0.0) + &pad_at("J2", 20.0, 0.0), "source VCC REF.PAD");
+    says(u("power_in") + &pad_at("FB1", 0.0, 0.0), "source VCC REF.PAD");
+}
+
+/// A part's pins are not joined through the part: current for another load does not take a short cut through it.
+#[test] fn a_load_is_not_a_wire() {
+    let b = board(TWO, &(pad_at("J1", 0.0, 0.0) + &part("U1", 10.0, 0.0, &[("1", 0.0, 0.0, "VCC", "power_in"), ("2", 10.0, 0.0, "VCC", "power_in")]) + &pad_at("U2", 30.0, 0.0)
+        + &track("VCC", "F.Cu", 0.25, &[(0.0, 0.0), (10.0, 0.0)]) + &track("VCC", "F.Cu", 0.25, &[(20.0, 0.0), (30.0, 0.0)])));
+    let r = check(&b, "load U2 VCC 100"); assert_eq!(rules(&r).iter().filter(|r| **r == "not-checked").count(), 1); assert_eq!(r.checked.supplies, 0);
+    // fed from the connector, for want of anything better; the voltage is not known, so the loss is held to 100 mV
+    let r = check(&b, "load U1 VCC 5000\nlimit heat 999"); let d = r.findings.iter().find(|f| f.rule == "supply-drop").unwrap();
+    assert!(d.detail.contains("J1.1") && d.detail.contains("voltage is not known"), "{}", d.detail);
+    assert!(!rules(&check(&b, "load U1 VCC 5000\nlimit heat 999\nvoltage VCC 12")).contains(&"supply-drop"));
+}
+
+#[test] fn voltages_by_name() {
+    for (n, v) in [("+3V3", 3.3), ("+5V", 5.0), ("/Power/+3.3V", 3.3), ("VDD_1V8", 1.8), ("+12V", 12.0), ("VCC3V3_A", 3.3), ("0V9", 0.9), ("+1V05", 1.05), ("+3V3_USB2", 3.3)] { assert_eq!(derive::named_volts(n), Some(v), "{n}") }
+    for n in ["VCC", "VBUS", "VDD33", "V5", "+VSW", "USB2", "0V"] { assert_eq!(derive::named_volts(n), None, "{n}") }
 }
 
 #[test] fn unfilled_zones_are_said_and_the_checks_can_be_turned_off() {

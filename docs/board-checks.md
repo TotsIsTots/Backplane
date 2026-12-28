@@ -12,10 +12,12 @@ board file itself, at every run, so they follow the board as it is saved. The fi
 | `return` | a differential pair with no ground or supply plane on the layer next to it, or crossing from one plane to another | 3 mm in all; any split |
 | `stitch` | a pair's via that changes ground plane with no ground via or through pad beside it | 3 mm |
 | `skew` | the two sides of a pair differing in length between the same two parts | 3.8 mm (USB 2.0) |
-| `supply` | a supply's copper too narrow for the currents its parts draw, all at once | the declared currents |
+| `drop` | a part left with too little of its supply's voltage by the copper on the way | 3 % of the supply (100 mV when its voltage is not known) |
+| `heat` | a track or via that its current warms too much | 20 °C above the board round it |
 
-The first four need no input. A board file does not say what a part draws, so `supply` waits for currents: until there are some, one note
-says which supplies could be checked. An agent can fill them in from the datasheets.
+The first four need no input. A board file does not say what a part draws, so `drop` and `heat` wait for currents: until there are some,
+one note says which supplies could be checked. An agent can fill them in from the datasheets. With them, a note lists the voltage each
+part is left with and the warmest copper of each supply, also when all is well.
 
 Findings are warnings. The limits are common practice, not the part's datasheet, and the hub takes nets for supplies and pairs by their
 pin types and names. What could not be checked (zones not filled, a net not routed yet) is a note in the list.
@@ -27,10 +29,16 @@ comment, and nets may be named without their sheet (`+3V3` for `/Power/+3V3`) wh
 
 ```text
 load U3 +3V3 250          # U3 draws up to 250 mA from +3V3
-source +3V3 U1.2          # where +3V3 is fed, when no pad on it is a power output
-limit decap 4             # decap, return, stitch or skew
+source +3V3 U1.2          # where +3V3 is fed
+voltage VBUS 5            # a supply's voltage, when its name does not say it (+3V3 and VDD_1V8 do)
+limit decap 4             # decap, return, stitch or skew, in mm
+limit drop 2              # percent of the supply's voltage
+limit heat 10             # °C
 auto off decap U7         # not this part (or net); without a name, not this check; `auto off` alone, none
 ```
+
+All the loads of a supply are drawn at once, each evenly through its pins. Without a `source` line a supply is taken to be fed by its power
+output pins, else by a converter's coil, else by its only connector; when that does not single out one, the list asks for the line.
 
 The same file holds the hand-written rules of the proved checks (`moat`, `creep`, `loop`, ...), which stay errors in a list of their own,
 "Proved invariants": `formal/lean-eda/README.md` and `extract.rs` have them.
@@ -38,8 +46,12 @@ The same file holds the hand-written rules of the proved checks (`moat`, `creep`
 ## What the numbers rest on
 
 - A distance through a plane is a straight line, so the true way is at least as long as the one reported.
-- Track and via currents are IPC-2221 for 1 oz copper and a 10 °C rise; inner tracks count half. A board with thinner copper carries less.
-  A plane counts as 20 A between any two points: necks inside a zone are not seen.
+- Voltages come from solving the supply's copper as a network of resistors: tracks and via barrels by their size, zones as a grid (up to
+  80,000 squares a net, 0.1 mm at the finest). Copper is at 45 °C and as thick as the board's stackup says (35 µm without one); via walls
+  are 20 µm. Held against a separate program that draws all the copper on a fine grid, two real two-layer boards agree to 1 % and 5 %.
+- The ground's own drop is not included: a part whose ground is a thin track has less than the list says.
+- Heating is IPC-2221's for a long track by itself, inner tracks and vias at half an outer track's current. A very short narrow piece runs
+  cooler than that, a track beside other warm ones hotter. The heating of zones is not looked at.
 - The return path is looked at every 0.1 mm along the middle of the track.
 - Pads are their bounding rectangles and arcs two chords.
 

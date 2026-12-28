@@ -58,6 +58,9 @@ pub struct Pcb {
     /// Edge.Cuts rectangles: the outline and milled slots drawn as rectangles or as four lines
     pub edge_rects: Vec<Rect>,
     pub thickness: Z,
+    /// each copper layer's thickness and how deep it lies, from the board's stackup (1 oz, evenly spaced, without one)
+    pub copper: Vec<Z>,
+    pub depth: Vec<Z>,
     /// zones of a net that hold no filled copper in the file
     pub unfilled: usize,
     /// what a track, via, pad or fill id points at, for messages: (kind, text)
@@ -123,6 +126,7 @@ pub fn pcb(bytes: &[u8]) -> Option<Pcb> {
     let mut b = Pcb { nets: vec![String::new()], thickness: 1_600_000, ..Default::default() };
     let mut table: HashMap<String, String> = HashMap::new();
     let mut edge_lines: Vec<(Pt, Pt)> = vec![];
+    let mut stackup: Vec<(String, Z)> = vec![];
     let (mut tid, mut vid, mut fid) = (0usize, 0usize, 0usize);
     for f in &forms {
         let x = sexpr::parse(f);
@@ -138,6 +142,8 @@ pub fn pcb(bytes: &[u8]) -> Option<Pcb> {
                 cu.sort();
                 b.layers = cu.into_iter().map(|l| l.1).collect();
             }
+            // the plies, top to bottom, each with its thickness (a dielectric may be of several sheets)
+            "setup" => stackup = x.get("stackup").all("layer").map(|l| (l.arg(0).to_string(), l.all("thickness").map(|t| nmf(t, 0)).sum())).collect(),
             "net" => { table.insert(x.arg(0).to_string(), x.arg(1).to_string()); }
             "segment" | "arc" => {
                 let net = b.net_id(&net_name(&x, &table));
@@ -182,8 +188,18 @@ pub fn pcb(bytes: &[u8]) -> Option<Pcb> {
     }
     b.edge_rects.extend(rects_of_lines(&edge_lines));
     if b.layers.is_empty() { return None }
+    let n = b.layers.len();
+    b.copper = vec![OUNCE; n];
+    b.depth = (0..n).map(|i| b.thickness * i as Z / (n as Z - 1).max(1)).collect();
+    let mut z = 0;
+    let plies: Vec<(usize, Z, Z)> = stackup.iter().filter_map(|(name, t)| { z += t; b.layer(name).map(|l| (l, *t, z)) }).collect();
+    // (a stackup that does not have every copper layer is of another board)
+    if plies.len() == n { for (l, t, z) in plies { if t > 0 { b.copper[l] = t } b.depth[l] = z } }
     Some(b)
 }
+
+/// 1 oz copper.
+const OUNCE: Z = 35_000;
 
 /// Rectangles drawn as four axis-aligned Edge.Cuts lines (a milled slot is usually drawn so).
 fn rects_of_lines(ls: &[(Pt, Pt)]) -> Vec<Rect> {
@@ -255,6 +271,13 @@ pub const DEFAULT_HEIGHT: Z = 1_000_000;
 pub const PLANE_MA: Z = 20_000;
 const JOIN_MA: Z = 1_000_000;
 
+/// The point of a segment nearest the middle of a rectangle.
+fn nearest(a: Pt, b: Pt, r: &Rect) -> Pt {
+    let (dx, dy, l2) = (b.x - a.x, b.y - a.y, dist2(a, b).max(1));
+    let k = (((r.x0 + r.x1) / 2 - a.x) * dx + ((r.y0 + r.y1) / 2 - a.y) * dy).clamp(0, l2);
+    pt(a.x + dx * k / l2, a.y + dy * k / l2)
+}
+
 /// A net's copper as a graph: nodes are pads, vias, zone fills and track ends; an edge is `(u, v, ampacity mA, length nm)`.
 ///  - a track is cut at every track end and via of the net lying on its centre line, each piece an edge of the track's ampacity
 ///    (`trace_ampacity`) and floor length;
@@ -262,12 +285,9 @@ const JOIN_MA: Z = 1_000_000;
 ///    (`via_ampacity`), so vias in parallel add up and one via is a neck;
 ///  - everything of the net inside one zone fill on its layer (a pad also when the fill's thermal spokes reach into it) is joined pairwise at `PLANE_MA`, by the straight distance between
 ///    the two (a lower bound of the way through the plane).
-/// `at`: where each node is.
-pub struct NetGraph { pub n: usize, pub edges: Vec<(usize, usize, Z, Z)>, pub pad_node: HashMap<usize, usize>, pub at: Vec<Pt> }
+pub struct NetGraph { pub n: usize, pub edges: Vec<(usize, usize, Z, Z)>, pub pad_node: HashMap<usize, usize> }
 
-pub fn net_graph(b: &Pcb, net: usize) -> NetGraph { net_graph_rated(b, net, &|_, w| trace_ampacity(w)) }
-/// `net_graph` with the ampacity of a track given by its layer and width.
-pub fn net_graph_rated(b: &Pcb, net: usize, rated: &dyn Fn(usize, Z) -> Z) -> NetGraph {
+pub fn net_graph(b: &Pcb, net: usize) -> NetGraph {
     let bd = &b.model.board;
     let mut n = 0usize;
     let mut edges: Vec<(usize, usize, Z, Z)> = vec![];
@@ -285,14 +305,10 @@ pub fn net_graph_rated(b: &Pcb, net: usize, rated: &dyn Fn(usize, Z) -> Z) -> Ne
         let mut on: Vec<(Z, usize)> = point.iter().filter(|((l, p), _)| *l == t.layer && on_seg(*p, t.a, t.b)).map(|((_, p), i)| (dist2(t.a, *p), *i)).collect();
         // a pad the track runs across without ending in it (a row of pins strapped by one track) cuts it where it passes nearest the
         // pad's middle: copper on both sides of the pad, and the way to the pad as long from either end as it is
-        on.extend(pads.iter().filter(|pd| pd.l0 <= t.layer && t.layer <= pd.l1 && !pd.r.has(t.a) && !pd.r.has(t.b) && !seg_avoids_rect(t.a, t.b, &pd.r)).map(|pd| {
-            let (dx, dy, l2) = (t.b.x - t.a.x, t.b.y - t.a.y, dist2(t.a, t.b).max(1));
-            let k = (((pd.r.x0 + pd.r.x1) / 2 - t.a.x) * dx + ((pd.r.y0 + pd.r.y1) / 2 - t.a.y) * dy).clamp(0, l2);
-            (dist2(t.a, pt(t.a.x + dx * k / l2, t.a.y + dy * k / l2)), pad_node[&pd.id])
-        }));
+        on.extend(pads.iter().filter(|pd| pd.l0 <= t.layer && t.layer <= pd.l1 && !pd.r.has(t.a) && !pd.r.has(t.b) && !seg_avoids_rect(t.a, t.b, &pd.r)).map(|pd| (dist2(t.a, nearest(t.a, t.b, &pd.r)), pad_node[&pd.id])));
         on.extend(vias.iter().zip(&via_node).filter(|((_, v), _)| v.l0 <= t.layer && t.layer <= v.l1 && on_seg(v.c, t.a, t.b) && !point.contains_key(&(t.layer, v.c))).map(|((_, v), i)| (dist2(t.a, v.c), *i)));
         on.sort();
-        for w in on.windows(2) { if w[0].1 != w[1].1 { edges.push((w[0].1, w[1].1, rated(t.layer, t.w), isqrt(w[1].0).unwrap_or(0) - isqrt(w[0].0).unwrap_or(0))) } }
+        for w in on.windows(2) { if w[0].1 != w[1].1 { edges.push((w[0].1, w[1].1, trace_ampacity(t.w), isqrt(w[1].0).unwrap_or(0) - isqrt(w[0].0).unwrap_or(0))) } }
     }
     // joins
     for ((layer, p), i) in &point {
@@ -311,11 +327,7 @@ pub fn net_graph_rated(b: &Pcb, net: usize, rated: &dyn Fn(usize, Z) -> Z) -> Ne
         for i in 0..inside.len() { for j in i + 1..inside.len() { edges.push((inside[i].0, inside[j].0, PLANE_MA, len(inside[i].1, inside[j].1))) } }
     }
     edges.sort();
-    let mut at = vec![pt(0, 0); n];
-    for p in &pads { at[pad_node[&p.id]] = pt((p.r.x0 + p.r.x1) / 2, (p.r.y0 + p.r.y1) / 2) }
-    for ((_, v), i) in vias.iter().zip(&via_node) { at[*i] = v.c }
-    for ((_, p), i) in &point { at[*i] = *p }
-    NetGraph { n, edges, pad_node, at }
+    NetGraph { n, edges, pad_node }
 }
 
 /// A board's rules: one per line, names and millimetres, `#` starts a comment. Read into IR specs against the board:

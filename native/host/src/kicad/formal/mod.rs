@@ -22,6 +22,7 @@
 //! `derive` is the part that needs no rules file: it finds the supply pins, capacitors and differential pairs of a board itself and
 //! checks them against default limits (docs/board-checks.md). It uses the kernels above, but its limits are engineering defaults
 //! and what it takes for a pair or a supply is a guess from names and pin types, so what it reports are warnings, not proofs.
+//! `supply` is its numerical part: the voltages and currents of a supply's copper.
 //!
 //! `extract` reads a real .kicad_pcb / .kicad_sch through `kicad::sexpr` into that IR, and `findings` turns the report into
 //! `checks::Finding`s. The agreement of the two implementations is tested (`tests.rs`): on written corner cases, on generated
@@ -39,6 +40,7 @@ pub mod polygon;
 pub mod power;
 pub mod schematic;
 pub mod signal;
+pub mod supply;
 #[cfg(test)] mod derive_tests;
 #[cfg(test)] mod tests;
 
