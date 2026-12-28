@@ -10,7 +10,8 @@
 //!    warm the tracks and vias run (`heat`). Only for the currents a person or an agent declares: a board file does not say them.
 //!
 //!  - `impedance`: a pair (or a net a person names) has the impedance its interface wants, worked out from the copper and the stackup
-//!    (`impedance.rs`).
+//!    (`impedance.rs`);
+//!  - `crosstalk`: what switching nodes and clocks put on feedback, crystal and analog tracks beside or under them (`crosstalk.rs`).
 //!
 //! Distances are exact over the copper graph of `extract::net_graph` (`graph::sssp`), whose ways through a plane are straight lines:
 //! a distance reported as too long is at least that long. The limits are defaults, and which nets are pairs or supplies is read from
@@ -18,7 +19,7 @@
 use super::extract::{mm, net_graph, nm, NetGraph, Pcb};
 use super::geom::{dist2, Pt, Rect};
 use super::graph::sssp;
-use super::impedance::{self, Cut, Stack};
+use super::impedance::{self, away, Cut, Stack};
 use super::interval::isqrt;
 use super::pcb::{Fill, Track};
 use super::polygon::inside_eo;
@@ -36,16 +37,18 @@ pub const LABEL: &str = "Board checks";
 /// source NET PAD [GROUND_PAD]      where the net is fed, and where its current goes back to ground (default: see `feed`, `back`)
 /// voltage NET VOLTS                the net's voltage, when its name does not say it (+3V3 does)
 /// impedance NET OHMS               what the net wants: across the pair for one side of a pair, else to the planes
+/// noisy NET [VOLTS]                it switches this far, and fast; quiet NET: it is easily disturbed (default: see `crosstalk.rs`)
 /// limit decap|return|stitch|skew MM
+/// limit crosstalk MV               the most a quiet net may be moved
 /// limit impedance PERCENT          of what is wanted, either way
 /// limit drop PERCENT               of the supply's voltage
 /// limit heat DEGREES
 /// auto off [CHECK [NAME]]          no such check (all of them, one, or one for a part or a net)
 /// ```
-pub const WORDS: [&str; 6] = ["load", "source", "voltage", "impedance", "limit", "auto"];
+pub const WORDS: [&str; 8] = ["load", "source", "voltage", "impedance", "noisy", "quiet", "limit", "auto"];
 /// Whether a rules file asks for a proved check: a line that is not one of these settings.
 pub fn has_rules(text: &str) -> bool { text.lines().filter_map(|l| l.split('#').next()?.split_whitespace().next()).any(|w| !WORDS.contains(&w)) }
-const CHECKS: [&str; 8] = ["decap", "return", "stitch", "skew", "impedance", "supply", "drop", "heat"];
+const CHECKS: [&str; 9] = ["decap", "return", "stitch", "skew", "impedance", "crosstalk", "supply", "drop", "heat"];
 
 const MM: Z = 1_000_000;
 /// How far along a net the return path is looked at: finer than any gap between two planes a fabricator makes.
@@ -66,12 +69,12 @@ const EVERY: f64 = 0.5;
 const MOST_CUTS: usize = 1500;
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct Settings { pub decap: Z, pub ret: Z, pub stitch: Z, pub skew: Z, /* millionths of a percent, of a degree */ pub drop: Z, pub heat: Z, pub ohms: Z, pub wanted: Vec<(String, Z)>, pub volts: Vec<(String, Z)>, pub loads: Vec<(String, String, Z)>, /* net, pad it comes in at, pad it goes back to ground at */ pub sources: Vec<(String, String, Option<String>)>, pub off: Vec<(String, String)> }
+pub struct Settings { pub decap: Z, pub ret: Z, pub stitch: Z, pub skew: Z, /* millionths of a percent, of a degree */ pub drop: Z, pub heat: Z, pub ohms: Z, pub wanted: Vec<(String, Z)>, pub noise: Z, pub noisy: Vec<(String, Option<Z>)>, pub quiet: Vec<String>, pub volts: Vec<(String, Z)>, pub loads: Vec<(String, String, Z)>, /* net, pad it comes in at, pad it goes back to ground at */ pub sources: Vec<(String, String, Option<String>)>, pub off: Vec<(String, String)> }
 impl Default for Settings {
     /// 10 mm from pin to capacitor; 3 mm without a plane; a ground via within 3 mm; 3.8 mm between the sides of a pair (USB 2.0's 150 mil);
     /// 3 % of a supply's voltage lost on the way; copper 20 °C warmer than the board round it;
-    /// an impedance 15 % off (USB 2.0's and HDMI's own tolerance).
-    fn default() -> Self { Settings { decap: 10 * MM, ret: 3 * MM, stitch: 3 * MM, skew: 3_800_000, drop: 3 * MM, heat: 20 * MM, ohms: 15 * MM, wanted: vec![], volts: vec![], loads: vec![], sources: vec![], off: vec![] } }
+    /// an impedance 15 % off (USB 2.0's and HDMI's own tolerance); 0.1 V put on a sensitive net, an eighth of a regulator's usual reference.
+    fn default() -> Self { Settings { decap: 10 * MM, ret: 3 * MM, stitch: 3 * MM, skew: 3_800_000, drop: 3 * MM, heat: 20 * MM, ohms: 15 * MM, wanted: vec![], noise: 100 * MM, noisy: vec![], quiet: vec![], volts: vec![], loads: vec![], sources: vec![], off: vec![] } }
 }
 impl Settings {
     /// These checks' lines of a rules file, and what is wrong with them.
@@ -84,10 +87,13 @@ impl Settings {
                 ["load", r, n, ma] => match ma.parse::<Z>() { Ok(ma) if ma > 0 && ma < MOST => s.loads.push((r.to_string(), n.to_string(), ma)), _ => errs.push(format!("line {}: load: {ma} is not a current in whole mA", i + 1)) },
                 ["source", n, p, g @ ..] if g.len() < 2 => s.sources.push((n.to_string(), p.to_string(), g.first().map(|g| g.to_string()))),
                 ["voltage", n, v] => match len(v.trim_end_matches(['V', 'v'])) { Some(v) if v < 1000 * MM => s.volts.push((n.to_string(), v)), _ => errs.push(format!("line {}: voltage: {v} is not a voltage", i + 1)) },
+                ["quiet", n] => s.quiet.push(n.to_string()),
+                ["noisy", n] => s.noisy.push((n.to_string(), None)),
+                ["noisy", n, v] => match len(v.trim_end_matches(['V', 'v'])) { Some(v) if v < 1000 * MM => s.noisy.push((n.to_string(), Some(v))), _ => errs.push(format!("line {}: noisy: {v} is not a voltage", i + 1)) },
                 ["impedance", n, z] => match len(z) { Some(z) if (10 * MM..=300 * MM).contains(&z) => s.wanted.push((n.to_string(), z)), _ => errs.push(format!("line {}: impedance: {z} is not one from 10 to 300 ohms", i + 1)) },
                 ["limit", k, v] => match (*k, len(v)) {
                     ("decap", Some(v)) => s.decap = v, ("return", Some(v)) => s.ret = v, ("stitch", Some(v)) => s.stitch = v, ("skew", Some(v)) => s.skew = v,
-                    ("drop", Some(v)) => s.drop = v, ("heat", Some(v)) => s.heat = v, ("impedance", Some(v)) => s.ohms = v,
+                    ("drop", Some(v)) => s.drop = v, ("heat", Some(v)) => s.heat = v, ("impedance", Some(v)) => s.ohms = v, ("crosstalk", Some(v)) => s.noise = v,
                     (_, None) => errs.push(format!("line {}: limit: {v} is not a number over 0", i + 1)),
                     _ => errs.push(format!("line {}: limit: no check {k}", i + 1)),
                 },
@@ -99,12 +105,12 @@ impl Settings {
         }
         (s, errs)
     }
-    fn on(&self, check: &str, names: &[&str]) -> bool { !self.off.iter().any(|(k, n)| (k.is_empty() || k == check) && (n.is_empty() || names.iter().any(|x| x == n || leaf(x) == n))) }
+    pub(super) fn on(&self, check: &str, names: &[&str]) -> bool { !self.off.iter().any(|(k, n)| (k.is_empty() || k == check) && (n.is_empty() || names.iter().any(|x| x == n || leaf(x) == n))) }
 }
 
 /// What was looked at, so an empty list can be told from nothing to check.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Checked { pub pins: usize, pub pairs: usize, pub supplies: usize, /* nets and pairs whose impedance was worked out */ pub lines: usize }
+pub struct Checked { pub pins: usize, pub pairs: usize, pub supplies: usize, /* nets and pairs whose impedance was worked out */ pub lines: usize, /* sensitive nets looked at for crosstalk */ pub quiet: usize }
 #[derive(Clone, Debug, Default)]
 pub struct Report { pub findings: Vec<Finding>, pub checked: Checked }
 impl Report {
@@ -115,7 +121,7 @@ impl Report {
 // Names ----------------------------------------------------------------------------------------------------------------------------
 
 /// A net's own name, without its sheet: "/Power/+3V3" is "+3V3".
-fn leaf(net: &str) -> &str { net.rsplit('/').next().filter(|l| !l.is_empty()).unwrap_or(net) }
+pub(super) fn leaf(net: &str) -> &str { net.rsplit('/').next().filter(|l| !l.is_empty()).unwrap_or(net) }
 pub fn is_ground(net: &str) -> bool { let n = leaf(net).to_ascii_uppercase(); n.contains("GND") || n.starts_with("VSS") || n == "0V" }
 /// A supply by its name ("+3V3", "VCC", "VBUS"), for a board whose pads carry no pin types.
 fn supply_name(net: &str) -> bool {
@@ -142,7 +148,7 @@ pub fn named_volts(net: &str) -> Option<f64> {
     }
     None
 }
-fn letters(r: &str) -> &str { r.trim_end_matches(|c: char| c.is_ascii_digit()) }
+pub(super) fn letters(r: &str) -> &str { r.trim_end_matches(|c: char| c.is_ascii_digit()) }
 /// A connector, test point or jumper, by its reference or its footprint's library: its supply pins pass a supply on, nothing in it
 /// switches.
 fn passes_on(r: &str, lib: &str) -> bool { matches!(letters(r), "J" | "P" | "CN" | "CON" | "X" | "TP" | "JP" | "H" | "BT" | "SW" | "F" | "FB" | "MH" | "BUS") || lib.starts_with("Connector") }
@@ -192,16 +198,16 @@ pub fn wanted(net: &str) -> Option<f64> {
 struct Pair { p: usize, n: usize, name: String }
 
 /// What the checks share about a board.
-struct View<'a> {
-    b: &'a Pcb,
-    ground: Vec<bool>,
-    supply: Vec<bool>,
+pub(super) struct View<'a> {
+    pub b: &'a Pcb,
+    pub ground: Vec<bool>,
+    pub supply: Vec<bool>,
     /// pads (indices in `b.pads`) of each net
-    pads: Vec<Vec<usize>>,
+    pub pads: Vec<Vec<usize>>,
     /// ground and supply fills of each layer, with their boxes
     planes: Vec<Vec<(Rect, &'a Fill)>>,
     /// parts left out of a check, and why
-    skipped: Vec<String>,
+    pub skipped: Vec<String>,
 }
 impl<'a> View<'a> {
     fn new(b: &'a Pcb) -> Self {
@@ -220,11 +226,11 @@ impl<'a> View<'a> {
         }
         View { b, ground, supply, pads, planes, skipped: vec![] }
     }
-    fn net_of(&self, pad: usize) -> usize { self.b.model.board.pads[self.b.pads[pad].pad].net }
+    pub fn net_of(&self, pad: usize) -> usize { self.b.model.board.pads[self.b.pads[pad].pad].net }
     fn passes_on(&self, pad: usize) -> bool { let i = self.b.pads[pad].part; passes_on(&self.b.refs[i], &self.b.libs[i]) }
-    fn part(&self, pad: usize) -> &'a str { &self.b.refs[self.b.pads[pad].part] }
+    pub fn part(&self, pad: usize) -> &'a str { &self.b.refs[self.b.pads[pad].part] }
     /// A net by the name a person writes: whole, or without its sheet when only one net is called so.
-    fn net(&self, name: &str) -> Option<usize> {
+    pub fn net(&self, name: &str) -> Option<usize> {
         self.b.net(name).filter(|n| *n != 0).or_else(|| { let mut m = (1..self.b.nets.len()).filter(|i| leaf(&self.b.nets[*i]) == name); match (m.next(), m.next()) { (Some(i), None) => Some(i), _ => None } })
     }
     /// A net's copper, unless it is too large to walk.
@@ -294,14 +300,14 @@ fn reach(g: &NetGraph, from: &[usize]) -> Vec<Option<Z>> {
     let inf = far(&es);
     sssp(g.n + 1, &es, g.n, inf).map_or_else(|| vec![None; g.n], |d| d.into_iter().take(g.n).map(|v| (v < inf).then_some(v)).collect())
 }
-fn f(v: Z) -> f64 { v as f64 / 1e6 }
+pub(super) fn f(v: Z) -> f64 { v as f64 / 1e6 }
 /// A length for a person, in tenths of a millimetre.
 fn len(v: Z) -> String { format!("{:.1} mm", f(v)) }
-fn place(p: Pt) -> String { format!("({}, {})", mm(p.x), mm(p.y)) }
+pub(super) fn place(p: Pt) -> String { format!("({}, {})", mm(p.x), mm(p.y)) }
 /// A finding's anchor. Its text is what the finding's id is made of: what it is about, and no measured number.
-fn anchor(text: String, p: Pt) -> Anchor { Anchor { doc: "pcb".into(), text, x: f(p.x), y: f(p.y), at: true, ..Default::default() } }
-fn warn(rule: &str, title: String, detail: String, anchors: Vec<Anchor>, fix: String) -> Finding { Finding { source: SOURCE.into(), severity: "warning".into(), rule: rule.into(), title, detail, anchors, fix, ..Default::default() } }
-fn some(v: &[String], most: usize) -> String { let s = v.iter().take(most).cloned().collect::<Vec<_>>().join(", "); if v.len() > most { format!("{s} and {} more", v.len() - most) } else { s } }
+pub(super) fn anchor(text: String, p: Pt) -> Anchor { Anchor { doc: "pcb".into(), text, x: f(p.x), y: f(p.y), at: true, ..Default::default() } }
+pub(super) fn warn(rule: &str, title: String, detail: String, anchors: Vec<Anchor>, fix: String) -> Finding { Finding { source: SOURCE.into(), severity: "warning".into(), rule: rule.into(), title, detail, anchors, fix, ..Default::default() } }
+pub(super) fn some(v: &[String], most: usize) -> String { let s = v.iter().take(most).cloned().collect::<Vec<_>>().join(", "); if v.len() > most { format!("{s} and {} more", v.len() - most) } else { s } }
 
 // The checks -------------------------------------------------------------------------------------------------------------------------
 
@@ -464,15 +470,14 @@ struct Stretch { len: f64, ohms: f64, at: Pt, cut: Cut }
 struct Cuts { stack: Option<Stack>, known: HashMap<Vec<i64>, Option<f64>>, /* there were more than are worked out */ full: bool }
 /// A cut with what the field does not feel left out: copper beyond `reach`, and the edges of planes in steps of a twentieth of how far
 /// they are from the tracks, so that the many nearly equal cuts along a track are worked out once.
-fn tidy(s: &Stack, mut c: Cut, near: f64) -> Cut {
+pub(super) fn tidy(s: &Stack, mut c: Cut, near: f64) -> Cut {
     let own = s.copper[c.layer];
     let (lo, hi) = (c.line.0.min(c.mate.map_or(f64::MAX, |m| m.0)), c.line.1.max(c.mate.map_or(f64::MIN, |m| m.1)));
-    let far = |x: f64| [Some(c.line), c.mate].into_iter().flatten().map(|(p, q)| if x < p { p - x } else if x > q { x - q } else { (x - p).min(q - x) }).fold(f64::MAX, f64::min);
     // (a cut goes to `reach` from the tracks; a plane that goes on there goes on)
     let (left, right) = (lo - c.reach, hi + c.reach);
     let still: Vec<Vec<(f64, f64)>> = c.still.iter().enumerate().map(|(l, runs)| {
         let deep = if l == c.layer { 0.0 } else { (s.copper[l].0 - own.1).max(own.0 - s.copper[l].1).min(near.max(0.05) * 4.0) };
-        let round = |x: f64| if x <= left { left - 1.0 } else if x >= right { right + 1.0 } else { let step = 2f64.powf((0.05 * far(x).max(0.5 * deep).max(0.02)).log2().floor()); (x / step).round() * step };
+        let round = |x: f64| if x <= left { left - 1.0 } else if x >= right { right + 1.0 } else { let step = 2f64.powf((0.05 * away(&c, x).max(0.5 * deep).max(0.02)).log2().floor()); (x / step).round() * step };
         let mut out: Vec<(f64, f64)> = vec![];
         for (p, q) in runs { let (p, q) = (round(*p), round(*q)); if q <= p || q <= left || p >= right { continue } match out.last_mut() { Some(o) if p <= o.1 => o.1 = o.1.max(q), _ => out.push((p, q)) } }
         out
@@ -578,10 +583,10 @@ fn lines(v: &mut View, s: &Settings, pairs: &[Pair], out: &mut Report, errs: &mu
 }
 /// How far apart the two tracks of a cut are.
 fn gap(c: &Cut) -> f64 { c.mate.map_or(0.0, |m| if m.0 > c.line.0 { m.0 - c.line.1 } else { c.line.0 - m.1 }) }
-fn stack(b: &Pcb) -> Stack { Stack { copper: (0..b.layers.len()).map(|l| (f(b.depth[l] - b.copper[l]), f(b.depth[l]))).collect(), er: b.er.clone(), mask: b.mask } }
+pub(super) fn stack(b: &Pcb) -> Stack { Stack { copper: (0..b.layers.len()).map(|l| (f(b.depth[l] - b.copper[l]), f(b.depth[l]))).collect(), er: b.er.clone(), mask: b.mask } }
 /// Where a line meets a polygon: the stretches of the line inside, by even and odd. `at` gives a point's place along the line and how
 /// far it is to the side of it.
-fn inside(poly: &[Pt], at: &dyn Fn(Pt) -> (f64, f64), out: &mut Vec<(f64, f64)>) {
+pub(super) fn inside(poly: &[Pt], at: &dyn Fn(Pt) -> (f64, f64), out: &mut Vec<(f64, f64)>) {
     let mut xs: Vec<f64> = vec![];
     let Some(mut a) = poly.last().map(|p| at(*p)) else { return };
     for p in poly { let q = at(*p); if (a.1 <= 0.0) != (q.1 <= 0.0) { xs.push(a.0 + (q.0 - a.0) * a.1 / (a.1 - q.1)) } a = q }
@@ -811,7 +816,7 @@ fn warm(b: &Pcb, s: &Settings, net: usize, hot: &[Hot], all: &str, out: &mut Rep
         "Widen the track, add vias in parallel, or carry the current on a filled zone there".into()));
 }
 /// A finding of no one place.
-fn note(rule: &str, sev: &str, title: &str, detail: String, fix: &str) -> Finding { Finding { source: SOURCE.into(), severity: sev.into(), rule: rule.into(), title: title.into(), detail, fix: fix.into(), ..Default::default() } }
+pub(super) fn note(rule: &str, sev: &str, title: &str, detail: String, fix: &str) -> Finding { Finding { source: SOURCE.into(), severity: sev.into(), rule: rule.into(), title: title.into(), detail, fix: fix.into(), ..Default::default() } }
 
 /// A board checked against what it says about itself and `text`, its rules file ("" without one).
 pub fn check(b: &Pcb, text: &str) -> Report {
@@ -832,6 +837,7 @@ pub fn check(b: &Pcb, text: &str) -> Report {
             if s.on("skew", &names) { skew(&mut v, &s, pair, &mut out) }
         }
         lines(&mut v, &s, &pairs, &mut out, &mut errs);
+        super::crosstalk::check(&mut v, &s, &mut out, &mut errs);
         supply(&mut v, &s, &mut out, &mut errs);
     } else { v.skipped.push("the zones are not filled: fill them in KiCad (B) and save".into()) }
     if poured && s.loads.is_empty() {
@@ -847,7 +853,7 @@ pub fn check(b: &Pcb, text: &str) -> Report {
                 &format!("Add a line `load REF NET MA` for each part that draws from a supply, with its maximum supply current from the datasheet, to the .kicad_formal file beside the board (same name as the .kicad_pcb).{} `auto off supply` ends this note", if unfed.is_empty() { "" } else { " Say where a supply comes in, and where its current goes back to ground, with `source NET REF.PAD GROUND.PAD`." })))
         }
     }
-    if !errs.is_empty() { out.findings.push(note("rules", "warning", "Lines of the .kicad_formal file are not used", errs.join("; "), "Correct the lines: `load REF NET MA`, `source NET REF.PAD GROUND.PAD`, `voltage NET VOLTS`, `impedance NET OHMS`, `limit decap|return|stitch|skew MM`, `limit drop|impedance PERCENT`, `limit heat DEGREES`, `auto off CHECK NAME`")) }
+    if !errs.is_empty() { out.findings.push(note("rules", "warning", "Lines of the .kicad_formal file are not used", errs.join("; "), "Correct the lines: `load REF NET MA`, `source NET REF.PAD GROUND.PAD`, `voltage NET VOLTS`, `impedance NET OHMS`, `noisy NET VOLTS`, `quiet NET`, `limit decap|return|stitch|skew MM`, `limit drop|impedance PERCENT`, `limit heat DEGREES`, `limit crosstalk MV`, `auto off CHECK NAME`")) }
     v.skipped.sort(); v.skipped.dedup();
     if !v.skipped.is_empty() { out.findings.push(note("not-checked", "info", "Not everything could be checked", format!("{}.", some(&v.skipped, 8)), "")) }
     out

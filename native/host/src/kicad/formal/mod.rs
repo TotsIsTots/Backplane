@@ -22,12 +22,14 @@
 //! `derive` is the part that needs no rules file: it finds the supply pins, capacitors and differential pairs of a board itself and
 //! checks them against default limits (docs/board-checks.md). It uses the kernels above, but its limits are engineering defaults
 //! and what it takes for a pair or a supply is a guess from names and pin types, so what it reports are warnings, not proofs.
-//! `supply` and `impedance` are its numerical parts: the voltages and currents of a supply's copper, and the field round a pair.
+//! `supply` and `impedance` are its numerical parts: the voltages and currents of a supply's copper, and the field round a pair. `crosstalk` uses that
+//! field for what noisy copper puts on a sensitive track.
 //!
 //! `extract` reads a real .kicad_pcb / .kicad_sch through `kicad::sexpr` into that IR, and `findings` turns the report into
 //! `checks::Finding`s. The agreement of the two implementations is tested (`tests.rs`): on written corner cases, on generated
 //! ones, and on real boards, against the Lean program (`lake exe edacheck`) and against its recorded output.
 pub mod creepage;
+pub mod crosstalk;
 pub mod derive;
 pub mod impedance;
 pub mod engineering;
@@ -42,6 +44,7 @@ pub mod power;
 pub mod schematic;
 pub mod signal;
 pub mod supply;
+#[cfg(test)] mod crosstalk_tests;
 #[cfg(test)] mod derive_tests;
 #[cfg(test)] mod impedance_tests;
 #[cfg(test)] mod tests;

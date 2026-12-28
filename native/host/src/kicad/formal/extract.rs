@@ -36,7 +36,7 @@ pub fn mm(v: Z) -> String { let s = if v < 0 { "-" } else { "" }; let a = v.abs(
 /// A footprint pad as the rules name it ("U3.4"), with its index in `Board.pads`, its footprint's in `Pcb.refs` and the schematic
 /// pin's type as KiCad wrote it on the pad ("power_in"; "" on a board that did not come from a schematic).
 #[derive(Clone, Debug)]
-pub struct PadRef { pub name: String, pub pad: usize, pub centre: Pt, pub part: usize, pub kind: String }
+pub struct PadRef { pub name: String, pub pad: usize, pub centre: Pt, pub part: usize, pub kind: String, /* what the pin is called in its symbol: "FB", "P1.04/AIN0" */ pub what: String }
 
 /// A board read from a .kicad_pcb.
 #[derive(Clone, Debug, Default)]
@@ -271,7 +271,7 @@ fn footprint(b: &mut Pcb, x: &Sx, table: &HashMap<String, String>) {
         let name = format!("{}.{}", refd, p.arg(0));
         b.what.insert((2, id), format!("pad {} [{}]", name, b.nets[net]));
         b.model.board.pads.push(Pad { id, net, l0, l1, r: Rect::new(c.x - hx, c.y - hy, c.x + hx, c.y + hy) });
-        b.pads.push(PadRef { name, pad: id, centre: c, part: fp_index, kind: p.attr("pintype").to_string() });
+        b.pads.push(PadRef { name, pad: id, centre: c, part: fp_index, kind: p.attr("pintype").to_string(), what: p.attr("pinfunction").to_string() });
     }
     // the courtyard's bounding box, as a component envelope of the default height (a rule `height REF MM` sets it)
     let side = if back { "B.CrtYd" } else { "F.CrtYd" };

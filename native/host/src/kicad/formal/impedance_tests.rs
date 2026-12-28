@@ -7,7 +7,7 @@ use std::f64::consts::PI;
 
 fn near(a: f64, b: f64, by: f64) -> bool { (a - b).abs() <= by * b.abs() }
 /// K(k') / K(k), by the arithmetic-geometric mean.
-fn ratio(k: f64) -> f64 {
+pub(super) fn ratio(k: f64) -> f64 {
     let whole = |k: f64| { let (mut a, mut b) = (1.0f64, (1.0 - k * k).sqrt()); for _ in 0..40 { (a, b) = ((a + b) / 2.0, (a * b).sqrt()) } PI / 2.0 / a };
     whole((1.0 - k * k).sqrt()) / whole(k)
 }

@@ -30,13 +30,17 @@ const LIGHT: f64 = 299_792_458.0;
 /// The grid's finest step, at the edges of the tracks (mm), and how much each step is longer than the one before.
 const FINE: f64 = 0.002;
 const GROW: f64 = 1.3;
+/// The step at the edge of copper that stands still, as a part of how far off it is; and beside the track, when it is what flows into
+/// that copper that is asked for.
+const COARSE: f64 = 0.3;
+const CLOSE: f64 = 0.05;
 
 /// The impedance in ohms: between the two tracks (differential), or of the one to the planes. None when there is nothing to work out:
 /// no plane near a single track, tracks that touch.
 pub fn ohms(s: &Stack, c: &Cut) -> Option<f64> { ohms_with(s, c, FINE, GROW) }
 pub fn ohms_with(s: &Stack, c: &Cut, fine: f64, grow: f64) -> Option<f64> {
     if c.mate.is_none() && c.still.iter().all(|l| l.is_empty()) { return None }
-    let g = Grid::new(s, c, fine, grow)?;
+    let g = Grid::new(s, c, fine, grow, COARSE)?;
     // half the voltage each way across a pair
     let swing = if c.mate.is_some() { 4.0 } else { 1.0 };
     let (with, air) = (g.energy(true)? / swing * EPS0, g.energy(false)? / swing * EPS0);
@@ -44,6 +48,31 @@ pub fn ohms_with(s: &Stack, c: &Cut, fine: f64, grow: f64) -> Option<f64> {
     z.is_finite().then_some(z)
 }
 
+/// The capacitance of a single track to all the copper round it, and to each of `loud` (some of `c.still`, by layer): pF per mm.
+pub fn capacitance(s: &Stack, c: &Cut, loud: &[Vec<Vec<(f64, f64)>>]) -> Option<(f64, Vec<f64>)> {
+    if c.mate.is_some() || c.still.iter().all(|l| l.is_empty()) { return None }
+    let g = Grid::new(s, c, FINE, GROW, CLOSE)?;
+    let (v, joints) = g.field(true)?;
+    let unit = EPS0 * 1e9;
+    let own = |p: usize, l: &[Vec<(f64, f64)>]| -> bool {
+        let (x, z) = (g.x[p / g.z.len()], g.z[p % g.z.len()]);
+        g.held[p] == Some(0.0) && s.copper.iter().zip(l).any(|(k, runs)| z >= k.0 - 1e-7 && z <= k.1 + 1e-7 && runs.iter().any(|i| x >= snap(&g.x, i.0) - 1e-7 && x <= snap(&g.x, i.1) + 1e-7))
+    };
+    let mut to = vec![];
+    for l in loud {
+        // what flows into that copper, over the joints that end on it
+        let on: Vec<bool> = (0..g.held.len()).map(|p| own(p, l)).collect();
+        to.push(joints.iter().filter(|j| on[j.0] != on[j.1]).map(|(p, _, a, b, k)| if on[*p] { k * (v[*b] - v[*a]) } else { k * (v[*a] - v[*b]) }).sum::<f64>() * unit);
+    }
+    Some((joints.iter().map(|(_, _, a, b, k)| k * (v[*a] - v[*b]).powi(2)).sum::<f64>() * unit, to))
+}
+/// The grid line nearest to an edge of copper: two edges close together may share one.
+fn snap(x: &[f64], v: f64) -> f64 { let i = x.partition_point(|a| *a < v).min(x.len() - 1); if i > 0 && v - x[i - 1] < x[i] - v { x[i - 1] } else { x[i] } }
+/// How far a place is from the edges of the tracks.
+pub fn away(c: &Cut, x: f64) -> f64 { [Some(c.line), c.mate].into_iter().flatten().map(|(p, q)| if x < p { p - x } else if x > q { x - q } else { (x - p).min(q - x) }).fold(f64::MAX, f64::min) }
+
+/// What joins two nodes: their numbers in `held`, in the matrix, and how well.
+type Joint = (usize, usize, usize, usize, f64);
 struct Grid { x: Vec<f64>, z: Vec<f64>, /* the voltage a node is held at */ held: Vec<Option<f64>>, /* permittivity of each cell */ er: Vec<f64> }
 /// Steps from `a` to `b` that start at `fa` and `fb` at the ends and grow towards the middle; `b` itself is not included.
 fn steps(a: f64, b: f64, fa: f64, fb: f64, grow: f64, out: &mut Vec<f64>) {
@@ -66,7 +95,7 @@ fn lines(mut at: Vec<(f64, f64)>, grow: f64) -> Vec<f64> {
     out
 }
 impl Grid {
-    fn new(s: &Stack, c: &Cut, fine: f64, grow: f64) -> Option<Grid> {
+    fn new(s: &Stack, c: &Cut, fine: f64, grow: f64, side: f64) -> Option<Grid> {
         let n = s.copper.len();
         let (a, b) = match c.mate { Some(m) if m.0 > c.line.0 => (c.line, Some(m)), Some(m) => (m, Some(c.line)), None => (c.line, None) };
         if a.1 <= a.0 || b.is_some_and(|b| b.1 <= b.0 || b.0 - a.1 < 1e-6) { return None }
@@ -78,29 +107,29 @@ impl Grid {
         let (z0, z1) = (top.map_or(s.copper[0].0 - c.reach, |l| s.copper[l].1), bottom.map_or(s.copper[n - 1].1 + c.reach, |l| s.copper[l].0));
         // away from the tracks a step is as long as the field there is smooth
         let own = s.copper[c.layer];
-        let far_x = |x: f64| std::iter::once(a).chain(b).map(|(p, q)| if x < p { p - x } else if x > q { x - q } else { (x - p).min(q - x) }).fold(f64::MAX, f64::min);
+        let far_x = |x: f64| away(c, x);
         let far_z = |z: f64| if z < own.0 { own.0 - z } else if z > own.1 { z - own.1 } else { 0.0 };
-        let mut zs: Vec<(f64, f64)> = vec![z0, z1, own.0, own.1].into_iter().map(|z| (z, fine.max(0.3 * far_z(z)))).collect();
-        let mut xs: Vec<(f64, f64)> = [left, right, a.0, a.1].into_iter().chain(b.into_iter().flat_map(|b| [b.0, b.1])).map(|x| (x, fine.max(0.3 * far_x(x)))).collect();
+        let mut zs: Vec<(f64, f64)> = vec![z0, z1, own.0, own.1].into_iter().map(|z| (z, fine.max(COARSE * far_z(z)))).collect();
+        let mut xs: Vec<(f64, f64)> = [left, right, a.0, a.1].into_iter().chain(b.into_iter().flat_map(|b| [b.0, b.1])).map(|x| (x, fine.max(COARSE * far_x(x)))).collect();
         for l in first..=last {
             let d = far_z(s.copper[l].0).min(far_z(s.copper[l].1));
-            for z in [s.copper[l].0, s.copper[l].1] { if z > z0 && z < z1 { zs.push((z, fine.max(0.3 * far_z(z)))) } }
-            for (p, q) in &c.still[l] { for x in [*p, *q] { if x > left && x < right { xs.push((x, fine.max(0.3 * far_x(x).max(d)))) } } }
+            for z in [s.copper[l].0, s.copper[l].1] { if z > z0 && z < z1 { zs.push((z, fine.max(COARSE * far_z(z)))) } }
+            for (p, q) in &c.still[l] { for x in [*p, *q] { if x > left && x < right { xs.push((x, fine.max(if l == c.layer { side * far_x(x) } else { COARSE * far_x(x).max(d) }))) } } }
         }
         let (skin, under) = (s.mask[0].0, s.mask[1].0);
-        if first == 0 && top.is_none() && skin > 0.0 { for z in [s.copper[0].0 - skin, s.copper[0].1 - skin] { zs.push((z, fine.max(0.3 * far_z(z)))) } }
-        if last == n - 1 && bottom.is_none() && under > 0.0 { for z in [s.copper[n - 1].1 + under, s.copper[n - 1].0 + under] { zs.push((z, fine.max(0.3 * far_z(z)))) } }
+        if first == 0 && top.is_none() && skin > 0.0 { for z in [s.copper[0].0 - skin, s.copper[0].1 - skin] { zs.push((z, fine.max(COARSE * far_z(z)))) } }
+        if last == n - 1 && bottom.is_none() && under > 0.0 { for z in [s.copper[n - 1].1 + under, s.copper[n - 1].0 + under] { zs.push((z, fine.max(COARSE * far_z(z)))) } }
         let (x, z) = (lines(xs, grow), lines(zs, grow));
         let e = 1e-7;
         let (nx, nz) = (x.len(), z.len());
-        // a grid line that stands for one next to it is still on that copper's edge
-        let on = |v: f64, i: &(f64, f64), slack: f64| v >= i.0 - slack && v <= i.1 + slack;
+        let on = |v: f64, i: &(f64, f64)| v >= i.0 - e && v <= i.1 + e;
+        let still: Vec<Vec<(f64, f64)>> = c.still.iter().map(|l| l.iter().map(|i| (snap(&x, i.0), snap(&x, i.1))).collect()).collect();
         let mut held = vec![None; nx * nz];
         for (j, z) in z.iter().enumerate() {
             let Some(l) = (first..=last).find(|l| *z >= s.copper[*l].0 - e && *z <= s.copper[*l].1 + e) else { continue };
             for (i, x) in x.iter().enumerate() {
-                held[i * nz + j] = if l == c.layer && on(*x, &a, e) { Some(1.0) } else if l == c.layer && b.is_some_and(|b| on(*x, &b, e)) { Some(-1.0) }
-                    else if c.still[l].iter().any(|i| on(*x, i, 0.04 * far_x(*x) + e)) { Some(0.0) } else { None };
+                held[i * nz + j] = if l == c.layer && on(*x, &a) { Some(1.0) } else if l == c.layer && b.is_some_and(|b| on(*x, &b)) { Some(-1.0) }
+                    else if still[l].iter().any(|i| on(*x, i)) { Some(0.0) } else { None };
             }
         }
         let mean = |l: usize| match (l.checked_sub(1).map(|k| s.er[k]), s.er.get(l)) { (Some(a), Some(b)) => (a + b) / 2.0, (Some(a), None) => a, (None, Some(b)) => *b, _ => 1.0 };
@@ -123,7 +152,9 @@ impl Grid {
         Some(Grid { x, z, held, er })
     }
     /// Twice the field's energy a unit of length, in units of the vacuum's permittivity: the capacitance for one volt.
-    fn energy(&self, laminate: bool) -> Option<f64> {
+    fn energy(&self, laminate: bool) -> Option<f64> { self.field(laminate).map(|(v, joints)| joints.iter().map(|(_, _, a, b, g)| g * (v[*a] - v[*b]).powi(2)).sum()) }
+    /// The voltage at every node, and the joints between them.
+    fn field(&self, laminate: bool) -> Option<(Vec<f64>, Vec<Joint>)> {
         let (nx, nz) = (self.x.len(), self.z.len());
         let cell = |i: usize, j: usize| if laminate { self.er[i * (nz - 1) + j] } else { 1.0 };
         let (dx, dz) = (|i: usize| self.x[i + 1] - self.x[i], |j: usize| self.z[j + 1] - self.z[j]);
@@ -136,7 +167,7 @@ impl Grid {
         let at = |i: usize, j: usize| if flip { j * nx + i } else { i * nz + j };
         let mut m = Band { w, a: vec![0.0; n * (w + 1)] };
         let mut v = vec![0.0; n];
-        let mut joints = Vec::with_capacity(2 * n);
+        let mut joints: Vec<Joint> = Vec::with_capacity(2 * n);
         for i in 0..nx { for j in 0..nz {
             if i + 1 < nx { joints.push((i * nz + j, (i + 1) * nz + j, at(i, j), at(i + 1, j), across(i, j))) }
             if j + 1 < nz { joints.push((i * nz + j, i * nz + j + 1, at(i, j), at(i, j + 1), down(i, j))) }
@@ -151,7 +182,7 @@ impl Grid {
             }
         }
         m.solve(&mut v)?;
-        Some(joints.iter().map(|(_, _, a, b, g)| g * (v[*a] - v[*b]).powi(2)).sum())
+        Some((v, joints))
     }
 }
 
