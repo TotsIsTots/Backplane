@@ -1892,7 +1892,8 @@ async fn resolve_target_root(hub: &Arc<Hub>, p: &Value) -> Result<(String, Optio
     let remote_raw = p["remote"]
         .as_str()
         .filter(|s| !s.is_empty())
-        .or_else(|| p["project"].as_str().filter(|s| s.contains('~')));
+        // Absolute local paths can contain a tilde, including Windows 8.3 directory names.
+        .or_else(|| p["project"].as_str().filter(|s| !is_abs_path(s) && s.contains('~')));
     if let Some(rem) = remote_raw {
         let Some((link, proj_id)) = rem.split_once('~') else {
             return Err(format!("{rem} is not a remote project (<link>~<id>)"));
@@ -2414,7 +2415,7 @@ mod tests {
     async fn the_banner_saves_the_design_it_asked_about() {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         let base = crate::plat::tmp::short_dir("sc-save");
-        let (home, proj) = (base.join("home"), base.join("proj"));
+        let (home, proj) = (base.join("home"), base.join("PROJ~1"));
         for d in [&home, &proj] { std::fs::create_dir_all(d).unwrap(); }
         let cfg = crate::hub::Cfg { home, version: "0.14.0".into(), commit: "test".into(), listen: "127.0.0.1:0".into(), os: "linux".into(), arch: "x64".into() };
         let hub = Hub::start(cfg, Arc::new(crate::presenter::Canned { reply: json!({}) })).await.unwrap();
@@ -2438,7 +2439,7 @@ mod tests {
         let r = hub.request(&mut conn, &json!({"id": 1, "m": "editor.solidcraft.coedit_resolve", "p": {"project": root, "action": "save"}})).await.into_iter().find(|f| f["t"] == "reply").unwrap();
         assert_eq!(r["ok"], true, "{r}");
         let said = said.lock().unwrap().clone();
-        assert_eq!(said[..2], ["document.activate {\"document_id\":\"asked\"}".to_string(), format!("file.save {}", json!({"path": proj.join("mech/part-1.sc")}))], "{said:?}");
+        assert_eq!(said[..2], ["document.activate {\"document_id\":\"asked\"}".to_string(), format!("file.save {}", json!({"path": proj.join("mech").join("part-1.sc")}))], "{said:?}");
         assert_eq!(tokio::time::timeout(Duration::from_secs(5), ticket.answer()).await.unwrap(), CoeditDecision::Save);
         assert!(coedit_state_for_test(&root).is_null());
         // whoever asks after that waits for an answer of their own
