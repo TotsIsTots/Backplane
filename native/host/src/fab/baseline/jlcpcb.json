@@ -76,6 +76,7 @@
    {"key": "finishes", "value": ["enig", "osp"], "unit": "", "when": {"layers": [6, 32]}, "page": "rigid", "note": "FR-4/HDI boards with 6 or more layers do not support HASL"},
    {"key": "hole_tolerance_plus", "value": 0.13, "unit": "mm", "page": "rigid", "note": "Through-holes: +0.13 / -0.08 mm"},
    {"key": "hole_tolerance_minus", "value": 0.08, "unit": "mm", "page": "rigid", "note": "Through-holes: +0.13 / -0.08 mm"},
+   {"key": "track_tolerance", "value": 20, "unit": "%", "page": "rigid", "note": "Track width tolerance: +/-20%"},
    {"key": "impedance_tolerance", "value": 10, "unit": "%", "when": {"layers": [4, 32]}, "page": "rigid", "note": "Controlled impedance on 4-32 layers, tolerance +/-10%"},
    {"key": "castellated", "value": true, "unit": "", "page": "rigid", "note": "Castellated holes supported (>= 10 x 10 mm, >= 0.6 mm thick)"},
    {"key": "via_types", "value": ["through", "plugged", "epoxy_filled", "copper_filled"], "unit": "", "page": "rigid", "note": "Plugged vias (filled with soldermask); via-in-pad epoxy or copper paste filled & capped, default from 6 layers"}

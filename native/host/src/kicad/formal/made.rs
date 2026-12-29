@@ -8,7 +8,7 @@ use super::derive::{f, note, some, stack, warn, Figure, Line, Report, Unit};
 use super::extract::Pcb;
 use super::impedance::{self, Stack};
 use super::Z;
-use crate::fab::model::Stackup;
+use crate::fab::model::{Limit, Opts, Profile, Stackup};
 
 /// The fab a board is held against.
 pub struct Fab {
@@ -19,6 +19,18 @@ pub struct Fab {
     /// the stackup picked with it
     pub stackup: Option<String>,
     pub all: Vec<Stackup>,
+    /// what it publishes of rigid boards
+    limits: Vec<Limit>,
+}
+impl Fab {
+    pub fn of(mut p: Profile, picked: bool, stackup: Option<&str>) -> Fab {
+        Fab { id: p.fab, picked, stackup: stackup.map(String::from), all: p.stackups, limits: p.kinds.remove("pcb").map(|s| s.limits).unwrap_or_default() }
+    }
+    /// A tolerance it publishes in percent, for a board of so many layers, as a part of one.
+    pub fn percent(&self, key: &str, layers: usize) -> Option<f64> {
+        let o = Opts { layers: layers as f64, ..Default::default() };
+        self.limits.iter().filter(|l| l.key == key && l.unit == "%" && l.when.matches(&o)).max_by_key(|l| l.when.specificity()).and_then(Limit::num).filter(|p| *p > 0.0 && *p < 50.0).map(|p| p / 100.0)
+    }
 }
 
 /// Copper is the fab's when within a quarter of it (half-ounce foil is written as 15 or 18 µm, plated ounces as 35 or 43); laminate
@@ -61,7 +73,7 @@ fn differs(b: &Pcb, s: &Stackup) -> (Vec<String>, f64) {
     (out.into_iter().map(|(what, at, file)| format!("{what} {} (the file {file})", at.join(" and "))).collect(), far)
 }
 /// The board with the fab's stackup for its own. A permittivity the fab does not say stays the file's.
-fn remade(b: &Pcb, s: &Stackup) -> Pcb {
+pub(super) fn remade(b: &Pcb, s: &Stackup) -> Pcb {
     let (copper, gaps) = plies(s);
     let mut c = b.clone();
     let nm = |mm: f64| (mm * 1e6).round() as Z;
@@ -144,7 +156,7 @@ impl<'a> Made<'a> {
             wanted.iter().try_fold(0.0f64, |worst, (l, want)| { let (cut, times) = l.middle()?; Some(worst.max((impedance::ohms(&st, cut)? * times / want - 1.0).abs())) }).filter(|w| *w <= limit / 100.0).map(|w| (w, *s))
         }).collect();
         near.sort_by(|a, b| a.0.total_cmp(&b.0));
-        near.iter().take(2).find_map(|(_, s)| { let got = right(&remade(b, s))?; Some(format!("The fab's {} gives {} with the tracks as they are: choose it when you order, and enter it in Board Setup", s.id, some(&got.iter().filter(|x| x.want.is_some()).map(|x| x.text()).collect::<Vec<_>>(), 4))) })
+        near.iter().take(2).find_map(|(_, s)| { let got = right(&remade(b, s))?; Some(format!("The fab's {} gives {} with the tracks as they are: choose it when you order, and enter it in Board Setup", s.id, some(&got.iter().filter(|x| x.want.is_some()).map(|x| x.spread.map_or_else(|| x.text(), |(lo, hi)| format!("{} (as made {lo:.0} to {hi:.0})", x.text()))).collect::<Vec<_>>(), 4))) })
     }
 }
 fn pile(b: &Pcb, s: &Stackup) -> Stack {

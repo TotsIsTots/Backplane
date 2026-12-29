@@ -5,7 +5,7 @@ use super::extract::Pcb;
 use super::made::Fab;
 use super::super::findings::Finding;
 
-fn fab(id: &str, picked: bool, stackup: Option<&str>) -> Fab { Fab { id: id.into(), picked, stackup: stackup.map(String::from), all: crate::fab::store::baseline(id).unwrap().stackups } }
+fn fab(id: &str, picked: bool, stackup: Option<&str>) -> Fab { Fab::of(crate::fab::store::baseline(id).unwrap(), picked, stackup) }
 fn found<'a>(r: &'a Report, rule: &str) -> Option<&'a Finding> { r.findings.iter().find(|f| f.rule == rule) }
 /// A stackup of four layers as a board file has it: outer and inner copper, and the three sheets between with their permittivity.
 fn four(outer: f64, inner: f64, d: [(f64, f64); 3]) -> String {

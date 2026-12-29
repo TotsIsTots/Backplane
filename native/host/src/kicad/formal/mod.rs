@@ -44,11 +44,13 @@ pub mod polygon;
 pub mod power;
 pub mod schematic;
 pub mod signal;
+pub mod spread;
 pub mod supply;
 #[cfg(test)] mod crosstalk_tests;
 #[cfg(test)] mod derive_tests;
 #[cfg(test)] mod impedance_tests;
 #[cfg(test)] mod made_tests;
+#[cfg(test)] mod spread_tests;
 #[cfg(test)] mod tests;
 
 use super::checks::{finding, Finding};

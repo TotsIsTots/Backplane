@@ -175,6 +175,7 @@ pub const JLCPCB: Adapter = Adapter { fab: "jlcpcb", stackups: Some("impedance")
     r!("rigid", PCB, "hole_tolerance_plus", "free", "{}", Row("Hole size Tolerance", "Through-holes:", 0, 1.0)),
     r!("rigid", PCB, "hole_tolerance_minus", "free", "{}", Row("Hole size Tolerance", "Through-holes:", 1, 1.0)),
     r!("rigid", PCB, "impedance_tolerance", "free", r#"{"layers":[4,32]}"#, Row("Impedance Tolerance", "", 0, 1.0)),
+    r!("rigid", PCB, "track_tolerance", "free", "{}", Row("Track width tolerance", "", 0, 1.0)),
     r!("rigid", "kind hdi", "track_min", "free", "{}", Row("HDI", "Minimum trace width / space:", 0, MIL)),
     r!("rigid", "kind hdi", "space_min", "free", "{}", Row("HDI", "Minimum trace width / space:", 1, MIL)),
     r!("rigid", "kind hdi", "track_min", "extra", "{}", Row("HDI", "Minimum trace width / space:", 2, MIL)),
@@ -289,8 +290,8 @@ const OSH6: [Rule; 13] = osh!("six", L6);
 const INNER: Read = Row("Plated Drill to Internal Layer Copper Clearance", "(", 0, 1.0);
 const OSH_X: [Rule; 2] = [r!("four", PCB, "pth_to_inner_copper_min", "free", L4, INNER), r!("six", PCB, "pth_to_inner_copper_min", "free", L6, INNER)];
 const OSH_RULES: [Rule; 41] = { let mut v = [OSH2[0]; 41]; let mut i = 0; while i < 13 { v[i] = OSH2[i]; v[13 + i] = OSH4[i]; v[26 + i] = OSH6[i]; i += 1 } v[39] = OSH_X[0]; v[40] = OSH_X[1]; v };
-/// A third fab: its two-, four- and six-layer service pages.
-pub const OSHPARK: Adapter = Adapter { fab: "oshpark", stackups: None, images: &[], pages: &[("two", "https://docs.oshpark.com/services/two-layer/"), ("four", "https://docs.oshpark.com/services/four-layer/"), ("six", "https://docs.oshpark.com/services/six-layer/")], rules: &OSH_RULES };
+/// A third fab: its two-, four- and six-layer service pages. What it holds impedances to is in a table that is an image.
+pub const OSHPARK: Adapter = Adapter { fab: "oshpark", stackups: None, images: &[("four", "impedance-table"), ("six", "impedance-table")], pages: &[("two", "https://docs.oshpark.com/services/two-layer/"), ("four", "https://docs.oshpark.com/services/four-layer/"), ("six", "https://docs.oshpark.com/services/six-layer/")], rules: &OSH_RULES };
 /// A fourth fab: its design classification page, whose pattern and drill class table is an image (read once into the baseline; watched).
 pub const EUROCIRCUITS: Adapter = Adapter { fab: "eurocircuits", stackups: None, images: &[("classes", "classification")],
     pages: &[("classes", "https://www.eurocircuits.com/pcb-design-guidelines-classification/")], rules: &[
@@ -300,7 +301,8 @@ pub const EUROCIRCUITS: Adapter = Adapter { fab: "eurocircuits", stackups: None,
 pub const ADAPTERS: &[&Adapter] = &[&JLCPCB, &PCBWAY, &OSHPARK, &EUROCIRCUITS];
 /// The address of the first image on a page whose address has the word (in the page's own HTML).
 pub fn image_src(html: &str, word: &str) -> Option<String> {
-    html.match_indices("src=\"").map(|(i, _)| &html[i + 5..]).filter_map(|r| r.split('"').next()).find(|s| s.contains(word) && (s.ends_with(".png") || s.ends_with(".jpg") || s.ends_with(".webp") || s.ends_with(".gif"))).map(str::to_string)
+    // (shown on the page, or linked from it)
+    ["src=\"", "href=\""].iter().flat_map(|a| html.match_indices(a).map(|(i, _)| &html[i + a.len()..])).filter_map(|r| r.split('"').next()).find(|s| s.contains(word) && (s.ends_with(".png") || s.ends_with(".jpg") || s.ends_with(".webp") || s.ends_with(".gif"))).map(str::to_string)
 }
 pub fn adapter(fab: &str) -> Option<&'static Adapter> { ADAPTERS.iter().copied().find(|a| a.fab == fab) }
 

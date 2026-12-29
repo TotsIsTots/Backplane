@@ -16,6 +16,7 @@ board file itself, at every run, so they follow the board as it is saved. The fi
 | `stackup` | a stackup in the board file that the project's fab does not make, when that changes what the checks of the copper find | - |
 | `crosstalk` | a sensitive track that a switching node or a clock beside, over or under it moves too much at each edge | 100 mV |
 | `drop` | a part left with too little of its supply's voltage by the copper on the way there and back through ground | 3 % of the supply (100 mV when its voltage is not known) |
+| `tolerance` | an impedance, a voltage or a warm track that is right as drawn, and too far off on the boards the fab may make of it | the limits of `impedance`, `drop` and `heat` |
 | `heat` | a track or via, of a supply or of ground, that its current warms too much | 20 °C above the board round it |
 
 `drop` and `heat` aside they need no input. A pair's impedance is wanted by its name: USB 90 Ω, PCI Express 85 Ω, HDMI, Ethernet, LVDS, MIPI and SATA
@@ -41,6 +42,30 @@ When a line misses its impedance as the board would be made, the fab's other bui
 makes every line right is named. Nothing is said where no figure rests on the stackup, or none changes by much (5 % of an impedance, a
 tenth and 5 mV of a voltage). Choosing another fab or stackup runs the checks again. `auto off stackup` ends all of it.
 
+## The boards the fab makes
+
+No two boards come out alike, so the figures are worked out again with what a fab's tolerances leave of the drawing (`formal/spread.rs`):
+
+| what varies | by | from |
+|---|---|---|
+| a track's width | ±20 %, of a wide one 0.1 mm (or twice its copper's thickness, when that is more) | JLCPCB publishes 20 %, IPC-6012 class 2 allows a track to lose as much; OSH Park publishes none. That a wide track loses no more than a strip along its edges is our reckoning |
+| the laminate's thickness | ±10 % | OSH Park, for each sheet; JLCPCB publishes it for the whole board only |
+| the copper's thickness | down to the least IPC-6012 class 2 accepts of its foil (outside 33.4, 47.9 and 78.7 µm, inside 11.4, 24.9 and 55.7 for ½, 1 and 2 oz), up by as much | the standard's figures as board makers quote them; neither fab publishes one |
+| the permittivity | ±5 % | a guess: neither fab publishes one |
+| the copper on via walls | 18 µm | the thinnest place IPC-6012 class 2 accepts, and JLCPCB's published average |
+
+- An impedance gets two ranges in the figures' note. "As made" is what nearly every board should be within: each thing varies by itself, so
+  the squares of what each does are added. "At worst" is all of them at their end at once, which hardly happens.
+- With impedance control ordered JLCPCB holds ±10 % (boards of 4 layers and more); OSH Park's own table of tracks says ±10 % for its four- and six-layer boards.
+  Where a fab says such a thing the range is no wider than that.
+- It is a warning when an impedance within its limit as drawn is likely to leave it, and tracks of another width would keep it. When only
+  impedance control would, the note says to order that: the usual 90 Ω pair is right only to about 15 % without it.
+- Supplies are solved once more with the least copper of all of it at once. The note says the most each loses then; a drop or a heating that is
+  only then over its limit is a warning that says "at worst". The narrowest places of zones are taken as drawn, and declared currents as they are.
+- Crosstalk is worked out for the drawing only.
+
+`tolerance track|laminate|er PERCENT` sets them for a fab that says other; `auto off tolerance` ends all of it, with a net for that one.
+
 A picked finding says in full what was found and what to do: under the list on the desktop, on the board's card or in the row on the phones.
 "Fix with agent" sends the same words.
 
@@ -65,6 +90,7 @@ limit drop 2              # percent of the supply's voltage
 limit heat 10             # °C
 limit impedance 10        # percent, either way
 limit crosstalk 50        # mV
+tolerance track 10        # track, laminate or er (permittivity): how far the fab may be off, in percent either way
 auto off stackup          # do not hold the stackup against the fab's
 auto off decap U7         # not this part (or net); without a name, not this check; `auto off` alone, none
 ```
@@ -96,8 +122,9 @@ The same file holds the hand-written rules of the proved checks (`moat`, `creep`
 - A ground current leaves a part by its ground supply pins, evenly. Current through mounting holes, shields or a cable's screen is not looked at.
 - Impedance comes from the electric field in a cut across the tracks every 0.5 mm, with what the board has there: planes and their gaps,
   ground poured beside the tracks, the stackup's laminate and the solder mask (`impedance.rs`). It is within 2 % of the exact solutions
-  for thin tracks, and within 3 % of a separate program on cuts of two real boards. It is worked out from the board file's stackup, so
-  it is as right as that is: see the fab's stackup, above. A fab's own spread (usually 10 %) comes on top, and its calculator is the reference for an order.
+  for thin tracks, and within 3 % of a separate program on cuts of two real boards. Of the tracks OSH Park
+  publishes with its field solver's figures, those on the surface come out within 2.5 % and those inside a board 3 to 5 % too low. It is worked out from the board file's stackup, so
+  it is as right as that is: see the fab's stackup, above. The fab's tolerances come on top (above), and its calculator is the reference for an order.
 - A pair whose sides are far apart, or on different layers, counts as two tracks of their own. Other signals' copper nearby, and what
   vias and connectors do, are left out. How fast a signal really is a board does not say: USB at 12 Mbit/s does not mind.
 - Crosstalk is the noisy net's swing times the capacitance between the two nets, over all of the sensitive net's own: its copper, 5 pF for

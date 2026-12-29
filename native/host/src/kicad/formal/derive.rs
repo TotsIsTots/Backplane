@@ -12,6 +12,7 @@
 //!  - `impedance`: a pair (or a net a person names) has the impedance its interface wants, worked out from the copper and the stackup
 //!    (`impedance.rs`);
 //!  - `stackup`: the board file's stackup is one its fab makes; if not, what the checks of the copper find with the fab's (`made.rs`);
+//!  - `tolerance`: the impedances and the supplies again as the fab's tolerances may make them (`spread.rs`);
 //!  - `crosstalk`: what switching nodes and clocks put on feedback, crystal and analog tracks beside or under them (`crosstalk.rs`).
 //!
 //! Distances are exact over the copper graph of `extract::net_graph` (`graph::sssp`), whose ways through a plane are straight lines:
@@ -25,6 +26,7 @@ use super::made::{Fab, Made};
 use super::interval::isqrt;
 use super::pcb::{Fill, Track};
 use super::polygon::inside_eo;
+use super::spread::{self, Left, Range, Tol};
 use super::supply::{ampacity, Copper, Hot};
 use super::super::findings::{Anchor, Finding};
 use super::Z;
@@ -45,12 +47,13 @@ pub const LABEL: &str = "Board checks";
 /// limit impedance PERCENT          of what is wanted, either way
 /// limit drop PERCENT               of the supply's voltage
 /// limit heat DEGREES
+/// tolerance track|laminate|er PERCENT  how far the boards made may be off (default: the fab's, `spread.rs`)
 /// auto off [CHECK [NAME]]          no such check (all of them, one, or one for a part or a net)
 /// ```
-pub const WORDS: [&str; 8] = ["load", "source", "voltage", "impedance", "noisy", "quiet", "limit", "auto"];
+pub const WORDS: [&str; 9] = ["load", "source", "voltage", "impedance", "noisy", "quiet", "limit", "tolerance", "auto"];
 /// Whether a rules file asks for a proved check: a line that is not one of these settings.
 pub fn has_rules(text: &str) -> bool { text.lines().filter_map(|l| l.split('#').next()?.split_whitespace().next()).any(|w| !WORDS.contains(&w)) }
-const CHECKS: [&str; 10] = ["stackup", "decap", "return", "stitch", "skew", "impedance", "crosstalk", "supply", "drop", "heat"];
+const CHECKS: [&str; 11] = ["stackup", "tolerance", "decap", "return", "stitch", "skew", "impedance", "crosstalk", "supply", "drop", "heat"];
 
 const MM: Z = 1_000_000;
 /// How far along a net the return path is looked at: finer than any gap between two planes a fabricator makes.
@@ -71,12 +74,12 @@ const EVERY: f64 = 0.5;
 const MOST_CUTS: usize = 1500;
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct Settings { pub decap: Z, pub ret: Z, pub stitch: Z, pub skew: Z, /* millionths of a percent, of a degree */ pub drop: Z, pub heat: Z, pub ohms: Z, pub wanted: Vec<(String, Z)>, pub noise: Z, pub noisy: Vec<(String, Option<Z>)>, pub quiet: Vec<String>, pub volts: Vec<(String, Z)>, pub loads: Vec<(String, String, Z)>, /* net, pad it comes in at, pad it goes back to ground at */ pub sources: Vec<(String, String, Option<String>)>, pub off: Vec<(String, String)> }
+pub struct Settings { pub decap: Z, pub ret: Z, pub stitch: Z, pub skew: Z, /* millionths of a percent, of a degree */ pub drop: Z, pub heat: Z, pub ohms: Z, pub wanted: Vec<(String, Z)>, pub noise: Z, pub noisy: Vec<(String, Option<Z>)>, pub quiet: Vec<String>, pub volts: Vec<(String, Z)>, pub loads: Vec<(String, String, Z)>, /* net, pad it comes in at, pad it goes back to ground at */ pub sources: Vec<(String, String, Option<String>)>, pub tol: Tol, pub off: Vec<(String, String)> }
 impl Default for Settings {
     /// 10 mm from pin to capacitor; 3 mm without a plane; a ground via within 3 mm; 3.8 mm between the sides of a pair (USB 2.0's 150 mil);
     /// 3 % of a supply's voltage lost on the way; copper 20 °C warmer than the board round it;
     /// an impedance 15 % off (USB 2.0's and HDMI's own tolerance); 0.1 V put on a sensitive net, an eighth of a regulator's usual reference.
-    fn default() -> Self { Settings { decap: 10 * MM, ret: 3 * MM, stitch: 3 * MM, skew: 3_800_000, drop: 3 * MM, heat: 20 * MM, ohms: 15 * MM, wanted: vec![], noise: 100 * MM, noisy: vec![], quiet: vec![], volts: vec![], loads: vec![], sources: vec![], off: vec![] } }
+    fn default() -> Self { Settings { decap: 10 * MM, ret: 3 * MM, stitch: 3 * MM, skew: 3_800_000, drop: 3 * MM, heat: 20 * MM, ohms: 15 * MM, wanted: vec![], noise: 100 * MM, noisy: vec![], quiet: vec![], volts: vec![], loads: vec![], sources: vec![], tol: Tol::default(), off: vec![] } }
 }
 impl Settings {
     /// These checks' lines of a rules file, and what is wrong with them.
@@ -99,6 +102,11 @@ impl Settings {
                     (_, None) => errs.push(format!("line {}: limit: {v} is not a number over 0", i + 1)),
                     _ => errs.push(format!("line {}: limit: no check {k}", i + 1)),
                 },
+                ["tolerance", k, v] => match (*k, len(v).map(|v| f(v) / 100.0).filter(|v| *v < 0.5)) {
+                    ("track", Some(v)) => s.tol.track = Some(v), ("laminate", Some(v)) => s.tol.laminate = v, ("er", Some(v)) => s.tol.er = v,
+                    (_, None) => errs.push(format!("line {}: tolerance: {v} is not a percentage under 50", i + 1)),
+                    _ => errs.push(format!("line {}: tolerance: no {k}, only track, laminate and er", i + 1)),
+                },
                 ["auto", "off"] => s.off.push((String::new(), String::new())),
                 ["auto", "off", k, r @ ..] if CHECKS.contains(k) && r.len() < 2 => s.off.push((k.to_string(), r.first().unwrap_or(&"").to_string())),
                 [k, ..] if WORDS.contains(k) => errs.push(format!("line {}: {} is not understood", i + 1, t.join(" "))),
@@ -117,7 +125,7 @@ pub struct Checked { pub pins: usize, pub pairs: usize, pub supplies: usize, /* 
 pub enum Unit { Ohms, /* volts lost before a part */ Lost, /* volts a net is moved by another */ Moved }
 /// One thing worked out from the copper, to be held against the same of another build of the board.
 #[derive(Clone, Debug)]
-pub struct Figure { pub unit: Unit, pub name: String, pub value: f64, pub want: Option<f64> }
+pub struct Figure { pub unit: Unit, pub name: String, pub value: f64, pub want: Option<f64>, /* what it is likely to come out at on the boards made */ pub spread: Option<(f64, f64)> }
 impl Figure {
     pub fn amount(&self) -> String { if self.unit == Unit::Ohms { ohms(self.value) } else { volts(self.value) } }
     pub fn text(&self) -> String { format!("{} {}{}", self.name, self.amount(), if self.unit == Unit::Lost { " lost" } else { "" }) }
@@ -226,6 +234,8 @@ pub(super) struct View<'a> {
     pub pads: Vec<Vec<usize>>,
     /// ground and supply fills of each layer, with their boxes
     planes: Vec<Vec<(Rect, &'a Fill)>>,
+    /// how much copper the supplies are given
+    left: Left,
     /// parts left out of a check, and why
     pub skipped: Vec<String>,
 }
@@ -244,7 +254,7 @@ impl<'a> View<'a> {
             let (Some(x0), Some(x1), Some(y0), Some(y1)) = (f.poly.iter().map(|p| p.x).min(), f.poly.iter().map(|p| p.x).max(), f.poly.iter().map(|p| p.y).min(), f.poly.iter().map(|p| p.y).max()) else { continue };
             planes[f.layer].push((Rect::new(x0, y0, x1, y1), f));
         }
-        View { b, ground, supply, pads, planes, skipped: vec![] }
+        View { b, ground, supply, pads, planes, left: Left::default(), skipped: vec![] }
     }
     pub fn net_of(&self, pad: usize) -> usize { self.b.model.board.pads[self.b.pads[pad].pad].net }
     fn passes_on(&self, pad: usize) -> bool { let i = self.b.pads[pad].part; passes_on(&self.b.refs[i], &self.b.libs[i]) }
@@ -538,7 +548,7 @@ fn width_for(s: &Stack, c: &Cut, want: f64) -> Option<f64> {
     Some(((lo * hi).sqrt() * 100.0).round() / 100.0)
 }
 /// A net or a pair with the impedance worked out along it.
-pub(super) struct Line { name: String, nets: Vec<usize>, pub want: Option<f64>, run: Vec<Stretch>, /* too much of it is off */ pub bad: bool }
+pub(super) struct Line { name: String, nets: Vec<usize>, pub want: Option<f64>, run: Vec<Stretch>, /* too much of it is off */ pub bad: bool, /* what the fab's tolerances make of it */ range: Option<Range> }
 impl Line {
     /// The cut in the middle of its impedances, and how often it counts: twice for a pair whose sides run apart.
     pub fn middle(&self) -> Option<(&Cut, f64)> {
@@ -569,25 +579,27 @@ fn lines(v: &mut View, s: &Settings, pairs: &[Pair], held: bool, out: &mut Repor
         let run = cuts.along(v, nets[0], nets.get(1).copied());
         if run.is_empty() { if v.b.raw_tracks.iter().any(|t| t.net == nets[0]) && nets.len() == 1 { v.skipped.push(format!("impedance of {name}: no plane near it")) } continue }
         out.checked.lines += 1;
-        all.push(Line { name, nets, want, run, bad: false });
+        all.push(Line { name, nets, want, run, bad: false, range: None });
     }
     if cuts.full { v.skipped.push("impedance: not every place, the tracks' surroundings differ too much".into()) }
     let Some(st) = cuts.stack else { return all };
+    let ranges = side_by_side(&all, |x| x.middle().filter(|_| s.on("tolerance", &x.nets.iter().map(|n| b.nets[*n].as_str()).collect::<Vec<_>>())).and_then(|(c, _)| spread::range(&st, c, &s.tol)));
+    for (x, r) in all.iter_mut().zip(ranges) { x.range = r }
     let gaps: Vec<f64> = st.copper.windows(2).map(|c| c[1].0 - c[0].1).collect();
     let even = if !held && gaps.len() > 2 && gaps.iter().all(|g| (g / gaps[0] - 1.0).abs() < 0.02) { format!(" The stackup has all its laminate equally thick ({:.2} mm), which few fabs make: enter the fab's in Board Setup, as these figures rest on it.", gaps[0]) } else { String::new() };
-    let (mut results, mut heads) = (vec![], vec![]);
+    let (mut results, mut heads, mut ask) = (vec![], vec![], vec![]);
     for x in &mut all {
         let total: f64 = x.run.iter().map(|r| r.len).sum();
         let mut by: Vec<&Stretch> = x.run.iter().collect();
         by.sort_by(|a, b| a.ohms.total_cmp(&b.ohms));
         let (lo, mid, hi) = (by[part(&by, 0.05)].ohms, by[part(&by, 0.5)].ohms, by[part(&by, 0.95)].ohms);
-        out.figures.push(Figure { unit: Unit::Ohms, name: x.name.clone(), value: mid, want: x.want });
+        out.figures.push(Figure { unit: Unit::Ohms, name: x.name.clone(), value: mid, want: x.want, spread: x.range.map(|r| (mid * r.likely.0, mid * r.likely.1)) });
         heads.push(format!("{}: {}", x.name, ohms(mid)));
-        results.push(format!("{} {}{} over {total:.0} mm{}", x.name, ohms(mid), if hi - lo < 1.5 { String::new() } else { format!(" ({lo:.0} to {hi:.0})") }, x.want.map_or(String::new(), |w| format!(", {w:.0} wanted"))));
+        results.push(format!("{} {}{} over {total:.0} mm{}", x.name, ohms(mid), if hi - lo < 1.5 { String::new() } else { format!(" ({lo:.0} to {hi:.0})") }, x.want.map_or(String::new(), |w| format!(", {w:.0} wanted")) + &x.range.map_or(String::new(), |r| format!("; as made {:.0} to {:.0}, at worst {:.0} to {:.0}", mid * r.likely.0, mid * r.likely.1, mid * r.worst.0, mid * r.worst.1) + &s.tol.control.as_ref().filter(|_| { let h = r.held(&s.tol); (r.likely.1 - r.likely.0 - h.1 + h.0) * mid >= 3.0 }).map_or(String::new(), |c| { let h = r.held(&s.tol); format!("; {:.0} to {:.0} {}", mid * h.0, mid * h.1, if c.ordered { "with impedance control" } else { "by the fab's own table" }) }))));
         let Some(want) = x.want else { continue };
         let off: Vec<&Stretch> = by.iter().filter(|r| (r.ohms / want - 1.0).abs() * 100.0 > f(s.ohms)).copied().collect();
         let much: f64 = off.iter().map(|r| r.len).sum();
-        if much <= SHORT { continue }
+        if much <= SHORT { match varied(b, s, &st, x, want, &by) { Some(Ok(y)) => out.findings.push(y), Some(Err(t)) => ask.push(t), None => {} } continue }
         x.bad = true;
         // the shape most of it has, and the middle one of those
         let shape = |r: &Stretch| (r.cut.layer, (r.cut.line.1 * 200.0).round() as i64, r.cut.mate.map(|_| ((gap(&r.cut) / 0.15).ln() / 0.4).round() as i64));
@@ -617,8 +629,38 @@ fn lines(v: &mut View, s: &Settings, pairs: &[Pair], held: bool, out: &mut Repor
     // the stackup's sentence once: with the warnings when there are any
     let even = if out.findings.iter().any(|x| x.rule == "impedance") { String::new() } else { even };
     let title = format!("{}{}", heads[0], if heads.len() > 1 { format!(" and {} more", heads.len() - 1) } else { String::new() });
-    out.findings.push(note("impedance_figures", "info", &title, format!("{}.{}{even}", results.join("\n"), if blind.is_empty() { String::new() } else { format!("\nWhat {} should have is not known: say it with `impedance NET OHMS` in the board's .kicad_formal file.", some(&blind, 4)) }), ""));
+    out.findings.push(note("impedance_figures", "info", &title, format!("{}.{}{}{even}", results.join("\n"), if all.iter().any(|x| x.range.is_some()) { format!("\nAs made: {}. At worst: all of it at once.", s.tol.say()) } else { String::new() }, if blind.is_empty() { String::new() } else { format!("\nWhat {} should have is not known: say it with `impedance NET OHMS` in the board's .kicad_formal file.", some(&blind, 4)) }), &some(&ask, 4)));
     all
+}
+/// A line that is right as drawn, against what the fab's tolerances are likely to make of it. A warning when another width would keep
+/// it within the limit; else what to ask of the fab: no drawing helps then, and to warn of that would be to warn of every board.
+fn varied(b: &Pcb, s: &Settings, st: &Stack, x: &Line, want: f64, by: &[&Stretch]) -> Option<Result<Finding, String>> {
+    let (r, most) = (x.range?, f(s.ohms) / 100.0);
+    let (least, top) = (want * (1.0 - most), want * (1.0 + most));
+    let off = |(lo, hi): (f64, f64)| by.iter().filter(|p| p.ohms * lo < least || p.ohms * hi > top).copied().collect::<Vec<&Stretch>>();
+    let much = |v: &[&Stretch]| v.iter().map(|p| p.len).sum::<f64>() > SHORT;
+    let held = r.held(&s.tol);
+    let bad = off(held);
+    let ask = || match &s.tol.control {
+        Some(c) if c.ordered => format!("Order the board with impedance control and give {} for {}: {} then holds it to ±{:.0} %", ohms(want), x.name, c.fab, c.part * 100.0),
+        _ => format!("The fab's tolerances alone can put {} past its limit, whatever the drawing: ask the fab whether it controls impedances", x.name),
+    };
+    if !much(&bad) { return (much(&off(r.likely)) && s.tol.control.as_ref().is_some_and(|c| c.ordered)).then(|| Err(ask())) }
+    if held.0 < 1.0 - most || held.1 > 1.0 + most { return Some(Err(ask())) }
+    let p = bad[part(&bad, 0.5)];
+    let (lo, hi) = (p.ohms * held.0, p.ohms * held.1);
+    let far = if hi / top > least / lo { hi } else { lo };
+    let (net, w) = (leaf(&b.nets[x.nets[0]]), p.cut.line.1 - p.cut.line.0);
+    let cure = if x.nets.len() == 2 && p.cut.mate.is_none() { "Route the two side by side, at a width that gives it".to_string() }
+        else { match width_for(st, &p.cut, want) { Some(to) => format!("Tracks {to:.2} mm wide instead of {w:.2} give {}, and then the boards stay within the limit", ohms(want)), None => format!("Change the gap or the stackup so that it is nearer to {}", ohms(want)) } };
+    let vary = match &s.tol.control {
+        Some(c) if held != r.likely => format!("{} holds an impedance to ±{:.0} % {}: that makes {lo:.0} to {hi:.0} Ω", c.fab, c.part * 100.0, if c.ordered { "when the order asks for it" } else { "by its own table of tracks" }),
+        _ => format!("With {}, it is likely to be {lo:.0} to {hi:.0} Ω, mostly by the {}", s.tol.say(), r.most),
+    };
+    Some(Ok(warn("impedance_range", format!("{}: {} by the drawing, but may be made {}", x.name, ohms(p.ohms), ohms(far)),
+        format!("The drawing is within {} % of the {} wanted, but the boards made will vary. {vary}, and the limit is {least:.0} to {top:.0} Ω.", f(s.ohms), ohms(want)),
+        vec![Anchor { net: b.nets[x.nets[0]].clone(), layer: b.layers[p.cut.layer].clone(), ..anchor(format!("pair {} impedance as made", b.nets[x.nets[0]]), p.at) }],
+        format!("{cure}. If the interface takes more, set `limit impedance PERCENT` in the board's .kicad_formal file; `auto off tolerance {net}` ends this"))))
 }
 /// How far apart the two tracks of a cut are.
 fn gap(c: &Cut) -> f64 { c.mate.map_or(0.0, |m| if m.0 > c.line.0 { m.0 - c.line.1 } else { c.line.0 - m.1 }) }
@@ -688,12 +730,19 @@ impl Cuts {
         let mut new: BTreeMap<Vec<i64>, &Cut> = run.iter().map(|r| (key(&r.cut), &r.cut)).filter(|(k, _)| !self.known.contains_key(k)).collect();
         while self.known.len() + new.len() > MOST_CUTS { new.pop_last(); self.full = true }
         let new: Vec<_> = new.into_iter().collect();
-        let hands = std::thread::available_parallelism().map_or(1, |n| n.get() / 2).clamp(1, 4);
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let work = || { let mut done = vec![]; while let Some((k, c)) = new.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) { done.push((k.clone(), impedance::ohms(s, c))) } done };
-        let done: Vec<_> = std::thread::scope(|t| { let all: Vec<_> = (0..hands).map(|_| t.spawn(work)).collect(); all.into_iter().filter_map(|h| h.join().ok()).flatten().collect() });
-        self.known.extend(done);
+        let done = side_by_side(&new, |(_, c)| impedance::ohms(s, c));
+        self.known.extend(new.into_iter().map(|(k, _)| k).zip(done));
     }
+}
+/// `work` on each of `all`, a few at a time. (One that fails gives nothing.)
+fn side_by_side<T: Sync, R: Send>(all: &[T], work: impl Fn(&T) -> Option<R> + Sync) -> Vec<Option<R>> {
+    let hands = std::thread::available_parallelism().map_or(1, |n| n.get() / 2).clamp(1, 4).min(all.len().max(1));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let one = || { let mut done = vec![]; loop { let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed); match all.get(i) { Some(x) => done.push((i, work(x))), None => break done } } };
+    let mut out: Vec<Option<R>> = all.iter().map(|_| None).collect();
+    let done: Vec<_> = std::thread::scope(|t| { let hs: Vec<_> = (0..hands).map(|_| t.spawn(one)).collect(); hs.into_iter().filter_map(|h| h.join().ok()).flatten().collect() });
+    for (i, r) in done { out[i] = r }
+    out
 }
 /// The least warming worth a word in a note, °C.
 const WARM: f64 = 5.0;
@@ -737,7 +786,7 @@ fn supply(v: &mut View, s: &Settings, out: &mut Report, errs: &mut Vec<String>) 
         let src: Vec<usize> = fed.remove(&net).unwrap_or_else(|| v.feed(net));
         if src.is_empty() { errs.push(format!("load on {}: it is not clear what feeds it; say so with `source {} REF.PAD`", leaf(name), leaf(name))); continue }
         let ids: Vec<usize> = src.iter().map(|i| b.pads[*i].pad).collect();
-        let copper = Copper::new(b, net);
+        let copper = Copper::new(b, net, v.left);
         let reached = copper.reached(&ids);
         // a part draws through all its pins on the net alike
         let (mut draws, mut parts): (Vec<(usize, f64)>, Vec<(&str, f64, Vec<usize>)>) = (vec![], vec![]);
@@ -773,7 +822,7 @@ fn supply(v: &mut View, s: &Settings, out: &mut Report, errs: &mut Vec<String>) 
             else if x.unknown.is_empty() { String::new() } else { format!("; the way back is not known for {}", some(&x.unknown.iter().map(|r| r.to_string()).collect::<Vec<_>>(), 6)) };
         if let (Some(u), Some((d, r, _))) = (nominal, lost.first()) { if worst.as_ref().is_none_or(|w| d / u > w.0) { worst = Some((d / u, format!("{}: {:.3} V at {r}, {} lost", leaf(name), u - d, volts(*d)))) } }
         results.push(format!("{} from {from}: {}{}{blind}", leaf(name), some(&lost.iter().map(left).collect::<Vec<_>>(), 4), x.done.hot.first().filter(|h| h.rise >= WARM).map_or(String::new(), |h| format!("; warmest copper +{:.0} °C at {}", h.rise, place(h.at)))));
-        out.figures.extend(lost.iter().map(|(d, r, _)| Figure { unit: Unit::Lost, name: format!("{} at {r}", leaf(name)), value: *d, want: None }));
+        out.figures.extend(lost.iter().map(|(d, r, _)| Figure { unit: Unit::Lost, name: format!("{} at {r}", leaf(name)), value: *d, want: None, spread: None }));
         let limit = nominal.map_or(LOST, |u| u * f(s.drop) / 100.0);
         let low: Vec<_> = lost.iter().filter(|l| l.0 > limit).copied().collect();
         if let Some((d, r, pin)) = low.first().copied().filter(|_| s.on("drop", &[name])) {
@@ -798,6 +847,28 @@ fn supply(v: &mut View, s: &Settings, out: &mut Report, errs: &mut Vec<String>) 
     }
     if !results.is_empty() { out.findings.push(note("supply_voltages", "info", worst.as_ref().map_or("Voltage lost on the way to the parts", |w| &w.1), format!("{}.", results.join(".\n")), "")) }
 }
+/// The supplies once more with as little copper as the fab may leave: what is only then too much, and the most each loses.
+fn at_worst(b: &Pcb, s: &Settings, out: &mut Report) {
+    if s.loads.is_empty() || !s.on("tolerance", &[]) { return }
+    let (mut v, mut r) = (View::new(b), Report::default());
+    v.left = Left { least: Some(s.tol.track()) };
+    supply(&mut v, s, &mut r, &mut vec![]);
+    let (last, um) = (b.layers.len() - 1, |l: usize| v.left.copper(b, l) * 1e3);
+    let inner = (1..last).map(um).min_by(f64::total_cmp).map_or(String::new(), |t| format!(" outside and {t:.0} µm inside"));
+    let less = format!("tracks {:.0} % narrower (wide ones 0.1 mm), copper {:.0} µm thick{inner}, and {:.0} µm on the walls of vias", s.tol.track() * 100.0, um(0).min(um(last)), v.left.wall() * 1e3);
+    // of each supply the part that loses the most
+    let mut seen = BTreeSet::new();
+    let most: Vec<String> = r.figures.iter().filter(|x| x.unit == Unit::Lost && seen.insert(x.name.split(" at ").next().unwrap_or("").to_string())).map(|x| format!("{} {}", x.name, x.amount())).collect();
+    if let Some(x) = out.findings.iter_mut().find(|x| x.rule == "supply_voltages" && !most.is_empty()) { x.detail += &format!("\nLost at worst, with as little copper as the fab may leave: {}.", some(&most, 8)) }
+    let known: BTreeSet<(String, String)> = out.findings.iter().filter_map(|x| Some((x.rule.clone(), x.anchors.first()?.net.clone()))).collect();
+    for mut x in r.findings {
+        let Some(net) = x.anchors.first().map(|a| a.net.clone()).filter(|n| x.severity == "warning" && !known.contains(&(x.rule.clone(), n.clone())) && s.on("tolerance", &[n])) else { continue };
+        x.rule += "_worst"; x.title += " at worst";
+        x.detail = format!("By the drawing this is within the limit; with {less}, it is not. {}", x.detail);
+        x.fix += &format!(". `auto off tolerance {}` in the board's .kicad_formal file ends the warnings about what the fab may leave", leaf(&net));
+        out.findings.push(x);
+    }
+}
 /// The loads' currents on their way back, each ground net solved with those of all its supplies: they share its copper. A regulator
 /// takes back what its loads drew and sends on what it draws itself, so only the rest passes on from it. Fills each supply's `lift`;
 /// answers each ground net's tracks and vias from the warmest, and whose current they carry.
@@ -812,7 +883,7 @@ fn way_back(v: &mut View, solved: &mut [Fed]) -> Vec<(usize, Vec<Hot>, String)> 
         of.sort_by(|a, b| solved[*b].amps.total_cmp(&solved[*a].amps).then(a.cmp(b)));
         let ends = |x: &Fed| x.back.as_ref().map(|g| g.1.clone()).unwrap_or_default();
         let held: Vec<usize> = ends(&solved[of[0]]).into_iter().map(id).collect();
-        let copper = Copper::new(b, net);
+        let copper = Copper::new(b, net, v.left);
         let reached = copper.reached(&held);
         let joined = |i: usize| reached.binary_search(&id(i)).is_ok();
         let (mut draws, mut ways): (Vec<(usize, f64)>, Vec<(usize, &str, Vec<usize>)>) = (vec![], vec![]);
@@ -875,7 +946,8 @@ fn copper(v: &mut View, s: &Settings, pairs: &[Pair], held: bool, out: &mut Repo
 }
 /// The same, with the board held against the builds of the fab that makes it.
 pub fn check_for(b: &Pcb, text: &str, fab: Option<&Fab>) -> Report {
-    let (s, mut errs) = Settings::read(text);
+    let (mut s, mut errs) = Settings::read(text);
+    s.tol = s.tol.with(fab, b.layers.len());
     let mut out = Report::default();
     if s.off.iter().any(|(k, _)| k.is_empty()) { return out }
     let fab = fab.filter(|_| s.on("stackup", &[]));
@@ -907,6 +979,7 @@ pub fn check_for(b: &Pcb, text: &str, fab: Option<&Fab>) -> Report {
             m.say(&mut out, alt.as_ref().map(|a| &a.0));
             if let Some(t) = better { let to = if m.taken || m.is_own() { "impedance" } else { "stackup" }; for x in out.findings.iter_mut().filter(|x| x.rule == to) { x.fix = format!("{t}. Or: {}", x.fix) } }
         }
+        at_worst(b, &s, &mut out);
     } else { v.skipped.push("the zones are not filled: fill them in KiCad (B) and save".into()) }
     if poured && s.loads.is_empty() {
         // a supply that feeds parts can be checked once the currents are known, and where it comes from when that cannot be told
@@ -921,7 +994,7 @@ pub fn check_for(b: &Pcb, text: &str, fab: Option<&Fab>) -> Report {
                 &format!("Add a line `load REF NET MA` for each part that draws from a supply, with its maximum supply current from the datasheet, to the .kicad_formal file beside the board (same name as the .kicad_pcb).{} `auto off supply` ends this note", if unfed.is_empty() { "" } else { " Say where a supply comes in, and where its current goes back to ground, with `source NET REF.PAD GROUND.PAD`." })))
         }
     }
-    if !errs.is_empty() { out.findings.push(note("rules", "warning", "Lines of the .kicad_formal file are not used", errs.join("; "), "Correct the lines: `load REF NET MA`, `source NET REF.PAD GROUND.PAD`, `voltage NET VOLTS`, `impedance NET OHMS`, `noisy NET VOLTS`, `quiet NET`, `limit decap|return|stitch|skew MM`, `limit drop|impedance PERCENT`, `limit heat DEGREES`, `limit crosstalk MV`, `auto off CHECK NAME`")) }
+    if !errs.is_empty() { out.findings.push(note("rules", "warning", "Lines of the .kicad_formal file are not used", errs.join("; "), "Correct the lines: `load REF NET MA`, `source NET REF.PAD GROUND.PAD`, `voltage NET VOLTS`, `impedance NET OHMS`, `noisy NET VOLTS`, `quiet NET`, `limit decap|return|stitch|skew MM`, `limit drop|impedance PERCENT`, `limit heat DEGREES`, `limit crosstalk MV`, `tolerance track|laminate|er PERCENT`, `auto off CHECK NAME`")) }
     v.skipped.sort(); v.skipped.dedup();
     if !v.skipped.is_empty() { out.findings.push(note("not_checked", "info", "Not everything could be checked", format!("{}.", some(&v.skipped, 8)), "")) }
     // names as KiCad shows them; the anchors keep the files' own, which find the net

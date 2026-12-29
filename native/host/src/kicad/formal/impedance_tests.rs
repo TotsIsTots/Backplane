@@ -121,3 +121,27 @@ fn usb(w: f64, g: f64, more: &str) -> extract::Pcb {
     for (n, z) in [("USB_D+", 90.0), ("/U1D+", 90.0), ("Net-(J1-D+)", 90.0), ("USB_DP", 90.0), ("SSTX_P", 90.0), ("/HDMI_TX0_P", 100.0), ("ETH_TXP", 100.0), ("/lan/TD+", 100.0), ("LVDS0_P", 100.0), ("PCIE_TX_P", 85.0)] { assert_eq!(derive::wanted(n), Some(z), "{n}") }
     for n in ["CLK_P", "LANE0_P", "TX_P", "DQS0_P"] { assert_eq!(derive::wanted(n), None, "{n}") }
 }
+/// OSH Park's own impedance tables for its four- and six-layer boards (images on its service pages, read 2026-12-28): the tracks it
+/// says are 50, 85, 90 and 100 Ω, and what its field solver predicts for them. (layer, nearest planes, width, pitch, Ω), in mils.
+#[test] fn a_fabs_published_impedances_are_met() {
+    let osh = crate::fab::store::baseline("oshpark").unwrap();
+    let run = |id: &str, rows: &[(usize, &[usize], f64, Option<f64>, f64)]| {
+        let mut b = board(if id == "oshpark-4layer" { FOUR } else { super::derive_tests::SIX }, "");
+        b = super::made::remade(&b, osh.stackups.iter().find(|s| s.id == id).unwrap());
+        // (what it does not say: the thick core is of the thin cores' material, and a usual mask)
+        b.er = b.er.iter().map(|e| if *e == 4.5 { 3.66 } else { *e }).collect();
+        b.mask = [(0.0152, 3.5); 2];
+        let s = derive::stack(&b);
+        for (layer, planes, w, pitch, want) in rows {
+            let (w, p) = (w * 0.0254, pitch.map(|p| p * 0.0254));
+            let still = (0..s.copper.len()).map(|l| if planes.contains(&l) { sheet() } else { vec![] }).collect();
+            let z = ohms(&s, &Cut { layer: *layer, line: (0.0, w), mate: p.map(|p| (p, p + w)), still, reach: 3.0 }).unwrap();
+            eprintln!("{id} {layer} {w:.3} {p:?}: {z:.1}, published {want} ({:+.1} %)", (z / want - 1.0) * 100.0);
+            // (its inner tracks come out 5 % lower here: it does not say how it takes the resin and the slope of their sides)
+            assert!(near(z, *want, if *layer == 0 { 0.025 } else { 0.06 }), "{id} {layer} {w:.3} {p:?}: {z:.1} {want}");
+        }
+    };
+    run("oshpark-4layer", &[(0, &[1], 15.0, None, 49.8), (0, &[1], 9.0, Some(14.0), 91.5), (0, &[1], 6.9, Some(12.0), 100.3)]);
+    run("oshpark-6layer", &[(0, &[1], 8.3, None, 50.1), (0, &[2], 18.0, None, 49.9), (0, &[1], 7.8, Some(13.0), 84.5), (0, &[1], 6.8, Some(12.0), 89.6), (0, &[1], 5.7, Some(12.0), 100.1),
+        (1, &[0, 2], 4.2, None, 50.2), (1, &[0, 2], 4.9, Some(12.0), 89.8), (1, &[0, 2], 4.1, Some(12.0), 99.3), (2, &[1, 3], 6.3, None, 50.0), (2, &[1, 3], 5.9, Some(12.0), 89.9), (2, &[1, 3], 5.0, Some(12.0), 99.1)]);
+}

@@ -99,7 +99,7 @@ before the number, which number after them, a factor for a mil or a ring). More 
 - Every value it reads gets today's date; one it cannot read (a page that did not come, a row that moved) keeps its old value and
   date and is listed in the report's `missing`. A changed value bumps the revision; the history keeps every one. Stackups are read
   whole from the impedance page (plies, thickness, Er from the page's own table; a prepreg its table does not name has no Er).
-- A table a fab publishes only as an image (eurocircuits' classification table) was read into the baseline once by hand; its page
+- A table a fab publishes only as an image (eurocircuits' classification table, OSH Park's impedance tables) was read into the baseline once by hand; its page
   records the image's address (`pages.<id>.image`). A gather reads the page's text values as usual and watches that address: a new
   one is said in the report's `notes` ("the table image is now …"), and the values stay as they were read, with their dates, until the
   baseline is read again. Never a guess, never OCR.

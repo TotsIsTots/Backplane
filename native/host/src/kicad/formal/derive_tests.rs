@@ -1,6 +1,7 @@
 //! The board checks on small boards written here, each with one thing wrong (or nothing).
 use super::derive::{self, both, check, check_for, is_ground, over, Report, Settings};
 use super::extract;
+use super::spread::Left;
 use super::supply::Copper;
 
 pub(super) fn board(layers: &str, body: &str) -> extract::Pcb {
@@ -8,6 +9,7 @@ pub(super) fn board(layers: &str, body: &str) -> extract::Pcb {
     extract::pcb(text.as_bytes()).expect("a board")
 }
 pub(super) const TWO: &str = r#"(0 "F.Cu" signal) (2 "B.Cu" signal)"#;
+pub(super) const SIX: &str = r#"(0 "F.Cu" signal) (4 "In1.Cu" signal) (6 "In2.Cu" signal) (8 "In3.Cu" signal) (10 "In4.Cu" signal) (2 "B.Cu" signal)"#;
 pub(super) const FOUR: &str = r#"(0 "F.Cu" signal) (4 "In1.Cu" signal) (6 "In2.Cu" signal) (2 "B.Cu" signal)"#;
 
 /// A part at a place: its pads as (number, x, y, net, pin type), on the front.
@@ -73,7 +75,7 @@ fn supplied(gap: f64) -> String {
 #[test] fn wide_tracks_that_overlap_are_one_copper() {
     let ends = |x1: f64, y1: f64| pad_at("J1", 0.0, 0.0) + &pad_at("U1", x1, y1);
     let b = |body: String| board(TWO, &body);
-    let lost = |b: &extract::Pcb| Copper::with(b, 1, 6000.0).solve(&[0], &[(1, 1.0)]).map(|s| s.lost[&1]);
+    let lost = |b: &extract::Pcb| Copper::with(b, 1, 6000.0, Left::default()).solve(&[0], &[(1, 1.0)]).map(|s| s.lost[&1]);
     let whole = lost(&b(ends(20.0, 0.0) + &track("VCC", "F.Cu", 4.0, &[(0.0, 0.0), (20.0, 0.0)]))).unwrap();
     // half a millimetre short of the next, 4 mm wide: the round ends overlap
     let short = b(ends(20.0, 0.0) + &track("VCC", "F.Cu", 4.0, &[(0.0, 0.0), (10.0, 0.0)]) + &track("VCC", "F.Cu", 4.0, &[(10.5, 0.0), (20.0, 0.0)]));
@@ -88,13 +90,13 @@ fn supplied(gap: f64) -> String {
     assert!((lost(&both).unwrap() / whole - 1.0).abs() < 0.01, "{:?} {whole}", lost(&both));
     // too far apart to touch
     let apart = b(ends(20.0, 0.0) + &track("VCC", "F.Cu", 0.4, &[(0.0, 0.0), (10.0, 0.0)]) + &track("VCC", "F.Cu", 0.4, &[(10.5, 0.0), (20.0, 0.0)]));
-    assert!(extract::overlaps(&apart, 1).is_empty() && Copper::with(&apart, 1, 6000.0).reached(&[0]) == [0]);
+    assert!(extract::overlaps(&apart, 1).is_empty() && Copper::with(&apart, 1, 6000.0, Left::default()).reached(&[0]) == [0]);
     // one that ends beside another, two that cross, one that ends just off a pad
     for body in [track("VCC", "F.Cu", 1.0, &[(0.0, 0.0), (20.0, 0.0)]) + &track("VCC", "F.Cu", 1.0, &[(10.0, 0.4), (10.0, 9.0)]),
                  track("VCC", "F.Cu", 1.0, &[(0.0, 0.0), (20.0, 0.0)]) + &track("VCC", "F.Cu", 1.0, &[(10.0, -3.0), (10.0, 9.0)]),
                  track("VCC", "F.Cu", 1.0, &[(0.0, 0.0), (10.0, 0.0), (10.0, 8.5)])] {
         let b = b(ends(10.0, 9.0) + &body);
-        assert_eq!(extract::overlaps(&b, 1).len(), 1, "{body}"); assert_eq!(Copper::with(&b, 1, 6000.0).reached(&[0]), [0, 1], "{body}");
+        assert_eq!(extract::overlaps(&b, 1).len(), 1, "{body}"); assert_eq!(Copper::with(&b, 1, 6000.0, Left::default()).reached(&[0]), [0, 1], "{body}");
     }
     // corners, a branch, a bend in short pieces: joined already
     let bent = b(ends(9.0, 9.0) + &track("VCC", "F.Cu", 2.0, &[(0.0, 0.0), (5.0, 0.0), (5.3, 0.1), (5.5, 0.3), (5.6, 0.6), (5.6, 9.0), (9.0, 9.0)]) + &track("VCC", "F.Cu", 1.0, &[(3.0, 0.0), (3.0, 4.0)]) + &track("VCC", "F.Cu", 1.0, &[(5.6, 5.0), (8.0, 7.0)]));
@@ -160,7 +162,7 @@ pub(super) fn pair(under: &str, extra: f64) -> String {
 const SHEET: f64 = 1.72e-5 * 1.09825 / 0.035;
 fn near(a: f64, b: f64, by: f64) -> bool { (a - b).abs() <= by * b.abs() }
 /// Volts lost at each pad of the first net, 1 A drawn at the pad `to`, fed at pad 0.
-fn lost(b: &extract::Pcb, to: usize) -> (super::supply::Solved, f64) { let s = Copper::with(b, 1, 6_000.0).solve(&[0], &[(to, 1.0)]).expect("solved"); let v = s.lost[&to]; (s, v) }
+fn lost(b: &extract::Pcb, to: usize) -> (super::supply::Solved, f64) { let s = Copper::with(b, 1, 6_000.0, Left::default()).solve(&[0], &[(to, 1.0)]).expect("solved"); let v = s.lost[&to]; (s, v) }
 fn pad_at(r: &str, x: f64, y: f64) -> String { part(r, x, y, &[("1", 0.0, 0.0, "VCC", "power_in")]) }
 
 #[test] fn resistances_are_ohms_law() {
@@ -227,13 +229,14 @@ fn pad_at(r: &str, x: f64, y: f64) -> String { part(r, x, y, &[("1", 0.0, 0.0, "
     assert!(ok.findings[0].severity == "info" && ok.findings[0].detail.contains("+3V3 from U1.1: U3 3.270 V (-30 mV), U2 3.270 V (-30 mV)"), "{}", ok.findings[0].detail);
     // both at 1 A: 86 mV and more, under 3 % of 3.3 V; the track carries 2 A
     let r = check(&b, "load U2 +3V3 1000\nload U3 +3V3 1000");
-    assert_eq!(rules(&r), ["supply_heat", "supply_voltages"]);
+    // (and over it with the least copper a fab may leave)
+    assert_eq!(rules(&r), ["supply_heat", "supply_voltages", "supply_drop_worst"]);
     let f = &r.findings[0]; assert!(f.detail.contains("0.25 mm track on F.Cu near (10.000, 0.000) carries 2.00 A") && f.detail.contains("U2 1.00 A, U3 1.00 A"), "{}", f.detail);
     // the width it asks for is one that passes
     let need: f64 = f.detail.split("needs a track ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
     assert!(super::supply::rise(2.0, (need + 0.005) * 0.035, false) <= 20.0 && super::supply::rise(2.0, (need - 0.02) * 0.035, false) > 20.0, "{need}");
     assert_eq!(rules(&check(&b, "load U2 +3V3 1000\nload U3 +3V3 1000\nlimit drop 2.5\nauto off heat +3V3")), ["supply_drop", "supply_voltages"]);
-    assert_eq!(rules(&check(&b, "load U2 +3V3 1000\nload U3 +3V3 1000\nlimit heat 90")), ["supply_voltages"]);
+    assert_eq!(rules(&check(&b, "load U2 +3V3 1000\nload U3 +3V3 1000\nlimit heat 90")), ["supply_voltages", "supply_drop_worst", "supply_heat_worst"]);
     assert_eq!(rules(&check(&b, "load U2 +3V3 1000\nauto off supply")), Vec::<&str>::new());
     let d = check(&b, "load U3 +3V3 3000\nlimit heat 999").findings; let d = &d[0];
     assert!(d.rule == "supply_drop" && d.anchors[0].pin == "U3.1" && d.detail.contains("U3 is left with 3.17 V: 130 mV (3.9 %)"), "{}", d.detail);
@@ -354,7 +357,7 @@ fn pad_at(r: &str, x: f64, y: f64) -> String { part(r, x, y, &[("1", 0.0, 0.0, "
 /// `BOARD_FAB=<fab>`, held against that fab's stackups.
 #[test] fn boards_of_a_folder() {
     let Some(dir) = std::env::var_os("BOARD_CHECKS") else { return };
-    let fab = std::env::var("BOARD_FAB").ok().map(|id| super::made::Fab { all: crate::fab::store::baseline(&id).expect("a fab").stackups, id, picked: false, stackup: None });
+    let fab = std::env::var("BOARD_FAB").ok().map(|id| super::made::Fab::of(crate::fab::store::baseline(&id).expect("a fab"), false, None));
     let mut ps: Vec<_> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "kicad_pcb")).collect();
     ps.sort();
     for p in ps {

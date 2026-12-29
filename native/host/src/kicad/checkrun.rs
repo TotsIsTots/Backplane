@@ -1368,7 +1368,7 @@ fn fab_of(home: &std::path::Path, root: &std::path::Path) -> Option<super::forma
     let c = crate::fab::choice(root);
     if c.kind != "pcb" { return None }
     let p = crate::fab::store::load(home, &c.fab)?;
-    Some(super::formal::made::Fab { id: p.fab, picked: c.by == "picked", stackup: c.options["stackup"].as_str().map(String::from), all: p.stackups })
+    Some(super::formal::made::Fab::of(p, c.by == "picked", c.options["stackup"].as_str()))
 }
 /// The board checks once more, for the boards under `root` that have them, when what they rest on beside the board changed (its fab).
 pub async fn board_checks_again(hub: &Arc<Hub>, root: &std::path::Path) {
@@ -1748,7 +1748,8 @@ mod tests {
         formal_after_drc(&hub, &pro).await;
         assert!(said().contains("so jlcpcb is taken") && said().contains("Made so: USB_D+/- "), "{}", said());
         crate::fab::act(&hub, "", "p1", &json!({"action": "pick", "fab": "oshpark"})).await.unwrap();
-        for _ in 0..200 { if said().contains("oshpark-4layer") { break } tokio::time::sleep(std::time::Duration::from_millis(50)).await }
+        // (a minute and a half at most: the checks are slow in a debug build beside other tests)
+        for _ in 0..1800 { if said().contains("oshpark-4layer") { break } tokio::time::sleep(std::time::Duration::from_millis(50)).await }
         assert!(said().contains("The figures of these checks are for oshpark-4layer"), "{}", said());
         // two choices, one right after the other: the last holds, whichever is worked out first
         tokio::join!(async { crate::fab::project::write(&p, "oshpark", "pcb", &json!({}), "free", 1).unwrap(); formal_after_drc(&hub, &pro).await },

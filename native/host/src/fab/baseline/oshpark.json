@@ -1,12 +1,14 @@
 {"schema": 1, "fab": "oshpark", "orders": false, "rev": 2, "updated": "2026-12-28",
  "pages": {
   "two": {"url": "https://docs.oshpark.com/services/two-layer/", "fetched": "2026-11-12"},
-  "four": {"url": "https://docs.oshpark.com/services/four-layer/", "fetched": "2026-11-12"},
-  "six": {"url": "https://docs.oshpark.com/services/six-layer/", "fetched": "2026-12-28"},
+  "four": {"url": "https://docs.oshpark.com/services/four-layer/", "image": "/resources/four-layer-impedance-table.png", "fetched": "2026-11-12"},
+  "six": {"url": "https://docs.oshpark.com/services/six-layer/", "image": "/resources/six-layer-impedance-table.png", "fetched": "2026-12-28"},
   "two_2oz": {"url": "https://docs.oshpark.com/services/two-layer-hhdc/", "fetched": "2026-12-28"}
  },
  "kinds": {
   "pcb": {"limits": [
+   {"key": "impedance_table_tolerance", "value": 10, "unit": "%", "when": {"layers": [4, 4]}, "page": "four", "fetched": "2026-12-28", "note": "Impedance Constraint Table (image): 50 +/-5, 90 +/-9, 100 +/-10 ohms"},
+   {"key": "impedance_table_tolerance", "value": 10, "unit": "%", "when": {"layers": [6, 6]}, "page": "six", "fetched": "2026-12-28", "note": "Impedance Constraint Table (image): 50 +/-5, 90 +/-9, 100 +/-10 ohms"},
    {"key": "layers", "value": [2, 4, 6], "unit": "", "page": "six", "note": "Two-, four- and six-layer services (pages of their own)"},
    {"key": "track_min", "value": 0.1524, "unit": "mm", "when": {"layers": [1, 2]}, "page": "two", "note": "Trace Width 6mil (0.1524mm)"},
    {"key": "space_min", "value": 0.1524, "unit": "mm", "when": {"layers": [1, 2]}, "page": "two", "note": "Trace Spacing 6mil (0.1524mm)"},

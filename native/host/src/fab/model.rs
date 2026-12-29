@@ -152,7 +152,7 @@ pub fn label(key: &str) -> &'static str {
         "mask_bridge_min" => "solder mask bridge (pad gap)", "mask_expansion" => "solder mask expansion", "board_min" => "smallest board side",
         "board_max_x" => "largest board, long side", "board_max_y" => "largest board, short side", "thicknesses" => "board thicknesses",
         "finishes" => "surface finishes", "hole_tolerance_plus" => "hole tolerance (+)", "hole_tolerance_minus" => "hole tolerance (-)",
-        "impedance_tolerance" => "impedance tolerance", "castellated" => "castellated holes", "via_types" => "via types",
+        "impedance_tolerance" => "impedance tolerance", "track_tolerance" => "track width tolerance", "impedance_table_tolerance" => "impedance tolerance (the fab's own table)", "castellated" => "castellated holes", "via_types" => "via types",
         "microvia_hole_min" => "microvia hole", "microvia_hole_max" => "largest microvia hole", "buried_via_hole_min" => "buried via hole",
         "sides" => "sides placed", "thickness_min" => "thinnest board", "thickness_max" => "thickest board", "qty_min" => "fewest boards", "qty_max" => "most boards",
         "min_package" => "smallest package", "ic_pitch_min" => "IC pin pitch", "bga_pitch_min" => "BGA pitch", "reflow_c" => "reflow peak",

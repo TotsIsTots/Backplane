@@ -13,13 +13,12 @@ use super::interval::isqrt;
 use super::pcb::Fill;
 use super::polygon::{edges, inside_eo};
 use super::schematic::on_seg;
+use super::spread::Left;
 use super::Z;
 use std::collections::HashMap;
 
 /// Copper's resistivity at 45 °C, Ω·mm: a board at work is not at 20 °C.
 const RHO: f64 = 1.72e-5 * (1.0 + 0.00393 * 25.0);
-/// The copper on a via's wall, mm: the least IPC-6012 class 2 asks for on average.
-const PLATING: f64 = 0.02;
 /// Grid squares for one net's zones, and the finest square (mm).
 const CELLS: f64 = 80_000.0;
 const FINEST: f64 = 0.1;
@@ -41,7 +40,7 @@ pub struct Hot { pub rise: f64, pub amps: f64, pub width: f64, pub layer: usize,
 pub struct Solved { pub lost: HashMap<usize, f64>, pub hot: Vec<Hot>, pub share: [f64; 3] }
 
 /// One net's copper as resistors between nodes; nodes that touch are one (`up`).
-pub struct Copper<'a> { b: &'a Pcb, up: Vec<usize>, parts: Vec<(usize, usize, f64, What)>, pads: HashMap<usize, usize>, pub cell: f64 }
+pub struct Copper<'a> { b: &'a Pcb, left: Left, up: Vec<usize>, parts: Vec<(usize, usize, f64, What)>, pads: HashMap<usize, usize>, pub cell: f64 }
 
 type Touch = (usize, Pt, Rect, f64);
 
@@ -50,11 +49,11 @@ impl<'a> Copper<'a> {
     fn root(&self, mut x: usize) -> usize { while self.up[x] != x { x = self.up[x] } x }
     fn join(&mut self, a: usize, b: usize) { let (a, b) = (self.root(a), self.root(b)); if a != b { self.up[a.max(b)] = a.min(b) } }
 
-    pub fn new(b: &'a Pcb, net: usize) -> Copper<'a> { Copper::with(b, net, CELLS) }
+    pub fn new(b: &'a Pcb, net: usize, left: Left) -> Copper<'a> { Copper::with(b, net, CELLS, left) }
     /// `new` with about this many squares for the net's zones.
-    pub fn with(b: &'a Pcb, net: usize, cells: f64) -> Copper<'a> {
+    pub fn with(b: &'a Pcb, net: usize, cells: f64, left: Left) -> Copper<'a> {
         let bd = &b.model.board;
-        let mut c = Copper { b, up: vec![], parts: vec![], pads: HashMap::new(), cell: 0.0 };
+        let mut c = Copper { b, left, up: vec![], parts: vec![], pads: HashMap::new(), cell: 0.0 };
         let pads: Vec<_> = bd.pads.iter().filter(|p| p.net == net).collect();
         for p in &pads { let n = c.node(); c.pads.insert(p.id, n); }
         // a via is a node on every layer it passes, its barrel between them
@@ -64,7 +63,7 @@ impl<'a> Copper<'a> {
             let ns: Vec<usize> = (v.l0..=v.l1).map(|_| c.node()).collect();
             for k in 1..ns.len() {
                 let dz = f(b.depth[v.l0 + k] - b.depth[v.l0 + k - 1]).max(0.01);
-                c.parts.push((ns[k - 1], ns[k], via_section(hole(b, *i)) / (RHO * dz), What::Via(*i)));
+                c.parts.push((ns[k - 1], ns[k], via_section(hole(b, *i), left.wall()) / (RHO * dz), What::Via(*i)));
             }
             barrel.push(ns);
         }
@@ -79,7 +78,7 @@ impl<'a> Copper<'a> {
             let i = cut(&mut c, o.track, o.at);
             match o.onto {
                 Onto::Track(j, q) => { let k = cut(&mut c, j, q); let l = f(o.d);
-                    if l < 1e-5 { c.join(i, k) } else { let thin = if b.raw_tracks[j].w < b.raw_tracks[o.track].w { j } else { o.track }; c.parts.push((i, k, f(o.w) * f(b.copper[layer]) / (RHO * l), What::Track(thin, o.at))) } }
+                    if l < 1e-5 { c.join(i, k) } else { let thin = if b.raw_tracks[j].w < b.raw_tracks[o.track].w { j } else { o.track }; c.parts.push((i, k, left.width(b, layer, o.w) * left.copper(b, layer) / (RHO * l), What::Track(thin, o.at))) } }
                 Onto::Via(v) => if let Some(k) = vias.iter().position(|x| x.0 == v) { let n = barrel[k][layer - vias[k].1.l0]; c.join(i, n) },
                 Onto::Pad(p) => { let n = c.pads[&p]; c.join(i, n) }
             }
@@ -128,12 +127,12 @@ impl<'a> Copper<'a> {
                 }
             }
             on.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
-            let cu = f(b.copper[t.layer]);
+            let section = left.width(b, t.layer, t.w) * left.copper(b, t.layer);
             let mut last = on[0];
             for o in &on[1..] {
                 let l = o.0 - last.1;
                 let mid = (o.0 + last.1) / 2.0;
-                if l < 1e-5 { c.join(last.2, o.2) } else if !within.iter().any(|w| w.0 <= mid && mid <= w.1) { c.parts.push((last.2, o.2, f(t.w) * cu / (RHO * l), What::Track(*i, at(mid)))) }
+                if l < 1e-5 { c.join(last.2, o.2) } else if !within.iter().any(|w| w.0 <= mid && mid <= w.1) { c.parts.push((last.2, o.2, section / (RHO * l), What::Track(*i, at(mid)))) }
                 if o.1 >= last.1 { last = *o }
             }
         }
@@ -158,7 +157,7 @@ impl<'a> Copper<'a> {
     /// A filled zone: squares whose middle is copper, joined to their neighbours, and to what touches it.
     fn zone(&mut self, x: &Fill, touch: &[Touch]) {
         let h = self.cell;
-        let g = f(self.b.copper[x.layer]) / RHO; // a square of sheet, whatever its size
+        let g = self.left.copper(self.b, x.layer) / RHO; // a square of sheet, whatever its size
         let (x0, y0) = (x.poly.iter().map(|p| p.x).min().map_or(0.0, f), x.poly.iter().map(|p| p.y).min().map_or(0.0, f));
         let (x1, y1) = (x.poly.iter().map(|p| p.x).max().map_or(0.0, f), x.poly.iter().map(|p| p.y).max().map_or(0.0, f));
         let (nx, ny) = ((((x1 - x0) / h).ceil() as usize).max(1), (((y1 - y0) / h).ceil() as usize).max(1));
@@ -244,7 +243,7 @@ impl<'a> Copper<'a> {
 
     /// The pads the copper joins to any of `feed`.
     pub fn reached(&self, feed: &[usize]) -> Vec<usize> {
-        let mut up = Copper { b: self.b, up: self.up.clone(), parts: vec![], pads: HashMap::new(), cell: 0.0 };
+        let mut up = Copper { b: self.b, left: self.left, up: self.up.clone(), parts: vec![], pads: HashMap::new(), cell: 0.0 };
         for (a, b, _, _) in &self.parts { up.join(*a, *b) }
         let on: Vec<usize> = feed.iter().filter_map(|p| self.pads.get(p)).map(|n| up.root(*n)).collect();
         let mut v: Vec<usize> = self.pads.iter().filter(|(_, n)| on.contains(&up.root(**n))).map(|(p, _)| *p).collect();
@@ -297,10 +296,10 @@ impl<'a> Copper<'a> {
             let d = (volts(*a) - volts(*b)).abs(); let amps = d * g;
             let (kind, one) = match *what {
                 What::Plane => (2, None),
-                What::Track(i, at) => { let t = &self.b.raw_tracks[i]; let s = f(t.w) * f(self.b.copper[t.layer]); let inner = t.layer > 0 && t.layer + 1 < self.b.layers.len();
+                What::Track(i, at) => { let t = &self.b.raw_tracks[i]; let s = self.left.width(self.b, t.layer, t.w) * self.left.copper(self.b, t.layer); let inner = t.layer > 0 && t.layer + 1 < self.b.layers.len();
                     (0, Some(Hot { rise: rise(amps, s, inner), amps, width: f(t.w), layer: t.layer, via: false, at, section: s })) }
                 // a barrel is inside the board: half of what a track in the open carries
-                What::Via(i) => { let s = via_section(hole(self.b, i)); (1, Some(Hot { rise: rise(amps, s, true), amps, width: f(hole(self.b, i)), layer: 0, via: true, at: self.b.model.board.vias[i].c, section: s })) }
+                What::Via(i) => { let s = via_section(hole(self.b, i), self.left.wall()); (1, Some(Hot { rise: rise(amps, s, true), amps, width: f(hole(self.b, i)), layer: 0, via: true, at: self.b.model.board.vias[i].c, section: s })) }
             };
             share[kind] += amps * d;
             hot.extend(one);
@@ -313,4 +312,4 @@ impl<'a> Copper<'a> {
 /// A via's hole. A board may leave it out, or give next to none for a via the fab is to choose: half its pad then.
 fn hole(b: &Pcb, via: usize) -> Z { let d = b.drills[via]; if d < 50_000 { b.model.board.vias[via].dia / 2 } else { d } }
 /// The copper of a via's barrel across its axis (mm²).
-fn via_section(drill: Z) -> f64 { std::f64::consts::PI * (f(drill) + PLATING).max(PLATING) * PLATING }
+fn via_section(drill: Z, wall: f64) -> f64 { std::f64::consts::PI * (f(drill) + wall).max(wall) * wall }

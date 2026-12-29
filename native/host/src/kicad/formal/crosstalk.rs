@@ -197,7 +197,7 @@ pub(super) fn check(v: &mut View, s: &Settings, out: &mut Report, errs: &mut Vec
         let mut hits: Vec<(f64, &Loud, Vec<(f64, &Piece, usize)>)> = to.into_iter().filter_map(|(n, l)| { let x = loud.iter().find(|x| x.net == n)?; Some((x.volts * l.iter().map(|(m, p, _)| m * p.len).sum::<f64>() / total, x, l)) }).collect();
         hits.sort_by(|a, b| b.0.total_cmp(&a.0));
         let Some((most, x, l)) = hits.first() else { continue };
-        out.figures.push(Figure { unit: Unit::Moved, name: format!("{} by {}", leaf(name), leaf(&b.nets[x.net])), value: *most, want: None });
+        out.figures.push(Figure { unit: Unit::Moved, name: format!("{} by {}", leaf(name), leaf(&b.nets[x.net])), value: *most, want: None, spread: None });
         if *most >= 0.001 { results.push((*most, format!("{}: {} from {}", leaf(name), mv(*most), leaf(&b.nets[x.net])))) }
         if *most <= f(s.noise) / 1e3 { continue }
         let (peak, p, k) = l.iter().max_by(|a, b| a.0.total_cmp(&b.0)).copied().unwrap();
