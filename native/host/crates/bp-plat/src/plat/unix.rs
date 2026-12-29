@@ -268,6 +268,8 @@ pub mod hub {
             let pid = si.si_pid(); (pid > 0).then_some(pid as u32)
         }
     }
+    /// Only Windows' command-line programs put up message boxes.
+    pub fn answer_boxes(_image: &'static str, _every: std::time::Duration) {}
     /// The hub's reaping does not hang on a SIGCHLD that never came (#1456). tokio reaps a child (and wakes its `wait()`) only when SIGCHLD
     /// arrives, so a thread of its own takes SIGCHLD whatever mask the others have, and every `every` it looks for a child that exited and was
     /// not reaped since the last look: then it says so in hub.log (once per child) and sends the hub a SIGCHLD, which makes tokio look again.

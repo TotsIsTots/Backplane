@@ -842,6 +842,7 @@ async fn run_cli(hub: &Arc<Hub>, pro: &str, f: &project::Files, s: &str, cancel:
     let report = dir.join(c.report);
     let _ = std::fs::remove_file(&report);
     let mut cmd = low_priority(&argv);
+    say_on_stderr(&mut cmd);
     if !full { cmd.env("KICAD_CONFIG_HOME", lib_free_config(hub, &rt.version)); }
     cmd.kill_on_drop(true).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
     let child = match cmd.spawn() { Ok(c) => c, Err(e) => return (Some(Err(format!("could not start kicad-cli: {e}"))), 0) };
@@ -872,13 +873,18 @@ async fn run_cli(hub: &Arc<Hub>, pro: &str, f: &project::Files, s: &str, cancel:
         }
         None if killed(&o.status) => Some(Err("stopped at its memory limit (the machine needed the memory)".into())),
         None => {
-            let why = String::from_utf8_lossy(&o.stderr).trim().lines().last().unwrap_or("").to_string();
-            let why = if why.is_empty() { String::from_utf8_lossy(&o.stdout).trim().lines().last().unwrap_or("").to_string() } else { why };
+            let why = last_said(&String::from_utf8_lossy(&o.stderr));
+            let why = if why.is_empty() { last_said(&String::from_utf8_lossy(&o.stdout)) } else { why };
             Some(Err(format!("kicad-cli {} failed (exit {}){}", s, o.status.code().unwrap_or(-1), if why.is_empty() { String::new() } else { format!(": {why}") })))
         }
     };
     (out, peak)
 }
+/// Windows: KiCad 10 writes what it has to say to stderr with this set. Without it, and in KiCad 9 always, a warning as it ends is a message box
+/// that waits for a click ("Broken polygon, dropping path"); such a one is answered by `plat::hub::answer_boxes`, but shows for a moment.
+fn say_on_stderr(cmd: &mut tokio::process::Command) { if cfg!(windows) { cmd.env("KICAD_FORCE_CONSOLE_TRACE", "1"); } }
+/// The last line of a run's output that says something: not the start-up lines `say_on_stderr` brings ("Adding duplicate image handler for 'PNG file'").
+fn last_said(out: &str) -> String { out.lines().map(str::trim).filter(|l| !l.is_empty() && !l.contains("duplicate image handler") && !l.contains("duplicate animation handler")).last().unwrap_or("").to_string() }
 #[cfg(unix)] fn killed(st: &std::process::ExitStatus) -> bool { use std::os::unix::process::ExitStatusExt; st.signal() == Some(9) }
 #[cfg(not(unix))] fn killed(_: &std::process::ExitStatus) -> bool { false }
 
@@ -891,6 +897,7 @@ pub async fn report_of(hub: &Arc<Hub>, path: &str) -> Option<Value> {
     let target = if board { path.to_string() } else { root_sch(path) };
     let argv: Vec<String> = [rt.cli.as_str(), if board { "pcb" } else { "sch" }, if board { "drc" } else { "erc" }, "--format", "json", "--units", "mm", "-o", &out.to_string_lossy(), &target].iter().map(|s| s.to_string()).chain(board.then(|| "--schematic-parity".to_string())).collect();
     let mut cmd = low_priority(&argv);
+    say_on_stderr(&mut cmd);
     cmd.kill_on_drop(true).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
     let done = tokio::time::timeout(Duration::from_secs(90), async { cmd.spawn().ok()?.wait().await.ok() }).await;
     let text = std::fs::read_to_string(&out).ok(); let _ = std::fs::remove_file(&out);
@@ -1801,6 +1808,11 @@ mod tests {
         std::fs::write(&pcb, board("")).unwrap();
         formal_after_drc(&hub, &pro).await;
         assert_eq!((rows(derive::SOURCE), rows(formal::SOURCE)), (None, None));
+    }
+
+    #[test] fn a_failed_check_is_told_by_what_kicad_said_last_not_by_its_start_up_lines() {
+        let start = "12:24:10 AM: Debug: Adding duplicate image handler for 'PNG file'\r\n12:24:10 AM: Debug: Adding duplicate image handler for 'GIF file'\r\n";
+        assert_eq!(last_said(start), ""); assert_eq!(last_said(&format!("{start}Failed to load board\r\n\r\n")), "Failed to load board"); assert_eq!(last_said(&format!("Failed\n{start}")), "Failed");
     }
 
     /// They are of all they read, not of what DRC reads: a rules file written, changed or taken away runs them again though no DRC is due,

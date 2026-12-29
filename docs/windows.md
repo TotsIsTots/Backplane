@@ -23,6 +23,7 @@ All of it is in `native/host/crates/bp-plat/src/plat/` (`unix.rs` is the calls t
 - KiCad's nng `ipc://<path>` socket is the named pipe `\\.\pipe\<path>`.
 - An installed KiCad is found where its installer puts it, `Program Files\KiCad\<version>` or `%LOCALAPPDATA%\Programs\KiCad\<version>` (it does not go on PATH), the newest version first, after the `kicad.path` setting, Backplane's own KiCad and PATH (`kicad/ipc.rs` `candidates`).
 - A project's checks and panels are kept under one spelling of its path (`canonical::one_spelling`): `C:/p/a.kicad_pro`, as git and KiCad write it, and `C:\p\a.kicad_pro` are one project.
+- Stock `kicad-cli` ends some runs with a message box ("Broken polygon, dropping path", the report already written) and waits for a click. The hub's checks set `KICAD_FORCE_CONSOLE_TRACE`, with which KiCad 10 writes it to stderr instead (KiCad 9 does not), and any box of a `kicad-cli` running under the hub is answered within a second (`plat::hub::answer_boxes`); its words go to `hub.log`.
 - A `#!` script runs through the interpreter its first line names.
 - Updates: a Windows install takes `backplane-<tag>-windows-x64-native.zip` (`rel::archive_name`), checks it like a tar.gz (size, sha256 from the signed manifest, every member listed and inside its folder before a byte is written), unpacks it with Windows' own `%SystemRoot%\\System32\\tar.exe` (bsdtar: Git's GNU tar, often first on PATH, reads no zip) and needs `backplane-hub.exe` at its top.
 - The vault's master key is kept in the Credential Manager (`backplane-vault/<id>`).

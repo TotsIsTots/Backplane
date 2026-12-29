@@ -214,6 +214,7 @@ async fn hub_main(inherited: Option<String>) {
     let args = match parse() { Ok(a) => a, Err(code) => std::process::exit(code) };
     if let Some(what) = inherited { eprintln!("backplane-hub: started with {what}: reset, so the hub sees its children end (#1456)"); }
     plat::hub::watch_reaping(Duration::from_secs(2));
+    plat::hub::answer_boxes("kicad-cli.exe", Duration::from_secs(1));
     plat::hub::exit_on_signals(restarting::on_exit);
     if let Err(e) = run(args).await { eprintln!("backplane-hub: {e:#}"); std::process::exit(exit_code(&e)) }
 }

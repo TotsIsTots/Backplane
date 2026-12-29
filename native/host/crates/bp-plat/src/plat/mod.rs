@@ -10,6 +10,19 @@ pub mod browser_peer;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn effective_uid() -> u32 { unsafe { libc::geteuid() } }
 
+/// Whether process `pid` runs under `top`: started by it, or by something it started (`parent`: each one's parent). Windows keeps a parent's pid
+/// after it ended and gives it to a new process, so a parent that started (`born`) after its child is not its parent.
+#[allow(dead_code)]
+pub(crate) fn under(mut pid: u32, top: u32, parent: impl Fn(u32) -> Option<u32>, born: impl Fn(u32) -> Option<u64>) -> bool {
+    for _ in 0..32 {
+        let Some(up) = parent(pid).filter(|u| *u != 0 && *u != pid) else { return false };
+        match (born(up), born(pid)) { (Some(a), Some(b)) if a <= b => {} _ => return false }
+        if up == top { return true }
+        pid = up;
+    }
+    false
+}
+
 pub fn is_tailscale_windows_exe_name(name: &str) -> bool {
     let base = name.rsplit(['\\', '/']).next().unwrap_or(name);
     base.eq_ignore_ascii_case("tailscaled.exe")

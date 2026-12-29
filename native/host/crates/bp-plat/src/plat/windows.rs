@@ -388,6 +388,56 @@ pub mod hub {
     pub fn reset_inherited_signals() -> Option<String> { None }
     /// Windows waits on process handles, never on a signal: nothing to watch.
     pub fn watch_reaping(_every: std::time::Duration) {}
+    /// A command-line program `image` ("kicad-cli.exe") the hub or anything under it runs must not wait for a click: stock KiCad ends some runs
+    /// with a message box ("Broken polygon, dropping path", its report already written), and a check hung there until its time ran out. Every
+    /// `every` such a box is answered as its OK does, and what it says goes to hub.log. No other program's windows are touched, nor those of an
+    /// `image` started elsewhere (a person's own terminal).
+    pub fn answer_boxes(image: &'static str, every: std::time::Duration) {
+        let _ = std::thread::Builder::new().name("answer-boxes".into()).spawn(move || {
+            let mut said = std::collections::HashSet::new();
+            loop { std::thread::sleep(every); for t in answer_pass(image, &mut said) { eprintln!("{image} asked for a click, answered: {t}") } }
+        });
+    }
+    /// One look: the texts of the boxes answered now. `said`: those answered before and still there, not told again.
+    pub(crate) fn answer_pass(image: &str, said: &mut std::collections::HashSet<usize>) -> Vec<String> {
+        use windows_sys::Win32::{Foundation::{HWND, LPARAM}, System::Diagnostics::ToolHelp::*, UI::WindowsAndMessaging::*};
+        unsafe extern "system" fn each(h: HWND, out: LPARAM) -> i32 {
+            let mut c = [0u16; 16]; let n = GetClassNameW(h, c.as_mut_ptr(), c.len() as i32);
+            if IsWindowVisible(h) != 0 && String::from_utf16_lossy(&c[..n.max(0) as usize]) == "#32770" { (*(out as *mut Vec<HWND>)).push(h) }
+            1
+        }
+        let mut boxes: Vec<HWND> = vec![];
+        unsafe { EnumWindows(Some(each), &mut boxes as *mut Vec<HWND> as LPARAM) };
+        said.retain(|h| boxes.iter().any(|b| *b as usize == *h));
+        if boxes.is_empty() { return vec![] }
+        // pid -> (its parent, its program)
+        let mut all = std::collections::HashMap::<u32, (u32, String)>::new();
+        unsafe {
+            let s = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if s == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE { return vec![] }
+            let mut e: PROCESSENTRY32W = std::mem::zeroed(); e.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+            let mut more = Process32FirstW(s, &mut e) != 0;
+            while more {
+                let n = e.szExeFile.iter().position(|c| *c == 0).unwrap_or(e.szExeFile.len());
+                all.insert(e.th32ProcessID, (e.th32ParentProcessID, String::from_utf16_lossy(&e.szExeFile[..n])));
+                more = Process32NextW(s, &mut e) != 0;
+            }
+            super::CloseHandle(s);
+        }
+        let mut told = vec![];
+        for h in boxes {
+            let mut pid = 0u32; unsafe { GetWindowThreadProcessId(h, &mut pid) };
+            if !all.get(&pid).is_some_and(|p| p.1.eq_ignore_ascii_case(image)) || !super::super::under(pid, std::process::id(), |p| all.get(&p).map(|x| x.0), super::proc::start_time) { continue }
+            let mut t = [0u16; 512]; let mut n = 0usize;
+            unsafe {
+                let text = GetDlgItem(h, 0xffff);
+                if !text.is_null() { SendMessageTimeoutW(text, WM_GETTEXT, t.len(), t.as_mut_ptr() as LPARAM, SMTO_ABORTIFHUNG, 200, &mut n); }
+                PostMessageW(h, WM_CLOSE, 0, 0);
+            }
+            if said.insert(h as usize) { told.push(String::from_utf16_lossy(&t[..n.min(t.len())]).trim().replace(['\r', '\n'], " ")) }
+        }
+        told
+    }
     /// This machine's host name via `GetComputerNameExW(ComputerNameDnsHostname)` (falling back to `COMPUTERNAME`): no child process (#1607).
     pub fn hostname() -> String {
         use windows_sys::Win32::System::SystemInformation::{ComputerNameDnsHostname, GetComputerNameExW};
