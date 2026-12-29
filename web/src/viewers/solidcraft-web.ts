@@ -23,31 +23,13 @@ export interface SolidCraftWebStatus {
 
 export interface SolidCraftWebCallbacks {
   onStage?: (stage: string, detail: string, done: number, total: number) => void;
-  onReady?: (loadMs: number) => void;
+  onReady?: (loadMs: number, warning: string) => void;
   onSaving?: () => void;
   onSaved?: (path: string, size: number) => void;
   onError?: (op: string, message: string) => void;
 }
 
-const SOLIDCRAFT_CAD_EXTS = new Set([
-  "sc",
-  "solidcraft",
-  "step",
-  "stp",
-  "stl",
-  "3mf",
-  "iges",
-  "igs",
-  "obj",
-  "glb",
-]);
-
-export function isSolidCraftCad(path: string): boolean {
-  const clean = path.trim().toLowerCase();
-  const dot = clean.lastIndexOf(".");
-  if (dot <= 0) return false;
-  return SOLIDCRAFT_CAD_EXTS.has(clean.slice(dot + 1));
-}
+export { isSolidCraftCad, isImportOnlyStep } from "./files-model";
 
 export class SolidCraftWebEmbed {
   private iframe: HTMLIFrameElement;
@@ -103,7 +85,7 @@ export class SolidCraftWebEmbed {
           );
           break;
         case "bp:solidcraft:ready":
-          this.cbs.onReady?.(typeof d.loadMs === "number" ? d.loadMs : 0);
+          this.cbs.onReady?.(typeof d.loadMs === "number" ? d.loadMs : 0, typeof d.warning === "string" ? d.warning : "");
           break;
         case "bp:solidcraft:saving":
           this.cbs.onSaving?.();

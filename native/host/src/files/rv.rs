@@ -43,8 +43,8 @@ async fn sh_ro(script: &str, args: &[&str], cwd: &str) -> Ran { let mut a = vec!
 async fn kicad_check(argv: &[String]) -> Ran { kicad_with(argv, true).await }
 async fn kicad(argv: &[String]) -> Ran { kicad_with(argv, false).await }
 async fn kicad_with(argv: &[String], ro: bool) -> Ran {
-    let Some((c, rest)) = argv.split_first() else { return Ran { code: 127, out: MISSING.into() } };
-    if c.is_empty() { return Ran { code: 127, out: MISSING.into() } }
+    let Some((c, rest)) = argv.split_first() else { return Ran::of(127, MISSING) };
+    if c.is_empty() { return Ran::of(127, MISSING) }
     let a = rest.iter().map(String::as_str).collect::<Vec<_>>();
     let models = super::kicad::blood::model_env(c);
     let env = models.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect::<Vec<_>>();
@@ -187,7 +187,7 @@ async fn checks_inputs(cli: &str, out: &str, dir: &str, home: &str, trigger: &st
     let trusted = text_of(&format!("{home}/checks.trusted")).split('\n').any(|l| bj::trim(l) == hash);
     let ok = cs.is_empty() || (trusted && !crate::copy::on());
     let mut runs = vec![];
-    if ok { for c in &cs { let r = proc("sh", &["-c", &c.run], dir, &[]).await; runs.push(checks::Run { name: c.name.clone(), ok: r.code == 0, out: cut(&r.out, 4000) }) } }
+    if ok { for c in &cs { let r = proc("sh", &["-c", &c.run], dir, &[]).await; runs.push(checks::Run { name: c.name.clone(), ok: r.code == 0, out: cut(&r.all(), 4000) }) } }
     let tasks = checks::parse(or(&cl, checks::DEFAULT));
     let cmds: String = cfg.checks.iter().map(|c| format!("{}: {}\n", c.name, c.run)).collect();
     let pending_md = if ok { String::new() } else { format!("**This project's own checks wait for your OK.** `.backplane/checks.json` runs these commands; Backplane asks you in the thread before it runs them:\n\n```\n{cmds}```\n\n") };
@@ -291,7 +291,7 @@ async fn export_step(argv: &[String], label: &str, warned: &mut Vec<String>) -> 
     if before.code != 0 { return release::command_error(&format!("{label} output inspection"), before.code, &before.out) }
     let ran = kicad(argv).await;
     if ran.code != 0 { return release::command_error(label, ran.code, &ran.out) }
-    for w in release::export_warnings(&ran.out) { if !warned.contains(&w) { warned.push(w) } }
+    for w in release::export_warnings(&ran.all()) { if !warned.contains(&w) { warned.push(w) } }
     let after = sh(REL_OUTPUT, &[&path], "/").await;
     if after.code != 0 { return release::command_error(&format!("{label} output inspection"), after.code, &after.out) }
     if bj::trim(&after.out).is_empty() || before.out == after.out { format!("{label} produced no new nonempty output") } else { String::new() }
@@ -609,6 +609,19 @@ mod tests {
         assert_eq!(o.get_str("pending", ""), ""); assert!(std::path::Path::new(&format!("{d}/ran.txt")).exists()); assert!(o.get_str("md", "").contains("| touch | pass | done |"), "{}", o.get_str("md", ""));
         std::fs::write(format!("{d}/.backplane/checks.json"), r#"{"checks":[{"run":"false"}]}"#).unwrap();
         assert!(!check_run("", &d, "", &home, "manual").await.get_str("pending", "").is_empty()); // a changed file asks again
+    }
+    /// What a program that worked says on stderr is the answer in two places: a check of the project's own, and an export.
+    #[tokio::test] async fn a_check_that_passes_shows_what_it_says_on_stderr_too() {
+        let d = tmp("aside"); let home = tmp("aside-home"); std::fs::create_dir_all(format!("{d}/.backplane")).unwrap();
+        let cj = r#"{"checks":[{"name":"quiet","run":"echo careful >&2"},{"name":"both","run":"echo aside >&2; echo first"}]}"#; std::fs::write(format!("{d}/.backplane/checks.json"), cj).unwrap();
+        assert!(checks_answer(&home, &format!("checks:{}:1", hex::encode(Sha256::digest(cj.as_bytes()))), "Run them"));
+        let o = check_run("", &d, "", &home, "manual").await; let md = o.get_str("md", ""); assert!(md.contains("| quiet | pass | careful |") && md.contains("| both | pass | first"), "{md}");
+    }
+    #[tokio::test] async fn an_export_that_works_and_warns_on_stderr_is_told() {
+        let d = tmp("export-warns"); let cli = format!("{d}/cli"); let out = format!("{d}/out.step");
+        crate::plat::tmp::exe(&cli, "#!/bin/sh\necho made > \"$2\"\necho 'Could not add 3D model for C1.'\necho 'File not found: ${KICAD6_3DMODEL_DIR}/a.3dshapes/b.wrl' >&2\n");
+        let mut warned = vec![]; let e = export_step(&[cli, "-o".into(), out], "STEP", &mut warned).await; assert_eq!(e, "");
+        assert!(warned.len() == 1 && warned[0].contains("C1") && warned[0].contains("b.wrl"), "stdout, then stderr: {warned:?}");
     }
     #[tokio::test] async fn a_snapshot_with_a_link_or_an_escaping_sheet_is_refused() {
         let env = [("GIT_AUTHOR_NAME", "t"), ("GIT_AUTHOR_EMAIL", "t@t"), ("GIT_COMMITTER_NAME", "t"), ("GIT_COMMITTER_EMAIL", "t@t")];

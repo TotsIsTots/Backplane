@@ -43,7 +43,8 @@ fn web_assets() {
     use std::io::Write;
     let (dist, out) = (Path::new("../../web/dist/assets"), Path::new(&env::var("OUT_DIR").unwrap()).join("web/assets"));
     fs::create_dir_all(&out).unwrap();
-    for name in ["app.js", "mesh-worker.js", "terminal.js", "editor.js", "kicad-editor.js", "solid3d.js", "usage-chart.js", "viewer-pane.js", "pair.js", "style.css", "xterm.css", "favicon.svg", "favicon-light.svg", "notify.mp3"] {
+    for name in ["app.js", "mesh-worker.js", "terminal.js", "editor.js", "kicad-editor.js", "solid3d.js", "usage-chart.js", "cat-lounge.js", "viewer-pane.js", "pair.js", "style.css", "xterm.css", "favicon.svg", "favicon-light.svg",
+        "tool-kicad.svg", "tool-kicad-blood.svg", "tool-tscircuit.svg", "tool-solidcraft.svg", "tool-freecad.svg", "notify.mp3"] {
         println!("cargo:rerun-if-changed=../../web/dist/assets/{name}");
         let plain = fs::read(dist.join(name)).unwrap_or_else(|e| panic!("web/dist/assets/{name}: {e}"));
         let hash: String = sha2::Sha256::digest(&plain)[..16].iter().map(|b| format!("{b:02x}")).collect();
@@ -55,7 +56,23 @@ fn web_assets() {
     }
 }
 
+// A non-secret marker lets an offline verifier reject unconfigured hubs
+// even for architectures it cannot execute. Runtime checks still run on each target.
+fn telemetry_marker() {
+    for key in ["BACKPLANE_TELEMETRY_URL", "BACKPLANE_TELEMETRY_KID", "BACKPLANE_TELEMETRY_KEY"] {
+        println!("cargo:rerun-if-env-changed={key}");
+    }
+    let kid = env::var("BACKPLANE_TELEMETRY_KID").unwrap_or_default();
+    let key = env::var("BACKPLANE_TELEMETRY_KEY").unwrap_or_default();
+    let valid = env::var("BACKPLANE_TELEMETRY_URL").as_deref() == Ok("https://backplaneworks.com/api/v1/events")
+        && kid.starts_with("rel-") && (5..=32).contains(&kid.len())
+        && kid.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
+    println!("cargo:rustc-env=BP_TELEMETRY_MARKER={}", if valid { "bp-telemetry-release-v1" } else { "disabled" });
+}
+
 fn main() {
+    telemetry_marker();
     println!("cargo::rustc-check-cfg=cfg(tokio_unstable)");
     build_worker();
     web_assets();

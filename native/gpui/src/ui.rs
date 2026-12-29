@@ -485,10 +485,32 @@ pub(crate) fn icon_label() -> Div { div().min_w_0().truncate() }
 
 fn error_banner() -> Div { action_row().w_full().max_w(px(930.)).px_4().py_2().gap_2() }
 
+/// Whether an error banner is a transient/scoped refusal that can be dismissed or cleared on navigation
+/// (as opposed to an empty error or an active hub connection-loss notice).
+pub(crate) fn is_dismissible_error(error: &str) -> bool {
+    !error.is_empty() && error != crate::hub::disconnected_text()
+}
+
 pub(crate) fn error_notice(cx: &mut Context<Backplane>, light: bool, error: &str) -> Div {
+    let dismissible = is_dismissible_error(error);
+    let c = |n: &str| theme::color(light, n);
     div().flex().justify_center().child(error_banner()
-        .child(flex_label().text_color(theme::color(light, "bad")).child(crate::i18n::trs(error)))
-        .children(crate::screens::provider_notice::error_action(cx, light, error)))
+        .child(flex_label().text_color(c("bad")).child(crate::i18n::trs(error)))
+        .children(crate::screens::provider_notice::error_action(cx, light, error))
+        .when(dismissible, |d| d.child(
+            /* i18n-ok: a ui: id the drivers press */ with_rect(div().id("error-dismiss"), || "ui:error-dismiss".to_string())
+                .flex_none().px_1().text_size(crate::scale::tpx(12.)).text_color(c("dim")).cursor_pointer()
+                .hover(move |s| s.text_color(c("text")))
+                .tooltip(crate::keys::tip(&crate::i18n::trs("Dismiss"), "", light))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.error.clear();
+                    this.screens.page_refused = None;
+                    this.screens.projects.push_refused = None;
+                    this.ui_epoch += 1;
+                    cx.notify();
+                }))
+                .child("×"),
+        )))
 }
 
 /// Copy and Reply under a message (a reply puts its first line over the composer and the whole text ahead of what is sent, for the agent).
@@ -1482,6 +1504,7 @@ impl Backplane {
 impl Render for Backplane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::scale::set(self.local.text_pct); // every text size this frame draws at goes through it (scale.rs)
+        crate::whose::drawing(&self.data);
         self.nav_see(); // Back and Forward hear what is on show (screens/navhist.rs)
         // the title says where the window is once the hub has said (F4); before that it keeps the start's
         // (not on Linux yet: its e2e scripts and dev-reload.sh find this window by the start's title; they move to WM_CLASS first)
@@ -1493,6 +1516,7 @@ impl Render for Backplane {
         let t_render = std::time::Instant::now();
         if crate::perf::hooked() { crate::perf::frame_start(); cx.defer(|_| crate::perf::frame_end()); }
         crate::screens::improvements::tick(self, window, cx);
+        crate::screens::catlounge::keep(self, cx);
         // a 3D page not drawn this frame gives its pictures back to the GPU (they stayed in the atlas until the window closed)
         // and its old pictures leave the atlas once the GPU is done with them (SolidPage::collect)
         // the 3D pages' background follows the setting and the theme, live
@@ -1638,7 +1662,9 @@ impl Render for Backplane {
         let pane_up = crate::screens::viewer::is_open(thread) && !crate::screens::projects::page_foreign(&self.data, self.project_page.as_deref(), &self.selected) && !self.screens.detach.out();
         let (win_w, viewer_open) = (f32::from(window.viewport_size().width), pane_up);
         // a window too narrow for the top bar's words at this text size: Improvements is its icon, Jump gives up its width
-        let compact = win_w < 760. * crate::scale::s();
+        // (sooner while the bar holds Create Uberbot, wider than the bot's name it stands for)
+        let words_w = if crate::screens::sidetabs::needs_uber(&self.data) { 960. } else { 760. };
+        let compact = win_w < words_w * crate::scale::s();
         if crate::screens::viewer::fit(win_w, self.local.sidebar_px as f32, self.sidebar_open, false, viewer_open).0 { self.screens.side_force = false; } // room again: "anyway" is over
         let (side_shown, thread_least, pane_least, share) = crate::screens::viewer::fit(win_w, self.local.sidebar_px as f32, self.sidebar_open, self.screens.side_force, viewer_open);
         // the embedded editor at full size: the sidebar folds and the thread gives all its room (screens/viewer.rs pane)
@@ -2355,7 +2381,7 @@ impl Render for Backplane {
                             .child({ let (lbl, bg) = crate::screens::planmode::send_button(box_thread, crate::screens::voice::flashing(&self.screens.voice));
                                 crate::screens::bar::fit(with_rect(div().id("send"), || "send".to_string())).flex_shrink_0().px_4().py_1().bg(c(bg)).text_color(c("on-accent")).cursor_pointer().child(crate::i18n::trs(&lbl)).on_click(cx.listener(|this, _, window, cx| this.send(&Send, window, cx))) }))))
                     .when(has_swarm && shows_bot_overlay(has_home), |d| d.child(self.screens.parts.el(Backplane::swarm_part, StyleRefinement::default().absolute().inset_0(), cx)))
-                    .children(shows_bot_overlay(has_home).then(|| { let reg = self.screens.reg.clone(); crate::screens::bots::page(cx, &mut self.screens.room_feed, &self.screens.room_list, light, &self.screens.fields, &self.data["bot"], self.screens.browser.as_ref().map(|(_, b)| b), &reg, &self.screens.images, &self.screens.attacher) }).flatten())
+                    .children(shows_bot_overlay(has_home).then(|| { let reg = self.screens.reg.clone(); crate::screens::bots::page(cx, &mut self.screens.room_feed, &self.screens.room_list, light, &self.screens.fields, &self.data["bot"], self.screens.browser.as_ref().map(|(_, b)| b), &reg, &self.screens.images, &self.screens.attacher, self.screens.lounge.as_ref()) }).flatten())
                     .children(crate::screens::siderow::bar(cx, light, &self.screens.fields, &self.data, side_shown))
                     .children(crate::screens::projects::view(cx, light, &self.screens.projects, &self.data))
                     .children(crate::screens::bots::forms(cx, light, &self.screens.fields, &self.data))
@@ -2384,7 +2410,7 @@ impl Render for Backplane {
             .children(crate::screens::focus::view(cx, light, &self.screens.focus))
             .children(crate::screens::improvements::indicator(cx, light, &self.screens.imp))
             .children(crate::screens::padview::view(cx, window, light, &self.local, &mut self.screens.pad, &mut ctl))
-            .children({ let reg = self.screens.reg.clone(); crate::screens::settings::with_sel(&reg, "setup", || crate::screens::onboard::view(cx, light, &self.screens.fields, &self.data["tour"], &self.screens.acct, &self.screens.term, &self.screens.setup_focus, &self.screens.setup.scroll, f32::from(window.viewport_size().width), &self.error)) })
+            .children({ let reg = self.screens.reg.clone(); crate::screens::settings::with_sel(&reg, "setup", || crate::screens::onboard::view(cx, light, &self.screens.fields, &self.data["tour"], &self.screens.acct, &self.screens.term, &self.screens.setup_focus, &self.screens.setup.scroll, self.screens.setup.more, f32::from(window.viewport_size().width), &self.error)) })
             .children({ let title = crate::screens::badge::from_machine(&self.data["thread"]["mark"], &string(&self.data["thread"], "title")); crate::screens::term::view(cx, window, light, &self.local, &title, &self.screens.term, if self.screens.side_shown { self.local.sidebar_px as f32 } else { crate::screens::viewer::STRIP_W }) })
             // a 0.14 home coming across: over setup and everything else of the window
             // the keys sheet, over setup too (? and F1 work there)
@@ -2843,6 +2869,13 @@ pub(crate) fn thread_chrome_on(on_page: bool, has_id: bool) -> bool { !on_page &
 #[cfg(test)]
 mod home_tests {
     use serde_json::{json, Value};
+
+    #[test]
+    fn dismissible_error_clears_scoped_refusals_but_keeps_disconnect_banner() {
+        assert!(!super::is_dismissible_error(""));
+        assert!(!super::is_dismissible_error(&crate::hub::disconnected_text()));
+        assert!(super::is_dismissible_error("The hub refused it: that folder is not in this project"));
+    }
 
     #[test]
     fn a_project_page_shows_none_of_the_previous_threads_chrome() {

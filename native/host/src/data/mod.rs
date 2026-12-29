@@ -1482,7 +1482,11 @@ fn dirs(p: &Value) -> Result<Value, Value> {
 }
 
 // ---- writes: the hub's own RPCs, run as this connection ----
-async fn rpc(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: Value) -> Result<Value, Value> {
+#[inline(never)]
+fn rpc<'a>(hub: &'a Arc<Hub>, c: &'a mut Conn, m: &'a str, p: Value) -> crate::api::Fut<'a, Result<Value, Value>> {
+    Box::pin(rpc_inner(hub, c, m, p))
+}
+async fn rpc_inner(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: Value) -> Result<Value, Value> {
     // a thing on a linked machine (`<link>~<id>`, or `on`) goes there and its owner's answer comes back (net/rpc.rs `Router::ask`)
     let r = match hub.far_ask(c.client, m, &p).await {
         Some(r) => r,
@@ -2645,6 +2649,8 @@ impl std::hash::Hasher for Fnv64 {
 }
 #[derive(Default)]
 struct Subs { far_rows: HashMap<String, (HashSet<String>, String)>, /** the predicted next prompt each open far thread was last sent with, in a push or in thread.open's own reply (present/suggest.rs) */ far_suggest: HashMap<String, String>, far_seen: Option<HashMap<String, ((u64, u64), HashMap<String, u128>)>>, far_suggest_on: Option<bool>, proj_seen: Option<HashMap<String, u64>>, far_threads_fp: Option<FarThreadsFp>, proj_fp: Option<MergedProjFp>, local_proj_sig: Option<u64>, next: u64, subs: Vec<(u64, Topic)>, counts: HashMap<String, (u64, u64)>, terms: HashSet<String>,
+    /// The web client asks for its bots before subscribing to lists, phones after.
+    pending_crew: Vec<String>,
     /// `parts:1` subagent subscriptions: the parts each one's client holds (data/open.rs `sub_parts`), so a push carries only what moved
     sub_held: HashMap<u64, HashMap<String, String>>,
     /// `paras:1` thread subscriptions: the finished paragraphs each one's client holds
@@ -2769,6 +2775,11 @@ async fn deltas(hub: &Hub, start: usize, lines: &[String], subs: &mut Subs) -> V
             "SettingSet" if s(&e, "key") == crate::settings::models::FAVORITES_KEY => {
                 let favs = crate::settings::models::parse_favorite_keys(s(&e, "value"));
                 for &sub in &lists { out.push(d(sub, "favorites", json!({"favorites": favs}))); }
+            }
+            "SettingSet" if matches!(s(&e, "key"), crate::push::SOUND | crate::push::SOUND_VOLUME) => {
+                let on = crate::push::sound_on(hub.setting(crate::push::SOUND).await.as_deref());
+                let vol = crate::push::sound_volume(hub.setting(crate::push::SOUND_VOLUME).await.as_deref());
+                for &sub in &lists { out.push(d(sub, "notifySound", json!({"notifySound": on, "notifySoundVolume": vol}))); }
             }
             "ProjectCreated" | "ProjectRenamed" => projects.push((s(&e, "id").to_string(), true)),
             "ProjectRemoved" => projects.push((s(&e, "id").to_string(), false)),
@@ -3213,6 +3224,61 @@ async fn memory_pushes(hub: &Hub, th: &str, subs: &Subs) -> Vec<Value> {
     let t = thread_json_from_snap(hub, th, &snap, &asks);
     targets.into_iter().map(|sub| d(sub, "thread", json!({"thread":t}))).collect()
 }
+/// Bot chats have no project, so even a full shell.sync cannot repair a cached
+/// row after a turn ends offline. Clients fetch bots.list on reconnect.
+/// Refresh just those rows on the existing list subscription, without opening
+/// the conversations or advancing the subscription's event cursor.
+async fn crew_rows(hub: &Arc<Hub>, ids: &[String]) -> (Vec<Value>, Vec<String>) {
+    let (mut snaps, mut deleted) = {
+        let g = hub.model().await;
+        let snaps = ThreadSnap::capture_many(hub.store.path(), &g, ids.iter().map(String::as_str));
+        let deleted: Vec<String> = ids.iter()
+            .filter(|id| g.threads.get(id.as_str()).is_some_and(|t| t.deleted))
+            .cloned()
+            .collect();
+        (snaps, deleted)
+    };
+    previews::fill(hub, &mut snaps).await;
+    let has_far = ids.iter().any(|id| machines::is_far(id));
+    let join = if has_far {
+        with_far(hub, "", |_, un, _| un.far.clone())
+    } else { HashMap::new() };
+    if has_far {
+        hub.mirrors().shown(|fars| {
+            for id in ids {
+                if machines::is_far(id)
+                    && fars.iter().any(|(_, st)| st.threads.get(id).is_some_and(|t| t.deleted))
+                {
+                    deleted.push(id.clone());
+                }
+            }
+        });
+    }
+    let mut rows = thread_rows_batch_from_snaps(hub, &snaps, ids, &open_ask_counts(hub), &join);
+    let live = ids.iter().filter_map(|id| rows.remove(id)).collect();
+    (live, deleted)
+}
+async fn crew_pushes(hub: &Arc<Hub>, subs: &mut Subs, ids: &[String]) -> Vec<Value> {
+    let lists = subs.lists();
+    if lists.is_empty() || ids.is_empty() { return vec![] }
+    let mut out = if subs.far_seen.is_none() && ids.iter().any(|id| machines::is_far(id)) {
+        // Seed the mirror diff baseline before emitting far crew rows so a turn
+        // finishing before the first far_beat is pushed instead of silently baselined.
+        far_pushes(hub, subs).await
+    } else { vec![] };
+    let (rows, deleted) = crew_rows(hub, ids).await;
+    for row in rows {
+        for &sub in &lists {
+            out.push(d(sub, "thread", json!({"thread": row})));
+        }
+    }
+    for id in deleted {
+        for &sub in &lists {
+            out.push(d(sub, "thread.removed", json!({"id": id})));
+        }
+    }
+    out
+}
 /// Out-of-band UI updates. Raw agent deltas belong to the log protocol only.
 fn live_pushes(f: &Value, subs: &Subs) -> Vec<Value> {
     let th = s(f, "thread"); let mut out = vec![];
@@ -3435,7 +3501,8 @@ async fn socket_with_reg<S: AsyncRead + AsyncWrite + Unpin + Send>(
     let favorite_models = crate::settings::models::parse_favorite_keys(&hub.setting(crate::settings::models::FAVORITES_KEY).await.unwrap_or_default());
     let streamer = hub.setting("privacy.streamer").await.as_deref() == Some("on");
     let notify_sound = crate::push::sound_on(hub.setting(crate::push::SOUND).await.as_deref());
-    let mut hello = json!({"t":"hello","proto":PROTO,"hub":host,"name":name,"version":hub.cfg.version,"epoch":hub.epoch,"seq":seen,"now":now_ms(),"features":FEATURES,"theme":theme,"locale":locale,"favoriteModels":favorite_models,"hubOffer":hub_offer,"hubBack":s(&hub.info_arc(), "hub.back"),"commands":crate::session::composer::words(),"notice":notice,"migrating":migrating,"noProvider":no_provider,"streamer":streamer,"notifySound":notify_sound,"enterprisePolicy":crate::enterprise::policy::state_for(&hub.cfg.home).summary_json()}); if let Some(c) = z { hello["z"] = json!(c) }
+    let notify_sound_volume = crate::push::sound_volume(hub.setting(crate::push::SOUND_VOLUME).await.as_deref());
+    let mut hello = json!({"t":"hello","proto":PROTO,"hub":host,"name":name,"version":hub.cfg.version,"epoch":hub.epoch,"seq":seen,"now":now_ms(),"features":FEATURES,"theme":theme,"locale":locale,"favoriteModels":favorite_models,"hubOffer":hub_offer,"hubBack":s(&hub.info_arc(), "hub.back"),"commands":if browser.is_some() { webpolicy::browser_words(crate::session::composer::words()) } else { crate::session::composer::words() },"notice":notice,"migrating":migrating,"noProvider":no_provider,"streamer":streamer,"notifySound":notify_sound,"notifySoundVolume":notify_sound_volume,"enterprisePolicy":crate::enterprise::policy::state_for(&hub.cfg.home).summary_json()}); if let Some(c) = z { hello["z"] = json!(c) }
     if browser.as_ref().is_some_and(|(id, reg)| reg.browser_machine_setup(id)) {
         hello["features"].as_array_mut().unwrap().push(json!("machineSetupOwner"));
     }
@@ -3567,6 +3634,18 @@ async fn socket_with_reg<S: AsyncRead + AsyncWrite + Unpin + Send>(
                 }
                 let r = handle_for_boxed(&hub, &mut conn, &mut subs, &v, browser.is_some()).await;
                 if !send_frame(&mut tx, &hub, browser.as_ref(), conn.client, pack(&r, json_mode)).await? { return Ok(()) }
+                if method == "bots.list" && r["ok"] == true {
+                    let mut seen = HashSet::new();
+                    subs.pending_crew = r["result"]["bots"].as_array().into_iter().flatten()
+                        .map(|b| s(b, "thread")).filter(|id| !id.is_empty() && seen.insert(*id))
+                        .map(str::to_owned).collect();
+                }
+                if !subs.pending_crew.is_empty() && r["ok"] == true && matches!(method, "bots.list" | "shell.sync" | "subscribe") && !subs.lists().is_empty() {
+                    let ids = std::mem::take(&mut subs.pending_crew);
+                    for frame in crew_pushes(&hub, &mut subs, &ids).await {
+                        if !send_frame(&mut tx, &hub, browser.as_ref(), conn.client, pack(&frame, json_mode)).await? { return Ok(()) }
+                    }
+                }
             }
             r = late_rx.recv() => {
                 if let Some(r) = r {

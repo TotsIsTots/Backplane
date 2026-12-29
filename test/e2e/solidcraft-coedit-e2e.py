@@ -3,7 +3,7 @@
 
 Spins up isolated Backplane hub(s) (--home in $BP_TMP, dedicated --port, --no-tailscale),
 stand-in agents (BACKPLANE_AGENTS), and a separate GPUI desktop client inside a private Xvfb + i3
-window manager with real SolidCraft (0.67.0+). Never touches ~/.backplane-gpui-fresh or live user data.
+window manager with real SolidCraft. Never touches ~/.backplane-gpui-fresh or live user data.
 
 Tests:
   1. Clean buffer live agent edit + active editing indicator:
@@ -13,7 +13,7 @@ Tests:
   2. Dirty user buffer save-gate & recovery (`Keep Editing` + `Save & Continue`):
      - Zero viewport shift (0px delta on `solidcraft:pane` and X11 window) across all banner states.
      - Focus stays in SolidCraft when `waiting_save` banner appears.
-     - `Keep Editing` refuses with `user_kept_edits`, preserves dirty state & disk untouched.
+     - `Keep Editing` dismisses the pending request, leaving the dirty revision and disk untouched.
      - `Save & Continue` saves + checkpoints user edits and unblocks the agent edit live.
   3. Undo & Redo integrity:
      - `edit.undo` reverts agent edit while preserving user's `UserBoss`.
@@ -42,6 +42,7 @@ import tempfile
 import threading
 import time
 import urllib.request
+import zipfile
 
 from PIL import Image, ImageChops, ImageStat
 
@@ -94,7 +95,6 @@ def find_solidcraft_bin_dir():
     for cand in [
         os.environ.get("SOLIDCRAFT_BIN_DIR", ""),
         os.environ.get("BACKPLANE_SOLIDCRAFT", ""),
-        os.path.expanduser("~/.backplane-gpui-fresh/home/solidcraft/0.67.0/bin"),
         os.path.dirname(shutil.which("solidcraft") or ""),
     ]:
         if cand and os.path.isfile(os.path.join(cand, "solidcraft")) and os.path.isfile(os.path.join(cand, "solidcraft-cli")):
@@ -199,6 +199,7 @@ def main():
     ap.add_argument("--port", type=int, default=3914)
     ap.add_argument("--display", type=int, default=94)
     ap.add_argument("--code-mode", action="store_true", help="Exercise desktop TypeScript input and live MCP edits only (requires xclip)")
+    ap.add_argument("--legacy-sc", action="append", help="Check clean close on a copy of each older .sc instead of the built-in format 95 fixture")
     args = ap.parse_args()
 
     CLIENT = os.path.abspath(args.client_bin)
@@ -367,11 +368,58 @@ os.execv(sys.executable, [sys.executable, {P("bin", "standin_rows.py")!r}] + a)
         spawn(["i3", "-c", P("i3.conf")], "i3.log", denv)
         time.sleep(1.0)
 
+        # Default close is also used when the hub reaps a parked pane. Wait for
+        # the actual design to be active and the process to exit before comparing.
+        if not args.code_mode:
+            for index, source in enumerate(args.legacy_sc or [None]):
+                legacy = P(f"proj/mech/legacy-{index}.sc")
+                if source:
+                    shutil.copyfile(source, legacy)
+                else:
+                    # A box saved by 0.67, without the optional caches and thumbnail.
+                    document = os.path.join(REPO, "test", "fixtures", "solidcraft", "box-95.json")
+                    with zipfile.ZipFile(legacy, "w") as archive:
+                        archive.write(document, "document.json")
+                        archive.writestr("container.json", '{"format":"solidcraft-container/1"}')
+                before = sha256_file(legacy)
+                attach = {"project": P("proj"), "file": legacy, "display": DISP}
+                for _ in range(120):
+                    reply = rpc(PORT, tok, "editor.solidcraft.attach", attach)
+                    session = reply.get("result", reply)
+                    if session.get("state") == "ready":
+                        break
+                    time.sleep(0.25)
+                else:
+                    raise RuntimeError(f"Legacy design never became ready: {session}")
+                pid = session["pid"]
+                control_token = read_proc_env_var(pid, "SOLIDCRAFT_CONTROL_TOKEN")
+                for _ in range(50):
+                    tabs = sc_exec(session["control_port"], control_token, "document.list")["documents"]
+                    if any(d.get("active") and d.get("path") == legacy for d in tabs):
+                        break
+                    time.sleep(0.1)
+                else:
+                    raise RuntimeError(f"SolidCraft did not open {legacy}: {tabs}")
+                clean = any(d.get("active") and d.get("path") == legacy and d.get("dirty") is False for d in tabs)
+                rpc(PORT, tok, "editor.solidcraft.close", {"project": P("proj")})
+                for _ in range(100):
+                    if not os.path.exists(f"/proc/{pid}"):
+                        reply = rpc(PORT, tok, "editor.solidcraft.detach", {"project": P("proj")})
+                        if reply.get("result", reply).get("pid") == 0:
+                            break
+                    time.sleep(0.1)
+                else:
+                    raise RuntimeError("SolidCraft did not exit after closing the legacy design")
+                after = sha256_file(legacy)
+                log(f"clean_legacy_close_{index}", clean and before == after,
+                    f"clean={clean} sha256={before} after={after}")
+
         vk = (sorted(glob.glob("/usr/share/vulkan/icd.d/lvp_icd*.json")) or ["/usr/share/vulkan/icd.d/lvp_icd.json"])[0]
         cenv = dict(denv, VK_ICD_FILENAMES=vk, LP_NUM_THREADS="2", BACKPLANE_GPUI_ASSETS=ASSETS, BACKPLANE_GPUI_RECTS="1")
 
         steps = [
-            {"select": 0},
+            # Pairing can put the remote project first. Start on the local fixture by ID.
+            {"click": "thread:t1", "within": 15000},
             {"wait": 2500},
             {"viewshow": ["mech", P("proj/mech/box.sc")]},
             {"solidcraft": {"wait_ready": 45000, "min_painted": 5, "tag": "ready"}},
@@ -515,7 +563,7 @@ os.execv(sys.executable, [sys.executable, {P("bin", "standin_rows.py")!r}] + a)
             key("type", "// model")
             key("key", "Return")
             key("key", "Tab")
-            src = 'const w: number = 65; parameters.change({name:"w",expression:String(w)}); w'
+            src = 'const w: number = 65; parameters.change({name:"w",expression:String(w)}); inspect.measure({summary:true}).total.bbox'
             subprocess.run(["xclip", "-selection", "clipboard", "-in"], input=src.encode(), env=denv, check=True)
             key("chord", "ctrl", "v")
             time.sleep(0.6)
@@ -625,6 +673,7 @@ os.execv(sys.executable, [sys.executable, {P("bin", "standin_rows.py")!r}] + a)
         docs_dirty = sc_exec(sc_port, sc_tok, "document.list", {})
         is_dirty = any(d.get("dirty") for d in docs_dirty.get("documents", []))
         box_path = P("proj/mech/box.sc")
+        dirty_revision = sc_exec(sc_port, sc_tok, "document.revision", {})["revision"]
         disk_sha_before = sha256_file(box_path)
 
         keep_result = {}
@@ -653,14 +702,19 @@ os.execv(sys.executable, [sys.executable, {P("bin", "standin_rows.py")!r}] + a)
         th_keep.join(timeout=20)
         time.sleep(0.3)
         bounds_after_keep = pane_bounds()
-        keep_blocked = (keep_result.get("parsed") or {}).get("coedit", {}).get("blocked")
+        # A live agent receives a receipt when the banner opens. Keep Editing
+        # dismisses that request without sending a second MCP reply.
+        receipt = keep_result.get("parsed") or {}
+        pending_save = keep_result.get("ok") and receipt.get("status") == "awaiting person" and receipt.get("request") == "solidcraft_save"
+        keep_dismissed = "solidcraft:coedit_waiting" not in latest_probes()
+        revision_kept = sc_exec(sc_port, sc_tok, "document.revision", {})["revision"] == dirty_revision
         docs_after_keep = sc_exec(sc_port, sc_tok, "document.list", {})
         still_dirty_after_keep = any(d.get("dirty") for d in docs_after_keep.get("documents", []))
         disk_sha_after_keep = sha256_file(box_path)
         log(
             "dirty_gate_keep_editing",
-            is_dirty and banner_seen and banner_did_not_steal_focus and keep_clicked and (not keep_result.get("ok")) and keep_blocked == "user_kept_edits" and still_dirty_after_keep and disk_sha_before == disk_sha_during == disk_sha_after_keep and bounds_waiting == bounds_idle == bounds_after_keep,
-            f"dirty={is_dirty} banner={banner_seen} focus_kept={banner_did_not_steal_focus} bounds_0px={bounds_waiting == bounds_idle == bounds_after_keep} ({bounds_waiting}) blocked={keep_blocked} disk_unchanged={disk_sha_before == disk_sha_after_keep}",
+            is_dirty and banner_seen and banner_did_not_steal_focus and keep_clicked and pending_save and keep_dismissed and revision_kept and still_dirty_after_keep and disk_sha_before == disk_sha_during == disk_sha_after_keep and bounds_waiting == bounds_idle == bounds_after_keep,
+            f"dirty={is_dirty} banner={banner_seen} focus_kept={banner_did_not_steal_focus} bounds_0px={bounds_waiting == bounds_idle == bounds_after_keep} ({bounds_waiting}) pending_save={pending_save} dismissed={keep_dismissed} revision_kept={revision_kept} disk_unchanged={disk_sha_before == disk_sha_after_keep}",
         )
 
         # Click back into SolidCraft to verify user can keep working, then Save & Continue

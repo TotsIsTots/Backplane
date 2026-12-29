@@ -512,7 +512,7 @@ fun SectionHead(s: DSection, onLong: (() -> Unit)?) {
                 Box(
                     Modifier
                         .heightIn(min = 32.dp)
-                        .clickable { DataClient.sidebarAct(act.action, act.value) }
+                        .clickable { DataClient.rowAct(act.action, act.value) }
                         .padding(horizontal = 4.dp, vertical = 4.dp)
                         .testTag("home.section.headact.${s.id}"),
                     contentAlignment = Alignment.Center,
@@ -557,7 +557,7 @@ fun NoteSectionRow(s: DSection) {
                 Box(
                     Modifier
                         .heightIn(min = 36.dp)
-                        .clickable { DataClient.sidebarAct(act.action, act.value) }
+                        .clickable { DataClient.rowAct(act.action, act.value) }
                         .padding(horizontal = 4.dp, vertical = 4.dp)
                         .testTag("home.section.headact.${s.id}"),
                     contentAlignment = Alignment.Center,
@@ -711,7 +711,7 @@ fun SectionThread(r: DSecRow, indent: Int = 12, showProject: Boolean = false, fa
                                                 fontWeight = if (primary) FontWeight.SemiBold else FontWeight.Normal,
                                                 maxLines = 1,
                                                 modifier = Modifier
-                                                    .clickable { DataClient.sidebarAct(a.action, a.value) }
+                                                    .clickable { DataClient.rowAct(a.action, a.value) }
                                                     .padding(vertical = 2.dp)
                                                     .testTag("home.section.waitact.${r.id}.${a.label}"),
                                             )
@@ -770,7 +770,7 @@ fun SectionThread(r: DSecRow, indent: Int = 12, showProject: Boolean = false, fa
                     if (r.snooze.isNotEmpty()) {
                         DropdownMenuItem(text = { Text(Msg.tools_snooze, fontFamily = BpUi) }, onClick = { menu = false; snoozeSheet = true }, modifier = Modifier.testTag("home.section.snooze.${r.id}"))
                     }
-                    if (r.hide.isNotEmpty()) DropdownMenuItem(text = { Text(Msg.common_hide, fontFamily = BpUi) }, onClick = { menu = false; DataClient.sidebarAct("thread-hide", r.hide) }, modifier = Modifier.testTag("home.section.hide.${r.id}"))
+                    if (r.hide.isNotEmpty()) DropdownMenuItem(text = { Text(Msg.common_hide, fontFamily = BpUi) }, onClick = { menu = false; DataClient.rowAct("thread-hide", r.hide) }, modifier = Modifier.testTag("home.section.hide.${r.id}"))
                     // Move to project… / machine… / folder… opens the hub's list (`sub`); Remove from folder is a `sidebar.act`, every other item a thread.act
                     acts.forEach { m -> DropdownMenuItem(text = { Text(streamed(Tr.t(m.label)), fontFamily = BpUi) }, onClick = { menu = false; if (DMenuItem.isMove(m)) moveSheet = m else if (DMenuItem.isUnfile(m)) DataClient.rowAct(m.action, m.value) else DataClient.sectionThreadAct(r.id, m.id) }, modifier = Modifier.testTag("home.section.${m.id}.${r.id}")) }
                 }
@@ -898,7 +898,7 @@ fun SectionProject(r: DSecRow, faded: Boolean, onClick: () -> Unit, onLong: () -
             verticalAlignment = Alignment.CenterVertically,
         ) {
             if (r.canFold) {
-                Box(Modifier.size(width = 36.dp, height = 40.dp).clickable { DataClient.sidebarAct(r.fold, r.key) }.testTag("home.section.fold.${r.key}"), contentAlignment = Alignment.Center) {
+                Box(Modifier.size(width = 36.dp, height = 40.dp).clickable { DataClient.rowAct(r.fold, r.key) }.testTag("home.section.fold.${r.key}"), contentAlignment = Alignment.Center) {
                     Icon(if (r.folded) Icons.Default.ChevronRight else Icons.Default.ExpandMore, if (r.folded) Msg.common_show else Msg.common_hide, tint = dfaint, modifier = Modifier.size(16.dp))
                 }
             }
@@ -1211,18 +1211,18 @@ fun SectionProjectMenu(p: DSecRow, newSwarm: (String) -> Unit = {}, close: () ->
     val done: () -> Unit = { step = ""; shown = false }
     if (items.isEmpty()) {
         if (step == "badge" && proj != null) { BadgeSheet(proj) { done(); close() }; return }
-        val moves = DataClient.groupsTo.map { (gid, label) -> val go: () -> Unit = { DataClient.sidebarAct(MOVE, p.key + "\u001f" + gid) }; Msg.gpui_sections_move_to(label) to go }
-        val actions = listOf((if (p.pinned) Msg.sidebar_sections_unpin else Msg.sidebar_sections_pin) to { DataClient.sidebarAct(PIN, p.key) }) + (if (proj != null) listOf(Msg.gpui_badge to { step = "badge" }) else emptyList()) + (if (Swarms.on()) listOf(Msg.android_swarm_new to { newSwarm(p.id) }) else emptyList()) + moves
+        val moves = DataClient.groupsTo.map { (gid, label) -> val go: () -> Unit = { DataClient.rowAct(MOVE, p.key + "\u001f" + gid) }; Msg.gpui_sections_move_to(label) to go }
+        val actions = listOf((if (p.pinned) Msg.sidebar_sections_unpin else Msg.sidebar_sections_pin) to { DataClient.rowAct(PIN, p.key) }) + (if (proj != null) listOf(Msg.gpui_badge to { step = "badge" }) else emptyList()) + (if (Swarms.on()) listOf(Msg.android_swarm_new to { newSwarm(p.id) }) else emptyList()) + moves
         if (shown) ActionSheet(p.title, actions, { it.first }, close = { shown = false }) { it.second() }
         return
     }
     fun value(id: String) = items.firstOrNull { it.id == id }?.value ?: ""
     if (shown) ActionSheet(p.title, items.map { it -> Tr.t(it.label) to {
         when (it.id) {
-            "pin" -> DataClient.sidebarAct(PIN, it.value)
+            "pin" -> DataClient.rowAct(PIN, it.value)
             "swarm" -> newSwarm(p.id)
-            "resume" -> DataClient.sidebarAct(it.action.ifEmpty { PROJECT_WAIT }, it.value)
-            "archive", "quiet" -> DataClient.sidebarAct(ARCHIVE, it.value) // Make quiet / Back to Active (an older hub: Archive)
+            "resume" -> DataClient.rowAct(it.action.ifEmpty { PROJECT_WAIT }, it.value)
+            "archive", "quiet" -> DataClient.rowAct(ARCHIVE, it.value) // Make quiet / Back to Active (an older hub: Archive)
             "rename", "badge", "move", "remove", "wait", WAIT_MORE -> step = it.id
             DMenuItem.NEW_FOLDER -> DataClient.folderAsk = it.value
             else -> {}
@@ -1231,19 +1231,19 @@ fun SectionProjectMenu(p: DSecRow, newSwarm: (String) -> Unit = {}, close: () ->
     when (step) {
         "badge" -> if (proj != null) BadgeSheet(proj) { done() } else done()
         "rename" -> TextPrompt(Msg.android_project_rename, p.title, Msg.menu_rename, done) { DataClient.projectAct(value("rename"), "rename", it) }
-        NEW_GROUP -> TextPrompt(Msg.sidebar_sections_new_group_title, "", Msg.common_create, done) { DataClient.sidebarAct(MOVE, p.key + "\u001f+" + it) }
+        NEW_GROUP -> TextPrompt(Msg.sidebar_sections_new_group_title, "", Msg.common_create, done) { DataClient.rowAct(MOVE, p.key + "\u001f+" + it) }
         "remove" -> ActionSheet(Msg.sidebar_sections_remove_ask(p.title), listOf("Remove project" to { DataClient.projectAct(value("remove"), "remove") }, "Keep it" to {}), done)
         "wait", WAIT_MORE -> {
             val sub = items.firstOrNull { it.id == step }?.sub.orEmpty()
             val title = items.firstOrNull { it.id == step }?.label ?: ""
-            if (moveShown) ActionSheet(Tr.t(title), sub.map { g -> Tr.t(g.label) to { DataClient.sidebarAct(g.action.ifEmpty { PROJECT_WAIT }, g.value) } }) { moveShown = false }
+            if (moveShown) ActionSheet(Tr.t(title), sub.map { g -> Tr.t(g.label) to { DataClient.rowAct(g.action.ifEmpty { PROJECT_WAIT }, g.value) } }) { moveShown = false }
             else LaunchedEffect(Unit) { done() }
         }
         // the other groups, then New group…; a pick shuts the sheet (`moveShown`), New group… asks its name next
         "move" -> { val sub = items.firstOrNull { it.id == "move" }?.sub.orEmpty()
             if (moveShown) ActionSheet(Msg.sidebar_sections_move, sub, { it.label },
                 display = { SidebarText.groupTarget(it.label, it.id, it.value) }, close = { moveShown = false }) { g ->
-                if (g.id == NEW_GROUP) step = NEW_GROUP else DataClient.sidebarAct(MOVE, g.value)
+                if (g.id == NEW_GROUP) step = NEW_GROUP else DataClient.rowAct(MOVE, g.value)
             }
             else LaunchedEffect(Unit) { done() } }
     }
@@ -1276,7 +1276,7 @@ private fun ProjectNote(title: String, tag: String, empty: String, project: Stri
     }
 }
 @Composable
-fun SectionRename(s: DSection, close: () -> Unit) { TextPrompt(Msg.sidebar_sections_rename, s.title, Msg.menu_rename, close) { DataClient.sidebarAct("group-rename", s.group + "\u001f" + it) } }
+fun SectionRename(s: DSection, close: () -> Unit) { TextPrompt(Msg.sidebar_sections_rename, s.title, Msg.menu_rename, close) { DataClient.rowAct("group-rename", s.group + "\u001f" + it) } }
 
 /** A project's spend, as the hub says it (host present/tokstats.rs `project`): tokens and estimated cost of every thread of the project, what the
  *  total leaves out (`notes`: models with no cost data, turns that ended without usage), and its biggest models. Null when nothing ran yet. */

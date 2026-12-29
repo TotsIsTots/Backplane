@@ -52,7 +52,12 @@ while IFS= read -r line; do
     open) printf '%s' "$path" > "$S/path"; case "$path" in *.step) : > "$S/path";; esac; rm -f "$S/dirty" "$S/untouched_import" "$S/edited_import"; printf '%s' "$path" > "$S/doc"; ok "$id" "{}";;
     save) [ -n "$path" ] && printf '%s' "$path" > "$S/path"; rm -f "$S/dirty" "$S/untouched_import" "$S/edited_import"; n=$(grep -c "call save" "$S/log"); printf 'saved %s' "$n" > "$(cat "$S/path")"; ok "$id" "{}";;
     export) [ -n "$path" ] && printf 'exported-%s' "$(grep -c "call export" "$S/log")" > "$path"; ok "$id" "{}";;
-    run_script) case "$line" in *'"dry_run":true'*) ;; *) bump; : > "$S/dirty";; esac; ok "$id" "{}";;
+    run_script) case "$line" in
+      *'"rollback_on_read_error":false'*) bump; : > "$S/dirty"
+        bad "$id" "{\\\"rolled_back\\\":false,\\\"note\\\":\\\"rollback_on_read_error: false, so valid edits stay after the read-only step failed\\\"}"; continue;;
+      *'read_failed'*) bad "$id" "{\\\"rolled_back\\\":true}"; continue;;
+    esac
+    case "$line" in *'"dry_run":true'*) ;; *) bump; : > "$S/dirty";; esac; ok "$id" "{}";;
     batch) bump; : > "$S/dirty"; bad "$id" "step 2 failed";;
     execute) case "$cmd" in
         document.revision) n=0; [ -f "$S/rev" ] && n=$(wc -l < "$S/rev" | tr -d ' '); d=0; [ -f "$S/dirty" ] && d=$(wc -c < "$S/dirty" | tr -d ' ')
@@ -131,6 +136,22 @@ async fn an_edit_is_checkpointed_saved_and_digested() {
     let (ok, v) = r.s.checkpoint(&r.seam, &json!({"action":"restore"}), &|_| Box::pin(async { Ok(()) })).await; assert!(ok, "{v}");
     assert_eq!(std::fs::read_to_string(&f).unwrap(), "v0"); assert_eq!(v["kept"]["note"], "before restoring checkpoint 1");
     assert!(r.log().lines().last().unwrap().starts_with("call measure") && r.log().matches(&format!("call open  {f}")).count() == 2, "{}", r.log());
+}
+
+#[tokio::test]
+async fn read_failure_keeps_the_error_and_only_saves_explicitly_retained_edits() {
+    let r = rig();
+    let file = r.opened().await;
+    let (ok, v) = r.call("run_script", json!({"source":"read_failed"})).await;
+    assert!(!ok && bp(&v).get("saved").is_none(), "{v}");
+    assert_eq!(bp(&v)["checkpoint"]["of"], file);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "v0");
+    let (ok, v) = r.call("run_script", json!({"source":"read_failed","rollback_on_read_error":false})).await;
+    assert!(!ok, "{v}");
+    assert_eq!(bp(&v)["saved"], file, "{v}");
+    assert_eq!(r.s.checkpoints().len(), 1, "the pre-edit bytes were unchanged");
+    assert_eq!(bp(&v)["design"]["unsaved"], false);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "saved 1");
 }
 
 #[tokio::test]
@@ -607,4 +628,19 @@ async fn a_program_that_does_not_end_by_itself_is_killed() {
     let r = rig(); std::fs::write(r.state.join("stay"), "").unwrap();
     let c = client::Client::start(&client::Spawn { program: (r.seam.cli)().unwrap(), mode: client::Mode::Headless, allow: vec![], env: vec![] }, Duration::from_secs(10)).await.unwrap();
     let t = Instant::now(); c.close(Duration::from_millis(300)).await; assert!(t.elapsed() < Duration::from_secs(5)); assert!(!c.alive() && r.log().ends_with("ended\n"));
+}
+
+#[test]
+fn code_mode_distinguishes_no_edits_from_refused_rollback() {
+    let reply = |result: Value| json!({"$content":[{"text":result.to_string()}]});
+    let mut result = json!({"commands":0,"reads":1,"dry_run":true,"rolled_back":false,"value":42,"output":"before"});
+    let read = super::script_result(true, &reply(result.clone()));
+    assert_eq!(read["success"], true);
+    assert_eq!(read["output"], "before\n42");
+    result["commands"] = json!(1);
+    result["rollback_refused"] = json!("another edit");
+    let failed = super::script_result(false, &reply(result));
+    assert_eq!(failed["success"], false);
+    let text = failed["output"].as_str().unwrap();
+    assert!(text.contains("before") && text.contains("another edit"));
 }

@@ -131,6 +131,12 @@ One pass runs at a time. Each pass does this:
    registered. An older receiver's rejection of usage then never costs the
    install, update and activity events.
 
+The worker serializes senders per home and saves a second private copy in
+`state.backup.json` before sending. Missing or corrupt primary state recovers
+from that copy. Read errors and failed writes defer sending. If neither copy
+is valid and either exists, Reset id clears them. Old counters without an
+install id are discarded.
+
 **Outbox.** `<home>/telemetry/state.json` is in a 0700 directory with mode
 0600, and is written by atomic rename. It holds the id, the queue and the
 retry time, and survives restarts, so offline events are sent when the network
@@ -156,7 +162,7 @@ timeout and a 16 KiB response limit. A hub on a copy of a log
 
 Release builds talk only to `https://backplaneworks.com/api/v1/events`. The
 release workflow (`.github/workflows/release.yml`, build step) compiles the
-endpoint and the key in, on tag pushes only, using `option_env!`:
+endpoint and the key in, on tag pushes and nightlies, using `option_env!`:
 
 | Compile-time variable | Source |
 | --- | --- |
@@ -164,13 +170,21 @@ endpoint and the key in, on tag pushes only, using `option_env!`:
 | `BACKPLANE_TELEMETRY_KID` | Actions secret `BACKPLANE_TELEMETRY_KID` (`rel-…`) |
 | `BACKPLANE_TELEMETRY_KEY` | Actions secret `BACKPLANE_TELEMETRY_KEY` (64 lowercase hex) |
 
-A missing secret builds a hub that sends nothing, with a warning. A malformed
-one fails the build without printing the value. Dry runs (workflow_dispatch)
-and every developer build bake nothing, so they can never send, whatever their
-environment says. The hub also checks the configuration at start (the
-canonical endpoint, a `rel-` key id, 64 hex digits); anything else closes the
-gate. The channel comes from the package version: `-nightly.` means
-`nightly`, otherwise `release`.
+Missing or malformed credentials fail every stable, prerelease and nightly
+build. This includes manually started nightlies and Linux-only nightlies.
+Each target runs its packaged hub to check the compiled configuration and
+version channel, then sends a signed install to a loopback receiver with
+disposable credentials. The publish job independently checks the compiled
+marker in every native archive and verifies the copies inside the legacy
+bundles against the signed manifest. A missing target or marker stops
+publication. See [the release playbook](release-playbook.md).
+
+Only a direct dry run of `release.yml` (`workflow_dispatch` without
+`inputs.nightly`) skips these checks. The build clears inherited telemetry
+variables and never publishes. Local builds without compiled credentials
+cannot send production events. The hub checks the canonical endpoint, a
+`rel-` key id and 64 lowercase hex digits at startup. A version containing
+`-nightly.` sends on the `nightly` channel. Other versions use `release`.
 
 Normal runtime environment variables cannot replace the baked values or
 redirect traffic. Only `BACKPLANE_TELEMETRY_TEST=1` accepts
@@ -238,7 +252,7 @@ starts from zero.
 
 The counters are kept for seven UTC days, today included, in
 `<home>/telemetry/counts.json`. That file is private, written atomically on
-each pass, and scoped to the id's reset marker. A crash between passes loses
+each pass, and scoped to both the install id and reset marker. A crash between passes loses
 at most that minute's counts, an undercount.
 
 Each counter is cumulative **per install id and UTC day**. The receiver

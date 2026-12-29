@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 pub const FLAG: &str = "--prefold";
 pub const DIR: &str = "ckpt-spare";
-const USAGE: &str = "usage: backplane-hub --prefold --home DIR [--check] [--seconds N] [--memory MB]\n";
+const USAGE: &str = "usage: backplane-hub --prefold --home DIR [--check] [--seconds N] [--memory MB] [--parent PID]\n";
 /// Not now: no room, no time, another one runs, the log is being archived. What was saved until then stays and counts.
 const EXIT_NOT_NOW: i32 = 75;
 /// `--check`: a file a start took is not what the log says.
@@ -20,7 +20,8 @@ const EXIT_WRONG: i32 = 3;
 
 type Step = Box<dyn FnMut(&Store) -> Result<()>>;
 struct Fold { file: &'static str, stamp: u64, start: fn() -> Step }
-/// The folds a start waits for, the ones it waits for longest first. The others (`wakes`, `feed`, `peers`, `asks`, `term_tasks`) hardly ever change and cost little.
+/// The folds a start waits for, the ones it waits for longest first. The others are left to the start. `feed` changes as
+/// often as these (7 of 10 releases), but it, `peers` and `term_tasks` fold beside a hub that serves already, and `asks` on first use: no start waits for them.
 /// A step brings the file up to the end of the store it is given (`Store::end_at`) and saves it.
 const FOLDS: &[Fold] = &[
     Fold { file: "agents.json", stamp: stamps::AGENTS, start: || {
@@ -48,6 +49,10 @@ const FOLDS: &[Fold] = &[
     Fold { file: "commands.json", stamp: stamps::COMMANDS, start: || {
         let mut f: Option<crate::commands::fold::Fold> = None;
         Box::new(move |s| { let f = f.get_or_insert_with(|| crate::commands::fold::Fold::load(s)); f.sync(s)?; ckpt::saved("commands", 0); f.save(s); Ok(()) })
+    } },
+    Fold { file: "wakes.json", stamp: stamps::WAKES, start: || {
+        let mut b: Option<crate::agents::wake::Book> = None;
+        Box::new(move |s| { let b = b.get_or_insert_with(|| crate::agents::wake::Book::load(s).unwrap_or_default()); b.sync_to(s, s.len())?; ckpt::saved("wakes", 0); b.save(s); Ok(()) })
     } },
 ];
 /// The model's and the state's own code saves a first fold only past 20,000 lines. A log shorter than this is folded at the start as ever: it takes no time.
@@ -119,7 +124,7 @@ pub fn check_taken(home: &Path) {
 }
 
 /// What a run may use. Each is looked at all the time, and past any of them the process ends at once: every file is written beside and renamed, so an end is safe anywhere.
-struct Limits { until: Instant, memory_mb: u64 }
+struct Limits { until: Instant, memory_mb: u64, parent: Option<u32> }
 /// Left free on the machine and on the disk, whatever happens.
 const FREE_MEMORY_MB: u64 = 1024;
 const FREE_DISK: u64 = 1 << 30;
@@ -142,6 +147,8 @@ fn unknown_memory(own: Option<u64>, free: Option<u64>, limit: u64) -> Vec<String
 fn shown_mb() -> String { mem::own_mb().map_or_else(|| "memory not known".into(), |m| format!("{m} MB")) }
 fn over(l: &Limits, spare: &Path, lock: &str) -> Option<String> {
     if Instant::now() >= l.until { return Some("out of time".into()) }
+    #[cfg(unix)] if l.parent.is_some_and(|p| std::os::unix::process::parent_id() != p) { return Some("the hub that started it has ended".into()) }
+    #[cfg(not(unix))] let _ = l.parent; // its Job Object ends it
     if let Some(why) = over_memory(mem::own_mb(), mem::free_mb(), l.memory_mb) { return Some(why) }
     if crate::files::kicad::install::free_bytes(spare).is_some_and(|b| b < FREE_DISK) { return Some("the disk is nearly full".into()) }
     if std::fs::read_to_string(spare.join("lock")).ok().as_deref() != Some(lock) { return Some("this build's hub has started".into()) }
@@ -150,7 +157,7 @@ fn over(l: &Limits, spare: &Path, lock: &str) -> Option<String> {
 
 /// The processor and the disk only when nobody else wants them, and the first to go when memory runs out.
 fn yield_to_all() {
-    #[cfg(unix)] crate::plat::proc::lower_priority_now();
+    crate::plat::proc::lower_priority_now();
     #[cfg(target_os = "linux")] unsafe {
         let p = libc::sched_param { sched_priority: 0 };
         libc::sched_setscheduler(0, libc::SCHED_IDLE, &p);
@@ -160,7 +167,7 @@ fn yield_to_all() {
 }
 
 pub fn main(a: &[String]) -> i32 {
-    let (mut home, mut seconds, mut memory_mb, mut check) = (None, 1800u64, 2048u64, false);
+    let (mut home, mut seconds, mut memory_mb, mut check) = (None, 1800u64, 2048u64, false); let mut parent = None;
     let mut it = a.iter();
     while let Some(k) = it.next() {
         if k == "--check" { check = true; continue }
@@ -169,11 +176,13 @@ pub fn main(a: &[String]) -> i32 {
             ("--home", Some(v)) => home = Some(PathBuf::from(v)),
             ("--seconds", Some(v)) if v.parse::<u64>().is_ok() => seconds = v.parse().unwrap_or(seconds),
             ("--memory", Some(v)) if v.parse::<u64>().is_ok() => memory_mb = v.parse().unwrap_or(memory_mb),
+            // it ends with this process, its parent (Windows: a Job Object sees to that)
+            ("--parent", Some(v)) if v.parse::<u32>().is_ok() => parent = v.parse().ok(),
             _ => { eprint!("{USAGE}"); return 2 }
         }
     }
     let Some(home) = home else { eprint!("{USAGE}"); return 2 };
-    match run(&home, Limits { until: Instant::now() + Duration::from_secs(seconds), memory_mb }, check) { Ok(rc) => rc, Err(e) => { eprintln!("prefold: {e:#}"); 1 } }
+    match run(&home, Limits { until: Instant::now() + Duration::from_secs(seconds), memory_mb, parent }, check) { Ok(rc) => rc, Err(e) => { eprintln!("prefold: {e:#}"); 1 } }
 }
 
 fn run(home: &Path, l: Limits, check: bool) -> Result<i32> {
@@ -268,6 +277,7 @@ fn plain(s: &Store, f: &Fold, n: usize, home: &str) -> Result<Vec<u8>> {
         "agents.json" => { let mut w = crate::agents::world::World::default(); w.home = home.into(); w.sync_to(s, n)?; serde_json::to_vec(&w)? }
         "bots.json" => { let mut w = crate::bots::world::World::default(); w.sync_to(s, n)?; serde_json::to_vec(&w)? }
         "commands.json" => { let mut w = crate::commands::fold::Fold::default(); w.sync_to(s, n)?; serde_json::to_vec(&w)? }
+        "wakes.json" => { let mut b = crate::agents::wake::Book::default(); b.sync_to(s, n)?; serde_json::to_vec(&b)? }
         "state.json" => { let mut c = crate::state::fam::policy::Core::new(); s.replay(0, n, |at, lines| for (i, l) in lines.iter().enumerate() { s.fold(at + i, l, |l| c.fold_line(l)) })?; serde_json::to_vec(&c.st)? }
         "model.bin" => { s.end_at(n); let m = crate::model::Model::build(s); s.end_at(usize::MAX); serde_json::to_vec(&m?.digest())? }
         x => return Err(anyhow!("{x}: say how it folds")),
@@ -353,6 +363,9 @@ mod tests {
                 5 => format!(r#"{{"$":"RoomPostDeleted","room":"r{}","id":"rp{}","at":{i}}}"#, i % 3, i.saturating_sub(34)),
                 6 => format!(r#"{{"$":"AskOpened","id":"a{i}","thread":"t{th}","kind":"approval","tool":"Bash","detail":"ls","options":"","at":{i}}}"#),
                 7 if i % 5 == 0 => "not json".into(),
+                7 if i % 5 == 1 => format!(r#"{{"$":"WakeSet","id":"w{}","by":"t{th}","kind":"thread","target":"t{}","events":["end"],"once":false,"note":"n{i}","at":{i}}}"#, i % 9, i % 7),
+                7 if i % 5 == 2 && i % 4 == 0 => format!(r#"{{"$":"WakeDropped","id":"w{}"}}"#, i % 9),
+                7 if i % 5 == 2 => format!(r#"{{"$":"SettingSet","key":"wake.seen.w{}.end","value":"t{}:{}:1","at":{i}}}"#, i % 9, i % 7, i - 5),
                 7 => format!(r#"{{"$":"TurnQueued","thread":"t{th}","msg":"q{i}","text":"later","at":{i}}}"#),
                 _ => format!(r#"{{"$":"MessagePosted","thread":"t{th}","msg":"m{i}","role":"{}","text":"words {i}","at":{i}}}"#, if i % 2 == 0 { "user" } else { "assistant" }),
             });
@@ -438,7 +451,7 @@ mod tests {
     }
     #[test] fn a_run_past_a_memory_limit_ends_and_a_missing_reading_is_said() {
         let d = crate::plat::tmp::dir("prefold-memory"); std::fs::write(d.join("lock"), "me").unwrap();
-        let l = |memory_mb| Limits { until: Instant::now() + Duration::from_secs(60), memory_mb };
+        let l = |memory_mb| Limits { until: Instant::now() + Duration::from_secs(60), memory_mb, parent: None };
         // this process's real reading, on every system the tests run on
         let _held = std::hint::black_box(vec![1u8; 32 << 20]);
         assert_eq!(over(&l(1), &d, "me").as_deref(), Some("it needs more than 1 MB"));

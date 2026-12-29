@@ -15,10 +15,12 @@ const TIMEOUT: Duration = Duration::from_secs(15);
 const SLOW: Duration = Duration::from_secs(45);
 
 /// What a program said: its exit, its stdout and stderr; None when it could not start or ran out of time.
+/// On Windows, agent CLI shims (`.cmd` or npm's extensionless `#!/bin/sh` beside `.cmd`) are unwrapped directly to their target executable or `node.exe <script>`.
 async fn run_with_path(kind: Kind, cmd: &Path, args: &[&str], path: Option<&std::ffi::OsStr>, limit: Duration) -> Option<(i32, String, String)> {
-    let mut c = proc::tokio_cmd(kind, cmd);
+    let (prog, pre) = if matches!(kind, Kind::Agent) { super::accounts_io::unshim_cmd_with(cmd, path) } else { (cmd.to_path_buf(), vec![]) };
+    let mut c = proc::tokio_cmd(kind, &prog);
     if let Some(p) = path { c.env("PATH", p); }
-    c.args(args);
+    c.args(&pre).args(args);
     output_of(c, limit).await
 }
 async fn run(kind: Kind, cmd: &Path, args: &[&str], limit: Duration) -> Option<(i32, String, String)> {
@@ -88,10 +90,11 @@ fn codex_account_signed(a: &Value) -> Option<&'static str> {
 /// from `account/read` keeps the first result.
 pub async fn probe_codex_signed(cmd: &Path, path: Option<&std::ffi::OsStr>, limit: Duration) -> &'static str {
     let deadline = tokio::time::Instant::now() + limit;
-    let mut c = proc::tokio_cmd(Kind::Agent, cmd);
+    let (prog, pre) = super::accounts_io::unshim_cmd_with(cmd, path);
+    let mut c = proc::tokio_cmd(Kind::Agent, &prog);
     if let Some(p) = path { c.env("PATH", p); }
     for k in super::accounts_io::STORE_ENV { c.env_remove(k); }
-    c.args(["login", "status"]);
+    c.args(&pre).args(["login", "status"]);
     let said = output_of(c, limit).await
         .map_or("unknown", |r| codex_signed(r.0, &r.1, &r.2));
     if said == "yes" { return said }
@@ -114,7 +117,8 @@ pub fn agy_models_signed(code: i32, out: &str, err: &str) -> &'static str {
     else { "unknown" }
 }
 fn agy_probe_cmd(cmd: &Path, path: Option<&std::ffi::OsStr>, home: &Path, args: &[&str]) -> tokio::process::Command {
-    let mut c = proc::tokio_cmd(Kind::Agent, cmd);
+    let (prog, pre) = super::accounts_io::unshim_cmd_with(cmd, path);
+    let mut c = proc::tokio_cmd(Kind::Agent, &prog);
     if let Some(p) = path { c.env("PATH", p); }
     c.env("AGY_CLI_DISABLE_AUTO_UPDATE", "1");
     for k in crate::agents::providers::agy_cli::storage_unset_here(home) {
@@ -123,7 +127,7 @@ fn agy_probe_cmd(cmd: &Path, path: Option<&std::ffi::OsStr>, home: &Path, args: 
     if crate::agents::providers::agy_cli::storage_need_ssh_here(home) {
         c.env("SSH_CONNECTION", "backplane");
     }
-    c.args(args);
+    c.args(&pre).args(args);
     c
 }
 /// Run read-only `agy usage` (falling back to `agy models` for 1.5.10–1.5.21 or non-quota plans) within a single shared
@@ -150,9 +154,11 @@ fn first_of(typed: &str, setting: &str, env: &str, names: &[&str], places: Vec<P
 async fn kicad(hub: &Arc<Hub>, typed: &str) -> Value {
     let set = hub.setting("kicad.path").await.unwrap_or_default();
     let pf = crate::present::onboard::platform(&hub.cfg.os);
-    let mut places: Vec<PathBuf> = pf.kicad_places.iter().map(PathBuf::from).collect();
+    let system = std::env::var("BACKPLANE_KICAD_NO_SYSTEM").map_or(true, |v| v != "1");
+    let mut places: Vec<PathBuf> = if system { pf.kicad_places.iter().map(PathBuf::from).collect() } else { vec![] };
     let managed = crate::files::kicad::ipc::runtime(hub).await.cli; if !managed.is_empty() { places.insert(0, managed.into()); }
-    let Some(cli) = first_of(typed, &set, "BACKPLANE_KICAD_CLI", pf.kicad_names, places) else { return json!({"path": "", "runs": false}) };
+    let names: &[&str] = if system { pf.kicad_names } else { &[] };
+    let Some(cli) = first_of(typed, &set, "BACKPLANE_KICAD_CLI", names, places) else { return json!({"path": "", "runs": false}) };
     kicad_version(&cli, TIMEOUT).await
 }
 /// The KiCad at `cli` asked its version, via the shared single-flight probe cache (`ipc::cli_version_cached_path`) with pre-seeded
@@ -243,9 +249,10 @@ async fn agents(cli: &crate::agents::proc::Cli) -> Value {
             }
         };
         let (v_res, (signed, who)) = tokio::join!(v_fut, s_fut);
+        let runs = v_res.as_ref().is_some_and(|r| r.0 == 0);
         let version = v_res.filter(|r| r.0 == 0).map_or(String::new(), |r| version_of(&r.1));
         let support = super::agent_versions::verdict(super::agent_versions::agent(a.id), &version); // the same verdict the picker reads
-        (a.id, json!({"path": path, "version": version, "signed": signed, "who": who, "support": support}))
+        (a.id, json!({"path": path, "version": version, "runs": runs, "signed": signed, "who": who, "support": support}))
     })).await;
     let mut m = serde_json::Map::new();
     for (id, val) in rows { m.insert(id.into(), val); }
@@ -300,13 +307,24 @@ pub(crate) fn resolve_git_check(
     }
 }
 
+/// Package-manager lookup for `gitFix`: checks PATH and, on macOS (where Finder launches omit Homebrew from PATH), `brew_bins` (`/opt/homebrew/bin/brew`, `/usr/local/bin/brew`) just like `GIT_MAC_SH`.
+fn has_pkg_tool_in(os: &str, winget: bool, path: Option<&std::ffi::OsStr>, brew_bins: &[&Path], tool: &str) -> bool {
+    if tool == "winget" && winget { return true }
+    if path.is_some_and(|p| std::env::split_paths(p).any(|d| d.join(tool).is_file())) { return true }
+    matches!(os, "darwin" | "macos") && tool == "brew" && brew_bins.iter().any(|p| p.is_file())
+}
+fn has_pkg_tool(os: &str, winget: bool, path: Option<&std::ffi::OsStr>, tool: &str) -> bool {
+    has_pkg_tool_in(os, winget, path, &[Path::new("/opt/homebrew/bin/brew"), Path::new("/usr/local/bin/brew")], tool)
+}
+
 fn build_checks(hub: &Arc<Hub>, info: &Value, a: &Value, k: &Value, f: &Value, winget: bool, node: bool, git_probe: &crate::files::git::GitProbe, prior_git_v: Option<&str>) -> Value {
     let (git, git_v, git_old, git_err) = resolve_git_check(git_probe, prior_git_v);
     let devices = crate::net::start::routes().map_or(0, |r| r.reg.list()["devices"].as_array().map_or(0, |d| d.iter().filter(|x| x["revoked"] != true && x["revoked"] != "true").count()));
     let exe = std::env::current_exe().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
     let on_path = on_path(crate::present::onboard::platform(&hub.cfg.os).launcher).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    let path_env = std::env::var_os("PATH");
     json!({"exe": exe, "onPath": on_path, "agents": a, "accounts": accounts(info), "kicad": k, "freecad": f, "devices": devices, "tailscale": info["tailscale"], "winget": winget, "node": node, "git": git, "gitVersion": git_v, "gitOld": git_old, "gitError": git_err,
-        "gitFix": if git || !git_err.is_empty() { String::new() } else { crate::present::onboard::git_fix(&hub.cfg.os, |p| p == "winget" && winget || std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).any(|d| d.join(p).is_file())) }})
+        "gitFix": if git || !git_err.is_empty() { String::new() } else { crate::present::onboard::git_fix(&hub.cfg.os, |p| has_pkg_tool(&hub.cfg.os, winget, path_env.as_deref(), p)) }})
 }
 
 async fn commit_checks(hub: &Arc<Hub>, checks: &Value) {
@@ -335,6 +353,13 @@ fn save_freecad_command(hub: &Arc<Hub>, typed_f: &str, f: &Value) {
 
 pub struct OnboardRpc;
 impl OnboardRpc {
+    async fn publish_hardware(hub: &Arc<Hub>) {
+        let configured = hub.setting("tscircuit.path").await.unwrap_or_default();
+        let home = hub.cfg.home.clone();
+        if let Ok(hw) = tokio::task::spawn_blocking(move || super::hardware_snapshot(&home, &configured)).await {
+            hub.set_info("onboard.hardware", &hw).await;
+        }
+    }
     async fn check(hub: &Arc<Hub>, p: &Value) {
         let g = |k: &str| p.get(k).and_then(Value::as_str).unwrap_or("").to_string();
         let info = hub.info_now();
@@ -343,11 +368,12 @@ impl OnboardRpc {
         let (typed_k, typed_f) = (g("kicad"), g("freecad"));
         let (fc_hub, fc_typed) = (hub.clone(), typed_f.clone());
         let mut fc_task = tokio::spawn(async move { freecad(&fc_hub, &fc_typed).await });
-        let (a, k, (winget, node, git_probe), _) = tokio::join!(
+        let (a, k, (winget, node, git_probe), _, _) = tokio::join!(
             agents(&cli),
             kicad(hub, &typed_k),
             Self::have(&hub.cfg.os, child_path.as_deref()),
             crate::solidcraft::runtime::publish(hub),
+            Self::publish_hardware(hub),
         );
         let prior_checks = hub.setting("onboard.checks").await
             .and_then(|t| serde_json::from_str::<Value>(&t).ok());
@@ -532,9 +558,24 @@ impl OnboardRpc {
             if let Ok(r) = serde_json::from_str::<Value>(cmd["text"].as_str().unwrap_or("")) {
                 if let Some(h) = r["m"].as_str().and_then(|m| hub.rpc_for(m)) {
                     let m = r["m"].as_str().unwrap_or("");
-                    let replies = h.call(hub, who, &r["id"], m, &r["p"]).await;
+                    // in a task of its own: a project whose first thread starts with a prompt goes through three commands, too deep for the
+                    // stack of the one that is already running this (and a page closed meanwhile does not cut it short)
+                    let (hub2, who2, r2) = (hub.clone(), Caller { gen: who.gen.clone(), client: who.client }, r.clone());
+                    let replies = tokio::spawn(async move { h.call(&hub2, &who2, &r2["id"], r2["m"].as_str().unwrap_or(""), &r2["p"]).await }).await
+                        .unwrap_or_else(|e| vec![json!({"ok": false, "error": format!("The hub could not do it: {e}")})]);
                     if let Some(rep) = replies.into_iter().next() {
-                        if matches!(m, "project.new" | "project.start" | "thread.create") {
+                        if m == "project.new" && rep["ok"] == false {
+                            let err = rep["error"].as_str()
+                                .or_else(|| rep["result"]["error"].as_str())
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("Could not create project.");
+                            if let Some(dm) = drafts.as_object_mut() {
+                                dm.insert("@ob.project.err".into(), json!(err));
+                            }
+                        } else if matches!(m, "project.new" | "project.start" | "thread.create") {
+                            if m == "project.new" {
+                                if let Some(dm) = drafts.as_object_mut() { dm.remove("@ob.project.err"); }
+                            }
                             if let Some(th) = rep["thread"].as_str().or_else(|| rep["result"]["thread"].as_str()).filter(|s| !s.is_empty()) {
                                 made_thread = th.to_string();
                             }
@@ -739,5 +780,68 @@ echo 10.99.0
         assert!(gone, "the hung probe (pid {pid}) is killed");
         assert_eq!(tree(&home), before, "no half-saved settings in the person's home");
         assert!(!Path::new(f[1]).exists(), "the probe's folder, with its temp, is removed");
+    }
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn npm_shim_agent_probe_runs_without_git_bash() {
+        let d = crate::plat::tmp::dir("onboard-npm-shim");
+        let pkg = d.join("node_modules").join("fake-claude");
+        std::fs::create_dir_all(&pkg).unwrap();
+        // Direct .exe npm shim (no node required): extensionless #!/bin/sh beside .cmd unwraps directly to the target .exe.
+        let dummy_exe = pkg.join("fake.exe");
+        std::fs::write(&dummy_exe, b"MZ").unwrap();
+        let extless_exe = d.join("fake-exe-cli");
+        std::fs::write(&extless_exe, "#!/bin/sh\nexit 99\n").unwrap();
+        std::fs::write(
+            d.join("fake-exe-cli.cmd"),
+            "@echo off\r\n\"%dp0%\\node_modules\\fake-claude\\fake.exe\" %*\r\n",
+        )
+        .unwrap();
+        let (unwrapped, pre) = crate::settings::accounts_io::unshim_cmd_with(&extless_exe, None);
+        assert_eq!(unwrapped, dummy_exe);
+        assert!(pre.is_empty());
+
+        let Some(node) = crate::agents::proc::find_in(crate::agents::proc::search_dirs(), "node", true) else {
+            return;
+        };
+        std::fs::write(
+            pkg.join("cli.js"),
+            "const a = process.argv.slice(2).join(' '); if (a === '--version') console.log('2.1.300 (Claude Code)'); else if (a === 'auth status') console.log(JSON.stringify({loggedIn:true,email:'win@example.com'}));\n",
+        )
+        .unwrap();
+        // npm writes an extensionless #!/bin/sh shim beside the .cmd shim; onboarding probes must unwrap via .cmd -> node.exe without invoking sh.exe.
+        let extless = d.join("claude");
+        std::fs::write(&extless, "#!/bin/sh\nexit 99\n").unwrap();
+        std::fs::write(
+            d.join("claude.cmd"),
+            "@echo off\r\n\"%_prog%\" \"%dp0%\\node_modules\\fake-claude\\cli.js\" %*\r\n",
+        )
+        .unwrap();
+        let node_dir = node.parent().unwrap();
+        let (code, out, err) = run_with_path(Kind::Agent, &extless, &["--version"], Some(node_dir.as_os_str()), TIMEOUT)
+            .await
+            .expect("unshimmed --version should run");
+        assert_eq!(code, 0, "stderr={err}");
+        assert_eq!(version_of(&out), "2.1.300");
+        let (code2, out2, err2) = run_with_path(Kind::Agent, &extless, &["auth", "status"], Some(node_dir.as_os_str()), TIMEOUT)
+            .await
+            .expect("unshimmed auth status should run");
+        assert_eq!(code2, 0, "stderr={err2}");
+        assert_eq!(claude_signed(code2, &out2), ("yes", "win@example.com".to_string()));
+    }
+    #[test] fn has_pkg_tool_finds_winget_path_and_homebrew_on_macos() {
+        let t = crate::plat::tmp::dir("onboard-pkg-tool");
+        std::fs::write(t.join("apt-get"), "").unwrap();
+        let brew = t.join("brew");
+        let missing = t.join("missing-brew");
+        let p = std::ffi::OsString::from(t.as_os_str());
+        assert!(has_pkg_tool_in("windows", true, None, &[], "winget"));
+        assert!(!has_pkg_tool_in("windows", false, None, &[], "winget"));
+        assert!(has_pkg_tool_in("linux", false, Some(&p), &[], "apt-get"));
+        assert!(!has_pkg_tool_in("linux", false, Some(&p), &[brew.as_path()], "brew"));
+        assert!(!has_pkg_tool_in("darwin", false, None, &[missing.as_path()], "brew"));
+        std::fs::write(&brew, "").unwrap();
+        assert!(has_pkg_tool_in("darwin", false, None, &[missing.as_path(), brew.as_path()], "brew"));
+        assert!(!has_pkg_tool_in("linux", false, None, &[brew.as_path()], "brew"));
     }
 }

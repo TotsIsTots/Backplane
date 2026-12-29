@@ -525,8 +525,15 @@ pub async fn call(port: u16, token: &str, method: &str, params: Value, limit: Du
 }
 /// An engine command in the live window of `root`.
 pub async fn command(root: &str, cmd: &str, params: Value, limit: Duration) -> Result<Value, String> {
+    command_on(root, cmd, params, None, limit).await
+}
+
+/// The target belongs to engine.execute, outside the command's own parameters. In
+/// 0.77 a discard with multiple tabs open must identify the design losing its edits.
+async fn command_on(root: &str, cmd: &str, params: Value, document: Option<&str>, limit: Duration) -> Result<Value, String> {
     let c = control(root).ok_or("SolidCraft is not open for this project")?;
-    let (m, p) = execute(cmd, params);
+    let (m, mut p) = execute(cmd, params);
+    if let Some(id) = document.filter(|id| !id.is_empty()) { p["document"] = json!(id); }
     call(c.port, &c.token, m, p, limit).await
 }
 
@@ -753,7 +760,7 @@ async fn ensure_active_doc_info_excluding(
     let Ok(list) = command(root, "document.list", json!({}), Duration::from_secs(5)).await else { return Ok(None) };
     let start_page = list.get("start_page").and_then(Value::as_bool).unwrap_or(false);
     let Some(docs) = list.get("documents").and_then(Value::as_array) else { return Ok(None) };
-    let stem = Path::new(file).file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    let stem = super::catalog::stem(file);
     let not_excluded = |d: &&Value| {
         d.get("document_id")
             .and_then(Value::as_str)
@@ -770,7 +777,7 @@ async fn ensure_active_doc_info_excluding(
         let unbacked_stem = |d: &&Value| {
             not_excluded(d)
                 && is_explicitly_unbacked(d)
-                && d.get("name").and_then(Value::as_str).is_some_and(|n| n.eq_ignore_ascii_case(stem))
+                && d.get("name").and_then(Value::as_str).is_some_and(|n| n.eq_ignore_ascii_case(&stem))
         };
         docs.iter().rev().find(|d| unbacked_stem(d) && d.get("active").and_then(Value::as_bool).unwrap_or(false))
             .or_else(|| docs.iter().rev().find(unbacked_stem))
@@ -842,7 +849,7 @@ async fn find_live_tab(
         .get("documents")
         .and_then(Value::as_array)
         .ok_or_else(|| "SolidCraft document.list reply did not contain a documents array".to_string())?;
-    let stem = Path::new(file).file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    let stem = super::catalog::stem(file);
     let doc = docs
         .iter()
         .rev()
@@ -864,7 +871,7 @@ async fn find_live_tab(
             docs.iter().rev().find(|d| {
                 d.get("active").and_then(Value::as_bool).unwrap_or(false)
                     && d.get("path").and_then(Value::as_str).is_none_or(str::is_empty)
-                    && d.get("name").and_then(Value::as_str).is_some_and(|n| n.eq_ignore_ascii_case(stem))
+                    && d.get("name").and_then(Value::as_str).is_some_and(|n| n.eq_ignore_ascii_case(&stem))
             })
         });
     let Some(doc) = doc else {
@@ -994,7 +1001,7 @@ async fn open_in_mode(
                         command(root, "document.activate", json!({"document_id": tab.doc_id}), Duration::from_secs(5)).await?;
                     }
                     let saved_cam = capture_camera(root).await;
-                    // Revalidate tab identity, active focus, and clean state immediately before untargeted `file.revert_saved`
+                    // Revalidate tab identity, active focus, and clean state immediately before `file.revert_saved`
                     // so a user edit or tab switch during camera capture is never silently reverted.
                     let live = find_live_tab(root, file, (!tab.doc_id.is_empty()).then_some(tab.doc_id.as_str()), true)
                         .await?
@@ -1008,7 +1015,9 @@ async fn open_in_mode(
                     if !live.active {
                         return Err(format!("SolidCraft switched away from {file} before reload"));
                     }
-                    let rev_res = command(root, "file.revert_saved", json!({}), Duration::from_secs(120))
+                    // Keep automatic reload untargeted so the engine also refuses a
+                    // last-moment edit in a multi-tab window. Only explicit discard opts in.
+                    let rev_res = command_on(root, "file.revert_saved", json!({}), discard_dirty.then_some(live.doc_id.as_str()), Duration::from_secs(120))
                         .await
                         .map_err(|why| format!("SolidCraft could not reload {file}: {why}"))?;
                     let doc_id = ensure_active_doc(root, &rev_res, file).await?;
@@ -1096,7 +1105,7 @@ async fn open_in_mode(
                             if let Some(ref nid) = new_doc_id {
                                 close_params["then_activate"] = json!(nid);
                             }
-                            if command(root, "document.close", close_params, Duration::from_secs(10)).await.is_ok() {
+                            if command_on(root, "document.close", close_params, Some(&tab.doc_id), Duration::from_secs(10)).await.is_ok() {
                                 old_closed = true;
                             }
                         }
@@ -1275,7 +1284,7 @@ async fn evict_tabs(root: &str, keep: usize, shown: &str, shown_doc: Option<&str
             switched = true;
             json!({"document_id": id})
         };
-        if command(root, "document.close", close_params, Duration::from_secs(10)).await.is_ok() {
+        if command_on(root, "document.close", close_params, Some(id), Duration::from_secs(10)).await.is_ok() {
             with(root, |s| forget_tab(s, &key));
             eprintln!("solidcraft: {root}: closed {} (window keeps {})", if key.is_empty() { "a blank design" } else { key.as_str() }, keep + 1);
         }
@@ -1693,7 +1702,7 @@ pub async fn unsaved_docs_checked(root: &str) -> Result<Vec<String>, String> {
                                 t.doc_id.is_empty()
                                     && t.is_import
                                     && !t.file.is_empty()
-                                    && Path::new(&t.file).file_stem().and_then(|s| s.to_str()) == Some(name)
+                                    && super::catalog::stem(&t.file) == name
                             }).map(|t| t.file.as_str())
                         }).flatten()
                     });
@@ -1829,14 +1838,28 @@ pub async fn reload_file_discard(hub: &Arc<Hub>, root: &str, file: &str) -> Resu
     open_in_mode(hub, root, file, true, true).await
 }
 
-/// Close the program of `root`: a design is saved first (its edits are the person's and the agent's work), then it is asked to end,
-/// and stopped for good if it has not within five seconds.
-pub async fn close(hub: &Arc<Hub>, root: &str, save: bool) {
+// file.save rewrites even an untouched older design in the current format.
+// It targets the active tab, which can differ from the last file opened by the hub.
+fn active_design_needs_save(list: &Value) -> Result<bool, String> {
+    let docs = list["documents"].as_array().ok_or("SolidCraft did not report its open documents")?;
+    if docs.is_empty() { return Ok(false) }
+    let active = single_active_doc(docs)?;
+    if !active["path"].as_str().is_some_and(super::is_design) { return Ok(false) }
+    active["dirty"].as_bool().ok_or_else(|| "SolidCraft did not report unsaved changes".into())
+}
+
+/// Keep the program open if checking for edits or saving fails. Otherwise give it five seconds to exit.
+pub async fn close(hub: &Arc<Hub>, root: &str, save: bool) -> Result<(), String> {
     coedit_gate(root).resolve(CoeditDecision::Keep);
+    let locks = root_locks(root);
+    let _docs = locks.docs.lock().await;
     let s = snapshot(root);
-    if !s.is_live() { return }
-    if save && s.state == "ready" && super::is_design(&s.file) {
-        let _ = command(root, "file.save", json!({}), Duration::from_secs(20)).await;
+    if !s.is_live() { return Ok(()) }
+    if save && s.state == "ready" {
+        let list = command(root, "document.list", json!({}), Duration::from_secs(5)).await?;
+        if active_design_needs_save(&list)? {
+            command(root, "file.save", json!({}), Duration::from_secs(20)).await?;
+        }
     }
     if let Some(ref rem) = s.remote {
         if let Some((link, proj_id)) = rem.split_once('~') {
@@ -1851,6 +1874,7 @@ pub async fn close(hub: &Arc<Hub>, root: &str, save: bool) {
         if with(&root, |x| x.gen == s.gen && x.pid == s.pid && x.is_live()) { crate::plat::proc::kill_group(s.pid, 9); }
         let _ = &hub;
     });
+    Ok(())
 }
 /// Every program ended, at hub shutdown (no save: the hub is going; SolidCraft keeps its own recovery files).
 pub fn shutdown_all() {
@@ -2131,7 +2155,9 @@ impl RpcHandler for EmbedRpc {
                     ok_reply(id, publish(hub, &root).await)
                 }
                 "editor.solidcraft.close" => {
-                    close(hub, &root, p["save"].as_bool().unwrap_or(true)).await;
+                    if let Err(why) = close(hub, &root, p["save"].as_bool().unwrap_or(true)).await {
+                        return err_reply(id, &format!("Could not close SolidCraft: {why}"));
+                    }
                     ok_reply(id, publish(hub, &root).await)
                 }
                 "editor.solidcraft.coedit_resolve" => {
@@ -2195,7 +2221,7 @@ impl RpcHandler for EmbedRpc {
                             } else {
                                 let _docs = locks.docs.lock().await;
                                 let cam = capture_camera(&root).await;
-                                let r = command(&root, "file.revert_saved", json!({}), Duration::from_secs(60)).await.map(|_| ());
+                                let r = command_on(&root, "file.revert_saved", json!({}), Some(&asked), Duration::from_secs(60)).await.map(|_| ());
                                 if r.is_ok() {
                                     if let Some(c) = cam {
                                         restore_camera(&root, c).await;
@@ -2359,7 +2385,11 @@ pub fn start(hub: &Arc<Hub>) {
             }
             let limit = parked_limit(std::env::var("BACKPLANE_SOLIDCRAFT_IDLE_S").ok().as_deref());
             let old = parked_victims(&sessions().lock().unwrap(), now_s(), limit);
-            for r in old { eprintln!("solidcraft embed: closing the program parked for {r} ({limit} s out of any pane)"); close(&hub, &r, true).await; }
+            for r in old {
+                if let Err(why) = close(&hub, &r, true).await {
+                    eprintln!("solidcraft embed: leaving the parked program open for {r}: {why}");
+                }
+            }
             let installing = runtime::running();
             if installing || was_installing {
                 let idle: Vec<String> = sessions().lock().unwrap().values().filter(|s| !s.is_live()).map(|s| s.root.clone()).collect();
@@ -2401,7 +2431,7 @@ mod tests {
     #[test] fn design_locks_of_a_program_gone_are_removed_and_no_other() {
         let d = crate::plat::tmp::dir("sc-locks"); std::fs::create_dir_all(d.join("mech/sub")).unwrap();
         let host = crate::plat::hub::hostname();
-        let lock = |p: &str, host: &str, pid: u32| std::fs::write(d.join(p), json!({"host": host, "user": "u", "app": "0.67.0", "pid": pid, "process_exe": "solidcraft"}).to_string()).unwrap();
+        let lock = |p: &str, host: &str, pid: u32| std::fs::write(d.join(p), json!({"host": host, "user": "u", "app": crate::solidcraft::runtime::VERSION, "pid": pid, "process_exe": "solidcraft"}).to_string()).unwrap();
         lock("mech/.~a.sc.lock", &host, 111); lock("mech/sub/.~b.sc.lock", &host, 111);
         lock("mech/.~live.sc.lock", &host, 222); lock("mech/.~far.sc.lock", "another-computer", 111);
         std::fs::write(d.join("mech/.~junk.sc.lock"), "not json").unwrap();
@@ -2414,7 +2444,7 @@ mod tests {
     async fn the_banner_saves_the_design_it_asked_about() {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         let base = crate::plat::tmp::short_dir("sc-save");
-        let (home, proj) = (base.join("home"), base.join("proj"));
+        let (home, proj) = (base.join("home"), base.join("PROJ~1"));
         for d in [&home, &proj] { std::fs::create_dir_all(d).unwrap(); }
         let cfg = crate::hub::Cfg { home, version: "0.14.0".into(), commit: "test".into(), listen: "127.0.0.1:0".into(), os: "linux".into(), arch: "x64".into() };
         let hub = Hub::start(cfg, Arc::new(crate::presenter::Canned { reply: json!({}) })).await.unwrap();
@@ -2438,7 +2468,7 @@ mod tests {
         let r = hub.request(&mut conn, &json!({"id": 1, "m": "editor.solidcraft.coedit_resolve", "p": {"project": root, "action": "save"}})).await.into_iter().find(|f| f["t"] == "reply").unwrap();
         assert_eq!(r["ok"], true, "{r}");
         let said = said.lock().unwrap().clone();
-        assert_eq!(said[..2], ["document.activate {\"document_id\":\"asked\"}".to_string(), format!("file.save {}", json!({"path": proj.join("mech/part-1.sc")}))], "{said:?}");
+        assert_eq!(said[..2], ["document.activate {\"document_id\":\"asked\"}".to_string(), format!("file.save {}", json!({"path": proj.join("mech").join("part-1.sc")}))], "{said:?}");
         assert_eq!(tokio::time::timeout(Duration::from_secs(5), ticket.answer()).await.unwrap(), CoeditDecision::Save);
         assert!(coedit_state_for_test(&root).is_null());
         // whoever asks after that waits for an answer of their own
@@ -2510,7 +2540,7 @@ mod tests {
             let Ok((s, _)) = l.accept().await else { return }; let (r, mut w) = s.into_split(); let mut line = String::new();
             if BufReader::new(r).read_line(&mut line).await.unwrap_or(0) == 0 { continue }
             let v: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
-            let reply = if v["token"] != token.as_str() { json!({"ok": false, "error": "unauthorized"}) } else if v["method"] == "control.capabilities" { json!({"id": 1, "ok": true, "result": {"version": "0.67.0"}}) }
+            let reply = if v["token"] != token.as_str() { json!({"ok": false, "error": "unauthorized"}) } else if v["method"] == "control.capabilities" { json!({"id": 1, "ok": true, "result": {"version": crate::solidcraft::runtime::VERSION}}) }
                 else if v["params"]["command"] == "document.list" { json!({"id": 1, "ok": true, "result": {"documents": []}}) }
                 else { opened.lock().unwrap().push(format!("{} {}", v["params"]["command"].as_str().unwrap_or(""), v["params"]["params"]["path"].as_str().unwrap_or(""))); json!({"id": 1, "ok": true, "result": {}}) };
             let _ = w.write_all(format!("{reply}\n").as_bytes()).await;
@@ -2556,6 +2586,20 @@ mod tests {
         for _ in 0..200 { if info(&hub)["state"] == "failed" { break } tokio::time::sleep(Duration::from_millis(25)).await; }
         let i = info(&hub); assert!(i["state"] == "failed" && i["reason"].as_str().unwrap().contains("code 7") && i["reason"].as_str().unwrap().contains("no GPU adapter"), "{i}");
         runtime::test_over().lock().unwrap().remove(&home);
+    }
+
+    #[test]
+    fn close_saves_only_a_dirty_active_design() {
+        let tabs = |file: Value, dirty: Value| json!({"documents": [
+            {"active": false, "path": "other.sc", "dirty": true},
+            {"active": true, "path": file, "dirty": dirty}
+        ]});
+        assert!(!active_design_needs_save(&tabs(json!("old.sc"), json!(false))).unwrap());
+        assert!(active_design_needs_save(&tabs(json!("edited.sc"), json!(true))).unwrap());
+        assert!(!active_design_needs_save(&tabs(Value::Null, json!(true))).unwrap());
+        assert!(!active_design_needs_save(&tabs(json!("import.step"), json!(true))).unwrap());
+        assert!(active_design_needs_save(&tabs(json!("old.sc"), Value::Null)).is_err());
+        assert!(active_design_needs_save(&json!({})).is_err());
     }
 
     #[test]
@@ -2718,7 +2762,9 @@ mod tests {
                             }
                             json!({"ok": true, "id": v["id"], "result": {"ok": true}})
                         }
-                        "file.revert_saved" => if fail_revert {
+                        "file.revert_saved" => if a_dirty && v["params"]["document"] != "doc-a" {
+                            json!({"ok": false, "id": v["id"], "error": "name the dirty document"})
+                        } else if fail_revert {
                             json!({"ok": false, "id": v["id"], "error": "disk read failed"})
                         } else {
                             json!({"ok": true, "id": v["id"], "result": {"document_id": "doc-a-v2", "active": true}})
@@ -2777,6 +2823,10 @@ mod tests {
             "document.list",
         ]);
 
+        // Explicit discard names the verified tab in a multi-document window.
+        *state.lock().unwrap() = (true, true, false, false, false);
+        reload_file_discard(&hub, &root_str, &fa_s).await.unwrap();
+
         // the default, one design per window: a design not open yet is opened, then the window's others are closed (each made active,
         // then closed) and the new one shown again, so the window's tab strip holds the one design Mech shows
         set_tab_limit_for_test(&root_str, 1);
@@ -2799,12 +2849,17 @@ mod tests {
 
     #[tokio::test]
     async fn untouched_step_import_is_not_unsaved_and_reloads_on_same_path_disk_update() {
+        check_step_reload("mech/key_switch.step").await;
+        check_step_reload("mech/key_switch.step.gz").await;
+    }
+
+    async fn check_step_reload(file: &str) {
         let dir = crate::plat::tmp::dir("sc-step-reload");
         let home = dir.join("home");
         let proj = dir.join("proj");
         std::fs::create_dir_all(&home).unwrap();
         std::fs::create_dir_all(proj.join("mech")).unwrap();
-        let fstep = proj.join("mech/key_switch.step");
+        let fstep = proj.join(file);
         std::fs::write(&fstep, b"STEP-VOL-70389").unwrap();
         let fstep_s = fstep.to_string_lossy().into_owned();
 
@@ -2813,7 +2868,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
 
-        // Simulate real SolidCraft 0.67.0 behavior for imported STEP files:
+        // Simulate SolidCraft behavior for imported STEP files:
         // - `doc.open` returns no `document_id` and creates a tab with `path: null, dirty: true, name: "key_switch"`
         // - `file.revert_saved` ALWAYS fails on imported STEP ("the design has no file to go back to yet")
         // - `document.inspect` reports `dirty: true, path: null, undo: N, redo: 0, active_sketch: null, params: [], sketches: [], revision: R`
@@ -2878,7 +2933,7 @@ mod tests {
                             "document.close" => {
                                 let want = params["document_id"].as_str().unwrap_or("").to_string();
                                 let discard = params["discard"].as_bool().unwrap_or(false);
-                                if !discard {
+                                if !discard || v["params"]["document"] != want {
                                     json!({"ok": false, "id": v["id"], "error": "the design has unsaved changes; pass discard: true"})
                                 } else {
                                     m.tabs.retain(|t| t.0 != want);

@@ -128,7 +128,7 @@ pub fn is_design(rel: &str) -> bool {
         || name.ends_with(".fab.json") || name.ends_with(".backplane.json") && name != ".backplane.json"
         || dirs.iter().any(|d| *d == "mech" || *d == "mfg" || d.ends_with(".pretty") || d.ends_with(".3dshapes"))
 }
-const DESIGN_EXT: &[&str] = &[".kicad_pcb", ".kicad_sch", ".kicad_pro", ".kicad_prl", ".kicad_sym", ".kicad_mod", ".kicad_dru", ".kicad_wks", ".step", ".stp", ".sc", ".solidcraft", ".iges", ".igs", ".stl", ".3mf", ".obj", ".glb", ".wrl", ".fcstd",
+const DESIGN_EXT: &[&str] = &[".kicad_pcb", ".kicad_sch", ".kicad_pro", ".kicad_prl", ".kicad_sym", ".kicad_mod", ".kicad_dru", ".kicad_wks", ".step", ".stp", ".stpx", ".stpz", ".stepz", ".step.gz", ".stp.gz", ".osd", ".sc", ".solidcraft", ".iges", ".igs", ".stl", ".3mf", ".obj", ".glb", ".wrl", ".fcstd",
     ".prjpcb", ".pcbdoc", ".schdoc", ".schlib", ".pcblib", ".intlib", ".outjob", ".prjpcbstructure"]; // Altium's project, documents and libraries
 fn is_scratch(low: &str) -> bool { (low.starts_with("history/") || low.contains("/history/")) && (low.ends_with(".zip") || low.contains(".schdoc") || low.contains(".pcbdoc") || low.contains(".prjpcb")) || low.contains("__previews/") || low.ends_with(".schdocpreview") || low.ends_with(".pcbdocpreview") || low.contains("-backups/") || low.ends_with(".lck") || low.ends_with("fp-info-cache") || low.contains("_autosave-") || low.contains("/.backplane/") || low.starts_with(".backplane/") }
 /// The documents one writer at a time holds: boards and schematics.
@@ -406,6 +406,31 @@ fn nul_paths(paths: &[String]) -> Vec<u8> {
     for p in paths { out.extend_from_slice(p.as_bytes()); out.push(0); }
     out
 }
+/// Drop untracked (`??`) design paths that no longer exist on disk (`NotFound`) or were already filtered out of `files`
+/// from both `untracked` and `files`. Tracked deletions are untouched because they are not in `untracked`.
+/// Non-`NotFound` metadata errors (e.g. permission denied) are propagated instead of silently dropping the file.
+fn filter_existing_untracked(top: &str, untracked: &mut Vec<String>, files: &mut Vec<String>) -> Result<usize, String> {
+    let root = std::path::Path::new(top);
+    let mut vanished = std::collections::HashSet::new();
+    let mut kept = Vec::with_capacity(untracked.len());
+    for p in untracked.drain(..) {
+        if !files.contains(&p) {
+            continue;
+        }
+        match std::fs::symlink_metadata(root.join(&p)) {
+            Ok(_) => kept.push(p),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                vanished.insert(p);
+            }
+            Err(e) => return Err(format!("could not inspect {p}: {e}")),
+        }
+    }
+    *untracked = kept;
+    if !vanished.is_empty() {
+        files.retain(|p| !vanished.contains(p));
+    }
+    Ok(vanished.len())
+}
 /// What a commit to main did: the commit (short) and its files, and whether it was pushed.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Recorded { pub commit: String, pub files: Vec<String>, pub pushed: String, pub new_boards: u64, /** the ref it went on, "" for the branch (`off_branch`) */ pub reference: String }
@@ -494,7 +519,7 @@ fn compose(mut parts: Vec<(u8, String, String)>) -> Described {
 pub async fn describe(top: &str, base: &str, files: &[String]) -> Described {
     use crate::files::git;
     let doc = |f: &str| f.ends_with(".kicad_pcb") || f.ends_with(".kicad_sch");
-    let gd = if base.is_empty() { String::new() } else { git::run_ro(top, &["rev-parse", "--absolute-git-dir"]).await.out.trim().to_string() };
+    let gd = if base.is_empty() { String::new() } else { git::run_ro(top, &["rev-parse", "--absolute-git-dir"]).await.answer().to_string() };
     let mut plain: Vec<(u8, String, String)> = vec![]; // (rank, name, line)
     let mut read: Vec<(String, bool, bool)> = vec![]; // documents to summarize: (path, schematic, in base)
     let mut bytes = 0u64;
@@ -505,7 +530,7 @@ pub async fn describe(top: &str, base: &str, files: &[String]) -> Described {
         let w = match (in_base, now_len) { (false, None) => continue, (false, Some(_)) => "added", (true, None) => "removed", (true, Some(_)) => "changed" };
         plain.push((if doc(f) { 1 } else { 2 }, f.clone(), format!("{name} {w}")));
         if let (true, Some(n)) = (doc(f), now_len) {
-            let old = if in_base { git::run_ro(top, &["cat-file", "-s", &format!("{base}:{f}")]).await.out.trim().parse::<u64>().unwrap_or(u64::MAX) } else { 0 };
+            let old = if in_base { git::run_ro(top, &["cat-file", "-s", &format!("{base}:{f}")]).await.answer().parse::<u64>().unwrap_or(u64::MAX) } else { 0 };
             bytes = bytes.saturating_add(old).saturating_add(n);
             read.push((f.clone(), f.ends_with(".kicad_sch"), in_base));
         }
@@ -557,11 +582,14 @@ pub async fn commit_design(root: &str, body: &str, skip: &[String], push: bool, 
     // a detached HEAD: never committed onto (as before); kept off the branch, the change is recorded on refs/backplane/design/detached
     if (r.code != 0 || r.out.trim().is_empty()) && !off_branch { return Err("the main checkout is not on a branch".into()) }
     let branch = if r.code != 0 || r.out.trim().is_empty() { "detached".to_string() } else { r.out.trim().to_string() };
+    if let Ok(gd) = git::own_git_dir(&top).await { crate::files::syncsafe::keep_out_of_git(&gd); }
     // git names the checkout with its symlinks resolved (`--show-toplevel`): the held documents are compared as files, not spellings
     let skip: Vec<String> = skip.iter().map(|d| same_file(d)).collect();
     let skipped = |p: &str| { let abs = same_file(&format!("{top}/{p}")); skip.iter().any(|d| abs == *d || abs.starts_with(&format!("{d}.")) ) };
     let dirty = dirty_design(&top, skipped).await?;
     let mut files = dirty.files;
+    let mut untracked = dirty.untracked;
+    filter_existing_untracked(&top, &mut untracked, &mut files)?;
     if files.is_empty() { return Ok(Recorded::default()) }
     // the board families this commit adds or removes, seen before it is made (usage counting: settings/telemetry_usage.rs)
     let had_head = git::run_ro(&top, &["rev-parse", "-q", "--verify", "HEAD"]).await.code == 0;
@@ -609,13 +637,12 @@ pub async fn commit_design(root: &str, body: &str, skip: &[String], push: bool, 
             keep.push(p);
         }
         files = keep;
+        filter_existing_untracked(&top, &mut untracked, &mut files)?;
         if files.is_empty() { return Ok(Recorded::default()) }
         let base = if had_head { "HEAD".to_string() } else { String::new() };
-        let head_before = if had_head { git::run_ro(&top, &["rev-parse", "HEAD"]).await.out.trim().to_string() } else { String::new() };
-        let msg = full_message(&describe(&top, &base, &files).await, body);
-        let all_nul = nul_paths(&files);
-        let untracked = dirty.untracked;
-        let untracked_nul = nul_paths(&untracked);
+        let head_before = if had_head { git::run_ro(&top, &["rev-parse", "HEAD"]).await.answer().to_string() } else { String::new() };
+        let mut all_nul = nul_paths(&files);
+        let mut untracked_nul = nul_paths(&untracked);
         let rollback_untracked = |top: String, untracked_nul: Vec<u8>, head_before: String| async move {
             let head_after = git::run_ro(&top, &["rev-parse", "-q", "--verify", "HEAD"]).await;
             let head_now = if head_after.code == 0 { head_after.out.trim().to_string() } else { String::new() };
@@ -632,10 +659,25 @@ pub async fn commit_design(root: &str, body: &str, skip: &[String], push: bool, 
         // Never run `git add` on tracked or pre-staged paths: `git commit --only` reads their working-tree
         // state atomically under Git's own index.lock and leaves pre-staged index entries intact on any refusal.
         // Untracked (`??`) design files only need intent-to-add (`add -N`), rolled back on commit refusal.
+        // If a transient untracked file (e.g. a KiCad `.gbrjob` or temp output) vanishes between status and
+        // `add -N`, drop vanished untracked paths and retry once instead of aborting the whole design commit.
         if !untracked.is_empty() {
             let r = git::run_env_in(&top, &["--literal-pathspecs", "add", "-N", "--pathspec-from-file=-", "--pathspec-file-nul"], &[], &untracked_nul).await;
-            if r.code != 0 { return Err(format!("git add: {}", r.out.trim())) }
+            if r.code != 0 {
+                if filter_existing_untracked(&top, &mut untracked, &mut files)? > 0 {
+                    if files.is_empty() { return Ok(Recorded::default()) }
+                    all_nul = nul_paths(&files);
+                    untracked_nul = nul_paths(&untracked);
+                    if !untracked.is_empty() {
+                        let r2 = git::run_env_in(&top, &["--literal-pathspecs", "add", "-N", "--pathspec-from-file=-", "--pathspec-file-nul"], &[], &untracked_nul).await;
+                        if r2.code != 0 { return Err(format!("git add: {}", r2.out.trim())) }
+                    }
+                } else {
+                    return Err(format!("git add: {}", r.out.trim()));
+                }
+            }
         }
+        let msg = full_message(&describe(&top, &base, &files).await, body);
         struct RemoveOnDrop(Option<std::path::PathBuf>);
         impl Drop for RemoveOnDrop { fn drop(&mut self) { if let Some(p) = &self.0 { let _ = std::fs::remove_file(p); } } }
         let mut msg_file_guard = RemoveOnDrop(None);
@@ -665,7 +707,7 @@ pub async fn commit_design(root: &str, body: &str, skip: &[String], push: bool, 
             if !untracked.is_empty() { rollback_untracked(top.clone(), untracked_nul, head_before).await; }
             return Err(commit_refused(&r.out));
         }
-        let commit = git::run_ro(&top, &["rev-parse", "--short", "HEAD"]).await.out.trim().to_string();
+        let commit = git::run_ro(&top, &["rev-parse", "--short", "HEAD"]).await.answer().to_string();
         drop(one); // no commit or snapshot waits for the network
         let pushed = if push { push_upstream(&top, &branch).await } else { String::new() };
         Ok(Recorded { commit, files, pushed, new_boards, reference: String::new() })
@@ -1052,6 +1094,30 @@ mod tests {
         assert!(git(&main, &["for-each-ref", "refs/backplane/design"]).is_empty(), "no ref of Backplane's own by default");
     }
 
+    /// The branch still has a deleted file, so every later `git status` names it; the reference has it no more.
+    #[tokio::test] async fn a_deleted_design_file_does_not_stop_the_records_after_it() {
+        let d = crate::plat::tmp::dir("canon-deleted"); let main = d.to_string_lossy().into_owned(); let at = "refs/backplane/design/main"; std::fs::create_dir(d.join("lib")).unwrap();
+        let put = |f: &str, t: &str| std::fs::write(d.join("lib").join(f), t).unwrap(); for f in ["a.kicad_mod", "b.kicad_mod"] { put(f, "one") }
+        for a in [&["init", "-q", "-b", "main"][..], &["config", "user.name", "t"], &["config", "user.email", "t@t"], &["config", "commit.gpgsign", "false"], &["add", "-A"], &["commit", "-qm", "before"]] { git(&main, a); }
+        let rec = || async { commit_design(&main, "t", &[], false, true).await.map(|r| r.files) }; let has = || git(&main, &["ls-tree", "-r", "--name-only", at]);
+        std::fs::remove_file(d.join("lib/a.kicad_mod")).unwrap(); assert_eq!(rec().await, Ok(vec!["lib/a.kicad_mod".to_string()])); assert_eq!(has(), "lib/b.kicad_mod");
+        assert_eq!(rec().await, Ok(vec![]), "nothing changed since");
+        put("c.kicad_mod", "new"); assert_eq!(rec().await, Ok(vec!["lib/c.kicad_mod".to_string()])); assert_eq!(has(), "lib/b.kicad_mod\nlib/c.kicad_mod");
+        // a second one deleted, then the first is back
+        std::fs::remove_file(d.join("lib/b.kicad_mod")).unwrap(); assert_eq!(rec().await, Ok(vec!["lib/b.kicad_mod".to_string()]));
+        put("a.kicad_mod", "back"); assert_eq!(rec().await, Ok(vec!["lib/a.kicad_mod".to_string()])); assert_eq!(has(), "lib/a.kicad_mod\nlib/c.kicad_mod");
+    }
+
+    /// Staged and then deleted, on a branch with no commit: `git status` names it, and there is neither a commit nor a record that has it.
+    #[tokio::test] async fn a_deleted_design_file_before_any_commit_is_no_record() {
+        let d = crate::plat::tmp::dir("canon-deleted-first"); let main = d.to_string_lossy().into_owned(); std::fs::write(d.join("a.kicad_mod"), "one").unwrap();
+        for a in [&["init", "-q", "-b", "main"][..], &["config", "user.name", "t"], &["config", "user.email", "t@t"], &["config", "commit.gpgsign", "false"], &["add", "-A"]] { git(&main, a); }
+        std::fs::remove_file(d.join("a.kicad_mod")).unwrap(); assert_eq!(git(&main, &["status", "--porcelain"]), "AD a.kicad_mod");
+        assert_eq!(commit_design(&main, "t", &[], false, true).await, Ok(Recorded::default())); assert_eq!(git(&main, &["for-each-ref", "refs/backplane"]), "", "no commit without a file");
+        assert!(!d.join(".git/backplane-design.index").exists(), "no index is left");
+        std::fs::write(d.join("b.kicad_mod"), "two").unwrap(); assert_eq!(commit_design(&main, "t", &[], false, true).await.map(|r| r.files), Ok(vec!["b.kicad_mod".to_string()]));
+    }
+
     #[tokio::test] async fn keep_off_my_branch_records_every_change_on_backplanes_ref_and_never_touches_the_branch() {
         let (_r, main) = mixed("offbranch");
         let bare = crate::plat::tmp::uncreated("offbranch-remote");
@@ -1421,4 +1487,51 @@ mod tests {
         assert_eq!(git(&main, &["status", "--porcelain"]), "M boards/main/main.kicad_pcb", "the backup sits under .backplane, out of git's sight");
     }
 
+    #[tokio::test] async fn vanished_untracked_design_file_does_not_abort_commit() {
+        let (repo, main) = mixed("vanished-untracked");
+        let kept_untracked = "boards/main/mfg/gerbers/keep.gbr";
+        let vanished_untracked = "boards/main/mfg/gerbers/board-job.gbrjob";
+        let tracked_deleted = "boards/main/old.kicad_sch";
+        touch(repo.join(kept_untracked), "G04 keep*");
+        // Verify filter_existing_untracked drops vanished untracked paths from both lists while preserving
+        // existing untracked files and tracked deletions (which are not in `untracked`).
+        let mut untracked = vec![kept_untracked.to_string(), vanished_untracked.to_string(), "boards/main/skipped.kicad_pcb".to_string()];
+        let mut files = vec![
+            "boards/main/main.kicad_pcb".to_string(),
+            tracked_deleted.to_string(),
+            kept_untracked.to_string(),
+            vanished_untracked.to_string(),
+        ];
+        let removed = filter_existing_untracked(&main, &mut untracked, &mut files).unwrap();
+        assert_eq!(removed, 1);
+        assert_eq!(untracked, vec![kept_untracked]);
+        assert_eq!(files, vec!["boards/main/main.kicad_pcb", tracked_deleted, kept_untracked]);
+
+        // End-to-end: when a temp untracked file is removed before commit, the remaining design change still commits cleanly.
+        touch(repo.join("boards/main/main.kicad_pcb"), "(pcb updated)");
+        touch(repo.join(vanished_untracked), "{}");
+        std::fs::remove_file(repo.join(vanished_untracked)).unwrap();
+        let rec = commit_design(&main, "turn", &[], false, false).await.unwrap();
+        assert!(rec.files.contains(&"boards/main/main.kicad_pcb".to_string()), "{:?}", rec.files);
+        assert!(rec.files.contains(&kept_untracked.to_string()), "{:?}", rec.files);
+        assert!(!rec.files.contains(&vanished_untracked.to_string()), "{:?}", rec.files);
+    }
+
+    #[tokio::test] async fn a_temp_file_of_a_write_under_way_is_in_no_design_commit() {
+        use crate::files::syncsafe::tests::{a_write_under_way, git as run_git, holds_no_temps};
+        // on the branch, and beside it
+        for off in [false, true] {
+            let d = a_write_under_way("canon-temps"); let main = d.to_string_lossy().into_owned(); let what = format!("off the branch {off}");
+            commit_design(&main, "t", &[], false, off).await.unwrap(); let at = if off { crate::files::snapshot::design_ref("main") } else { "HEAD".into() };
+            holds_no_temps(&run_git(&d, &["ls-tree", "-r", "--name-only", &at]), &["lib.pretty/"], &what);
+            // one an earlier design commit took in, and gone since
+            let f = d.join("lib.pretty/.later.kicad_mod.bp-tmp-5-5"); std::fs::write(&f, "half").unwrap();
+            if off {
+                let tree = { let i = d.join(".git/x.index"); let g = |a: &[&str]| { let o = std::process::Command::new("git").args(a).current_dir(&*d).env("GIT_INDEX_FILE", &i).output().unwrap(); assert!(o.status.success(), "{o:?}"); String::from_utf8_lossy(&o.stdout).trim().to_string() }; g(&["read-tree", &at]); g(&["add", "-f", "lib.pretty/.later.kicad_mod.bp-tmp-5-5"]); g(&["write-tree"]) };
+                let c = run_git(&d, &["commit-tree", "-m", "before", "-p", &at, &tree]); run_git(&d, &["update-ref", &at, c.trim()]);
+            } else { run_git(&d, &["add", "-f", "lib.pretty/.later.kicad_mod.bp-tmp-5-5"]); run_git(&d, &["commit", "-qm", "before"]); }
+            std::fs::remove_file(&f).unwrap(); std::fs::write(d.join("lib.pretty/a.kicad_mod"), "three").unwrap();
+            commit_design(&main, "t", &[], false, off).await.unwrap(); let has = run_git(&d, &["ls-tree", "-r", "--name-only", &at]); assert!(!has.contains(".later."), "{what}: {has}"); holds_no_temps(&has, &["lib.pretty/"], &what);
+        }
+    }
 }

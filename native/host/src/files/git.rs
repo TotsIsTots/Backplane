@@ -2,7 +2,7 @@
 //! and refs, `git show` of a version). The shell scripts are hub's text, extracted from git into scripts/*.sh
 //! (test/files/extract_scripts.py --check keeps them equal), so the history.git trust registry, the filter blanking
 //! (`bp_safe`) and the capped diff behave exactly as there. Every command runs with Proc.git.env: no fsmonitor, no hooks,
-//! no pager. stdout and stderr come back together, as P.Proc.run gives them. Answers are text: the result, or "error: <git's output>".
+//! no pager. What a program that worked says on stderr is no part of its answer (`Ran`). Answers are text: the result, or "error: <git's output>".
 use std::path::Path;
 use super::{idxmemo, reach::{self, Silent}};
 
@@ -18,7 +18,20 @@ pub const GIT_ENV: [(&str, &str); 12] = [("GIT_CONFIG_COUNT", "5"), ("GIT_CONFIG
     ("GIT_CONFIG_KEY_2", "core.pager"), ("GIT_CONFIG_VALUE_2", "cat"), ("GIT_CONFIG_KEY_3", "diff.ignoreSubmodules"), ("GIT_CONFIG_VALUE_3", "dirty"),
     ("GIT_CONFIG_KEY_4", "log.showSignature"), ("GIT_CONFIG_VALUE_4", "false"), ("GIT_PAGER", "cat")];
 
-pub struct Ran { pub code: i32, pub out: String }
+/// How a program ended and what it said. `out`: its stdout when it worked, stdout then stderr when it did not, since the reason is on either. A git
+/// that works may still warn, at every command (a setting it no longer likes), and that is no id, path or name. `err`: its stderr, either way.
+#[derive(Debug, Default)]
+pub struct Ran { pub code: i32, pub out: String, pub err: String }
+impl Ran {
+    pub fn of(code: i32, out: impl Into<String>) -> Ran { Ran { code, out: out.into(), err: String::new() } }
+    fn told(code: i32, mut out: String, err: &[u8]) -> Ran { let err = String::from_utf8_lossy(err).into_owned(); if code != 0 { out.push_str(&err) } Ran { code, out, err } }
+    /// What it answered, for a caller that does not look at the code: nothing when it failed, never the reason. As it came: a list of names.
+    pub fn raw(&self) -> &str { if self.code == 0 { &self.out } else { "" } }
+    /// `raw` without the space around it: an id, a path, a branch.
+    pub fn answer(&self) -> &str { self.raw().trim() }
+    /// stdout then stderr, also when it worked: for a program whose warnings are shown to the person.
+    pub fn all(&self) -> String { if self.code == 0 { format!("{}{}", self.out, self.err) } else { self.out.clone() } }
+}
 
 /// Every program `spawn_in` started, (folder, program, arguments, the folder's real path): what a test counts, by its own folder, however that is
 /// written or reached: git names a test's `C:\a` as `C:/a` and macOS's `/var/x` as `/private/var/x`, and the hub then starts it there.
@@ -32,6 +45,14 @@ pub struct Ran { pub code: i32, pub out: String }
 /// clone's fetch) sees the wrapper's environment. Any other command, and one given variables that are not git's own, starts `git` as before;
 /// so does everything on Linux.
 fn git_cmd(args: &[&str], env: &[(&str, &str)]) -> tokio::process::Command {
+    // On macOS Finder launches (minimal PATH without Homebrew), prefer Homebrew git ahead of Apple's /usr/bin stub / realgit wrapper,
+    // unless the caller explicitly supplied PATH in `env`.
+    #[cfg(target_os = "macos")]
+    if !env.iter().any(|(k, _)| *k == "PATH") {
+        if let Some(p) = crate::settings::tools_install::mac_git_exe() {
+            return crate::proc::tokio_cmd(crate::proc::Kind::Local, p);
+        }
+    }
     #[cfg(any(target_os = "macos", windows))]
     if past_the_wrapper(args, env) { if let Some(g) = bp_plat::realgit::find() {
         let mut c = crate::proc::tokio_cmd(crate::proc::Kind::Local, &g.program); c.envs(g.env.iter().map(|(k, v)| (k, v))); return c
@@ -51,19 +72,23 @@ fn past_the_wrapper(args: &[&str], env: &[(&str, &str)]) -> bool {
         | "diff" | "diff-tree" | "log" | "rev-list" | "merge-base" | "show-ref" | "config" | "write-tree" | "add" | "commit-tree" | "update-ref"))
 }
 
-/// P.Proc.run: `cmd args` in `cwd`, stdin closed (or fed `stdin`), stdout then stderr, code 127 when it cannot start.
+/// P.Proc.run: `cmd args` in `cwd`, stdin closed (or fed `stdin`), what it said as `Ran` has it, code 127 when it cannot start.
 async fn spawn(cmd: &str, args: &[&str], cwd: &str, env: &[(&str, &str)], kill: bool, write: bool) -> Ran { spawn_in(cmd, args, cwd, env, kill, write, None).await }
 tokio::task_local! { /** the commands this task starts get the lowest priority */ static LOW: (); }
 async fn spawn_in(cmd: &str, args: &[&str], cwd: &str, env: &[(&str, &str)], kill: bool, write: bool, stdin: Option<&[u8]>) -> Ran {
     // default-deny on a copy (BACKPLANE_COPY=1): only a call that says it is a read (`read`, `proc_ro`, `run_ro`, `sh_ro`) runs; `proc`, `run`, `run_idx`, `sh` are writes or unknown
-    if let Some(why) = write_refused(crate::copy::on(), write, cmd) { return Ran { code: 126, out: why } }
+    if let Some(why) = write_refused(crate::copy::on(), write, cmd) { return Ran::of(126, why) }
     // Proc.run.folder: an empty working folder is refused, never the hub's own directory
-    if cwd.is_empty() { return Ran { code: 2, out: "No working folder: refusing to use the hub working directory".into() } }
+    if cwd.is_empty() { return Ran::of(2, "No working folder: refusing to use the hub working directory") }
     // a copy of a log runs no network command (copy.rs: curl, gh, ssh, git push/fetch..., also through sh -c)
-    if crate::copy::refused(cmd, args) { return Ran { code: 126, out: crate::copy::refusal(cmd) } }
+    if crate::copy::refused(cmd, args) { return Ran::of(126, crate::copy::refusal(cmd)) }
     #[cfg(test)] STARTED.lock().unwrap().push((cwd.to_string(), cmd.to_string(), args.iter().map(|a| a.to_string()).collect(), std::fs::canonicalize(cwd).ok()));
     let mut c = if cmd == "git" { git_cmd(args, env) } else { crate::proc::tokio_cmd(crate::proc::Kind::Local, cmd) };
     if cmd == "git" { git_in(&mut c, cwd) } else { c.current_dir(cwd); }
+    #[cfg(target_os = "macos")]
+    if cmd == "sh" && !env.iter().any(|(k, _)| *k == "PATH") {
+        if let Some(p) = crate::settings::tools_install::mac_git_promoted_path() { c.env("PATH", p); }
+    }
     c.args(args).envs(GIT_ENV.iter().copied()).envs(env.iter().copied()).kill_on_drop(kill);
     // a listed read on a copy must not refresh the real repository's index or take its lock while a live agent works there (git status would)
     if crate::copy::on() { c.env("GIT_OPTIONAL_LOCKS", "0"); }
@@ -75,8 +100,8 @@ async fn spawn_in(cmd: &str, args: &[&str], cwd: &str, env: &[(&str, &str)], kil
     // When `kill` is set (bounded reads), isolate in a process group / Windows Job Object so dropping the future kills descendants too.
     let res = if kill { crate::proc::output_in_group(&mut c, stdin).await } else { crate::proc::output_in(&mut c, stdin).await };
     match res {
-        Ok(o) => { let mut out = String::from_utf8_lossy(&o.stdout).into_owned(); out.push_str(&String::from_utf8_lossy(&o.stderr)); Ran { code: o.status.code().unwrap_or(1), out } }
-        Err(e) => Ran { code: 127, out: e.to_string() },
+        Ok(o) => Ran::told(o.status.code().unwrap_or(1), String::from_utf8_lossy(&o.stdout).into_owned(), &o.stderr),
+        Err(e) => Ran::of(127, e.to_string()),
     }
 }
 /// A command, left running if the future waiting for it is dropped: a write (commit, push, worktree, checkpoint, export, release) must finish once it has
@@ -96,7 +121,7 @@ pub async fn read(cmd: &str, args: &[&str], cwd: &str, env: &[(&str, &str)]) -> 
 /// `read` under a time limit: past it the child is killed (its future dropped) and the answer is code 124. A read that could hang the caller
 /// (a git on a large history, a child exit the hub missed: #1108, #1110) is bounded with this, never with a bare `proc_ro`.
 pub async fn read_within(limit: std::time::Duration, cmd: &str, args: &[&str], cwd: &str, env: &[(&str, &str)]) -> Ran {
-    match tokio::time::timeout(limit, read(cmd, args, cwd, env)).await { Ok(r) => r, Err(_) => Ran { code: 124, out: format!("{cmd} did not finish within {} s", limit.as_secs_f32()) } }
+    match tokio::time::timeout(limit, read(cmd, args, cwd, env)).await { Ok(r) => r, Err(_) => Ran::of(124, format!("{cmd} did not finish within {} s", limit.as_secs_f32())) }
 }
 
 /// Result of probing `git --version`.
@@ -140,6 +165,9 @@ pub fn git_binary_exists() -> bool {
         {
             return true;
         }
+    }
+    if cfg!(target_os = "macos") && crate::settings::tools_install::mac_git_exe().is_some() {
+        return true;
     }
     false
 }
@@ -234,7 +262,10 @@ pub async fn probe_git(limit: std::time::Duration) -> GitProbe {
     crate::settings::tools_install::git_pick_up();
     let exists = git_binary_exists();
     let prev = known_git_version().is_some();
-    let res = probe_git_cmd("git", limit, exists, prev).await;
+    let cmd = crate::settings::tools_install::mac_git_exe()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "git".to_string());
+    let res = probe_git_cmd(&cmd, limit, exists, prev).await;
     if let GitProbe::Ok { ref version } = res {
         record_known_git_version(version);
     }
@@ -466,6 +497,7 @@ pub(crate) async fn run_stdout_bytes_ro(cwd: &str, args: &[&str]) -> Result<Vec<
 async fn stdout_bytes(cwd: &str, args: &[&str]) -> Result<Vec<u8>, String> {
     if cwd.is_empty() { return Err("No working folder: refusing to use the hub working directory".into()) }
     if crate::copy::refused("git", args) { return Err(crate::copy::refusal("git")) }
+    #[cfg(test)] STARTED.lock().unwrap().push((cwd.to_string(), "git, bytes".into(), args.iter().map(|a| a.to_string()).collect(), None)); // (not in `started`: files/stepcap.rs counts these too)
     let mut c = git_cmd(args, &[]);
     git_in(&mut c, cwd); c.args(args).envs(GIT_ENV.iter().copied());
     if crate::copy::on() { c.env("GIT_OPTIONAL_LOCKS", "0"); }
@@ -518,6 +550,7 @@ pub async fn snapshot(cwd: &str, thread: &str) -> Result<String, String> {
     if let Some(why) = write_refused(crate::copy::on(), true, "git") { return Err(why) }
     with_safe_if_needed(cwd, async {
         let gd = own_git_dir(cwd).await?;
+        super::syncsafe::keep_out_of_git(&gd);
         let own = own_index(&gd, thread).await;
         if !idxmemo::on() || own.beside.is_some() { return plain_tree(cwd, &gd, &own.idx).await }
         let turn = idxmemo::began(&gd);
@@ -599,7 +632,7 @@ async fn plain_tree(cwd: &str, gd: &str, idx: &str) -> Result<String, String> {
     seq(run_idx(cwd, idx, &["add", "-A"]).await, false)?;
     tree_id(run_idx(cwd, idx, &["write-tree"]).await)
 }
-/// `write-tree`'s answer: the id alone. Now and then git warns below it (a `.gitattributes` that is a link), and that is no part of the tree.
+/// `write-tree`'s answer: the id alone, its first line.
 fn tree_id(r: Ran) -> Result<String, String> { seq(r, false).map(|s| id_line(&s)) }
 /// The id in what `write-tree` answered: its first line.
 pub(super) fn id_line(out: &str) -> String { out.trim().lines().next().unwrap_or("").to_string() }
@@ -634,7 +667,7 @@ async fn seed_known(cwd: &str, gd: &str, idx: &str, clock: idxmemo::Clock) -> Op
     Some((place, seeded, taken))
 }
 /// This checkout's own git dir (`dirs_of`, no git once known), else `git rev-parse --absolute-git-dir`.
-async fn own_git_dir(cwd: &str) -> Result<String, String> {
+pub(crate) async fn own_git_dir(cwd: &str) -> Result<String, String> {
     if let Some(d) = dirs_of(cwd).await? { return Ok(d.git_dir) }
     seq(run(cwd, &["rev-parse", "--absolute-git-dir"]).await, false)
 }
@@ -758,10 +791,10 @@ async fn run_capped(cwd: &str, args: &[&str]) -> Ran { capped(cwd, args, &[], fa
 /// `run_capped` with more environment (a private index: files/hunks.rs, the Diff page's unstaged changes), the repository's filters blanked.
 pub(crate) async fn run_capped_env(cwd: &str, args: &[&str], env: &[(&str, &str)]) -> Ran { capped(cwd, args, env, true).await }
 /// scripts/diff_cap.sh in the hub (#2310: through sh it was sh, git config, awk, git, awk, mktemp, cat and rm, a diff): git's stdout
-/// through `cap`, then its stderr; git's own exit code.
+/// through `cap`, its stderr and its own exit code, as `Ran` has them.
 async fn capped(cwd: &str, args: &[&str], env: &[(&str, &str)], safe: bool) -> Ran {
-    if cwd.is_empty() { return Ran { code: 2, out: "No working folder: refusing to use the hub working directory".into() } }
-    if crate::copy::refused("git", args) { return Ran { code: 126, out: crate::copy::refusal("git") } }
+    if cwd.is_empty() { return Ran::of(2, "No working folder: refusing to use the hub working directory") }
+    if crate::copy::refused("git", args) { return Ran::of(126, crate::copy::refusal("git")) }
     let held = if safe { SAFE_HELD.try_with(|(c, e)| (c == cwd).then(|| e.clone())).ok().flatten() } else { Some(vec![]) };
     let extra = match held { Some(e) => e, None => safe_env(cwd).await };
     let mut c = git_cmd(args, env);
@@ -770,7 +803,7 @@ async fn capped(cwd: &str, args: &[&str], env: &[(&str, &str)], safe: bool) -> R
     // git's stdout read a line at a time through the cap, as the script's pipe into awk did: a huge diff is never held whole
     use tokio::io::{AsyncBufReadExt, AsyncReadExt};
     c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
-    let mut child = match c.spawn() { Ok(ch) => ch, Err(e) => return Ran { code: 127, out: e.to_string() } };
+    let mut child = match c.spawn() { Ok(ch) => ch, Err(e) => return Ran::of(127, e.to_string()) };
     let (o, e) = (child.stdout.take(), child.stderr.take());
     let mut k = Cap::default();
     let read_o = async { if let Some(o) = o { let mut r = tokio::io::BufReader::new(o); let mut l = Vec::new();
@@ -779,8 +812,7 @@ async fn capped(cwd: &str, args: &[&str], env: &[(&str, &str)], safe: bool) -> R
     let read_e = async { if let Some(mut e) = e { let _ = e.read_to_end(&mut err).await; } };
     tokio::join!(read_o, read_e);
     let code = crate::proc::wait(&mut child).await.ok().and_then(|s| s.code()).unwrap_or(1);
-    let mut out = k.end(); out.push_str(&String::from_utf8_lossy(&err));
-    Ran { code, out }
+    Ran::told(code, k.end(), &err)
 }
 /// `cap`, a line (without its newline) at a time.
 #[derive(Default)]
@@ -859,6 +891,7 @@ pub async fn checkpoint_revert(cwd: &str, thread: &str, n: u64) -> String {
     let go: std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send + '_>> = Box::pin(async {
         let (top, gd) = (dirs.top.as_str(), dirs.git_dir.as_str());
         let to = seq(run(top, &["rev-parse", "--verify", &format!("{}^{{commit}}", checkpoint_ref(thread, n))]).await, false)?;
+        super::syncsafe::keep_out_of_git(gd);
         let own = own_index(gd, thread).await; let idx = &own.idx;
         seed_in(top, gd, idx).await?;
         seq(run_idx(top, idx, &["add", "-A"]).await, false)?;
@@ -1143,7 +1176,7 @@ pub async fn repo_dirs(cwd: &str) -> Result<String, Silent> {
 /// Git.show: a file as a commit has it (`git --git-dir G show OBJ`), None when it is not there.
 /// Calls `git` directly (no `sh` wrapper) to avoid shell-spawn overhead on Windows (#2310).
 pub async fn show(gitdir: &str, obj: &str) -> Option<Vec<u8>> {
-    let o = crate::proc::tokio_cmd(crate::proc::Kind::Local, "git")
+    let o = crate::proc::tokio_cmd(crate::proc::Kind::Local, crate::settings::tools_install::git_program())
         .args(["--git-dir", gitdir, "show", obj])
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -1163,7 +1196,7 @@ fn copy_refused() -> bool { std::env::var("BACKPLANE_COPY").as_deref() == Ok("1"
 const QUIET: [(&str, &str); 3] = [("GH_PROMPT_DISABLED", "1"), ("GH_NO_UPDATE_NOTIFIER", "1"), ("GIT_TERMINAL_PROMPT", "0")];
 /// GhRun.plain: the command as it is, without prompts. (The several-accounts choice of core/gh, GhRun.try, is not ported: it
 /// only acts when `gh auth status` lists two or more accounts for the remote's host.)
-pub async fn plain(cwd: &str, cmd: &str, args: &[&str]) -> Ran { if copy_refused() { return Ran { code: 126, out: format!("refused: {cmd} on a copy of a log") } } proc(cmd, args, cwd, &QUIET).await }
+pub async fn plain(cwd: &str, cmd: &str, args: &[&str]) -> Ran { if copy_refused() { return Ran::of(126, format!("refused: {cmd} on a copy of a log")) } proc(cmd, args, cwd, &QUIET).await }
 
 /// GhRun.push (git push and ls-remote): as the user's git has it set up, refused on a copied log. (Its several-accounts retry is GhRun.try, not ported.)
 /// It ends when nothing moves any more (`idle_env`), and says that in plain words.
@@ -1235,6 +1268,7 @@ pub fn no_identity(out: &str) -> Option<&'static str> {
 async fn step_commit(cwd: &str, msg: &str) -> Result<String, String> {
     let msg = if msg.trim().is_empty() { "Update from Backplane" } else { msg };
     label("commit", with_safe_if_needed(cwd, async {
+        super::syncsafe::keep_out_of_git(&own_git_dir(cwd).await?);
         seq(run(cwd, &["add", "-A"]).await, false)?;
         let q = run(cwd, &["diff", "--no-ext-diff", "--no-textconv", "--cached", "--quiet"]).await;
         if q.code == 0 { return Ok("commit: nothing to commit".into()) }
@@ -1319,9 +1353,10 @@ mod tests {
             }
         }
         assert_eq!(seen[0], seen[2], "a filter's"); assert_eq!(seen[1], seen[3], "an alias's");
-        // and the call the hub makes takes that way
-        assert_eq!(git_cmd(&["status"], &[]).as_std().get_program(), real.program.as_os_str());
-        assert_eq!(git_cmd(&["commit"], &[]).as_std().get_program(), "git");
+        // and the call the hub makes takes that way (or Homebrew git on a macOS minimal PATH)
+        let mac_brew = crate::settings::tools_install::mac_git_exe();
+        assert_eq!(git_cmd(&["status"], &[]).as_std().get_program(), mac_brew.as_deref().unwrap_or(&real.program).as_os_str());
+        assert_eq!(git_cmd(&["commit"], &[]).as_std().get_program(), mac_brew.as_deref().map(Path::as_os_str).unwrap_or("git".as_ref()));
         let _ = std::fs::remove_dir_all(&d);
     }
     fn tmp(n: &str) -> crate::plat::tmp::TempStr { crate::plat::tmp::dir_str(&format!("git-{n}")) }
@@ -1332,7 +1367,7 @@ mod tests {
         const DATED: [(&str, &str); 6] = [("GIT_AUTHOR_NAME", "Zo\u{eb}"), ("GIT_AUTHOR_EMAIL", "t@t"), ("GIT_COMMITTER_NAME", "Zo\u{eb}"), ("GIT_COMMITTER_EMAIL", "t@t"), ("GIT_AUTHOR_DATE", "1700000000 +0130"), ("GIT_COMMITTER_DATE", "1700000001 +0000")];
         async fn bare(cwd: &str, args: &[&str]) -> Ran {
             let o = crate::proc::tokio_cmd(crate::proc::Kind::Local, "git").args(args).current_dir(cwd).envs(GIT_ENV).envs(DATED).output().await.unwrap();
-            Ran { code: o.status.code().unwrap_or(1), out: format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)) }
+            Ran::told(o.status.code().unwrap_or(1), String::from_utf8_lossy(&o.stdout).into_owned(), &o.stderr)
         }
         fn files(dir: &Path, base: &Path, out: &mut std::collections::BTreeMap<String, Vec<u8>>) {
             for e in std::fs::read_dir(dir).into_iter().flatten().flatten() { let p = e.path(); if p.is_dir() { files(&p, base, out) } else { out.insert(p.strip_prefix(base).unwrap().to_string_lossy().replace('\\', "/"), std::fs::read(&p).unwrap()); } }
@@ -1588,9 +1623,14 @@ mod tests {
         // another thread of the same checkout starts with it
         std::thread::sleep(NAP); let (m, p) = both(d, "other").await; assert_eq!(m.unwrap(), p.unwrap());
     }
+    #[test] fn a_failed_command_has_no_answer_only_a_reason() {
+        let r = |code| Ran::told(code, " a \0b\n".into(), b"why\n");
+        assert_eq!((r(0).raw(), r(0).answer(), r(0).out.as_str(), r(0).all().as_str()), (" a \0b\n", "a \0b", " a \0b\n", " a \0b\nwhy\n"));
+        assert_eq!((r(1).raw(), r(1).answer(), r(1).out.as_str(), r(1).all().as_str()), ("", "", " a \0b\nwhy\n", " a \0b\nwhy\n")); assert_eq!((r(0).err, r(1).err), ("why\n".into(), "why\n".into()));
+    }
     #[test] fn a_warning_is_no_part_of_a_tree_id() {
-        assert_eq!(tree_id(Ran { code: 0, out: "0274ee\nwarning: unable to access '.gitattributes'\n".into() }), Ok("0274ee".into()));
-        assert_eq!(tree_id(Ran { code: 128, out: "fatal: a\nb".into() }), Err("error: fatal: a\nb".into()));
+        assert_eq!(tree_id(Ran::of(0, "0274ee\nwarning: unable to access '.gitattributes'\n")), Ok("0274ee".into()));
+        assert_eq!(tree_id(Ran::of(128, "fatal: a\nb")), Err("error: fatal: a\nb".into()));
     }
     /// `.gitattributes` deleted in the folder: git reads the index's copy while its entry is there, and `add -A` keeps to it for the whole run once a
     /// changed file before it in the index (`.a.txt`) made it look. The files next to it are hashed by rules that are gone at the next snapshot.
@@ -2001,10 +2041,10 @@ mod tests {
             // writes and unknowns: refused with code 126, nothing created
             for r in [proc("touch", &["w1"], &cwd, &[]).await, proc("sh", &["-c", "touch w2"], &cwd, &[]).await, run(&cwd, &["init", "-q"]).await, run_idx(&cwd, "i", &["add", "-A"]).await,
                       sh("touch w3", &[], &cwd, &[]).await, run_idx_in(&cwd, "i", &["update-index", "--index-info"], b"").await,
-                      index_seed(&cwd, "i").await.map_or_else(|e| Ran { code: 126, out: e }, |_| Ran { code: 0, out: String::new() }),
-                      snapshot(&cwd, "t").await.map_or_else(|e| Ran { code: 126, out: e }, |s| Ran { code: 0, out: s }),
-                      checkpoint_capture(&cwd, "t", 0).await.map_or_else(|e| Ran { code: 126, out: e }, |s| Ran { code: 0, out: s }),
-                      step_init(&cwd).await.map_or_else(|e| Ran { code: 126, out: e }, |s| Ran { code: 0, out: s })] { assert_eq!(r.code, 126, "{}", r.out); }
+                      index_seed(&cwd, "i").await.map_or_else(|e| Ran::of(126, e), |_| Ran::of(0, "")),
+                      snapshot(&cwd, "t").await.map_or_else(|e| Ran::of(126, e), |s| Ran::of(0, s)),
+                      checkpoint_capture(&cwd, "t", 0).await.map_or_else(|e| Ran::of(126, e), |s| Ran::of(0, s)),
+                      step_init(&cwd).await.map_or_else(|e| Ran::of(126, e), |s| Ran::of(0, s))] { assert_eq!(r.code, 126, "{}", r.out); }
             assert!(!d.join("w1").exists() && !d.join("w2").exists() && !d.join("w3").exists() && !d.join(".git").exists(), "something was written");
             // listed reads still run
             assert_eq!(proc_ro("sh", &["-c", "echo ok"], &cwd, &[]).await.out.trim(), "ok");
@@ -2048,4 +2088,65 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&count_file).unwrap().lines().count(), 2, "attempted twice");
     }
 
+    #[tokio::test] async fn a_temp_file_of_a_write_under_way_is_in_no_checkpoint() {
+        use super::super::syncsafe::tests::{a_write_under_way, git as run_git, holds_no_temps, EVERYWHERE};
+        let r = a_write_under_way("git-temps"); let d = r.to_string_lossy().into_owned();
+        // (three times: with nothing remembered, and with what the last one hashed)
+        for i in 0..3 { let t = snapshot(&d, "t1").await.unwrap(); holds_no_temps(&run_git(&r, &["ls-tree", "-r", "--name-only", &t]), EVERYWHERE, &format!("snapshot {i}")); }
+        // in a worktree, whose git folder is another
+        let beside = crate::plat::tmp::dir("git-temps-wt"); let wt = format!("{}/w", beside.to_string_lossy()); run_git(&r, &["worktree", "add", "-q", "-b", "w", &wt]); std::fs::write(format!("{wt}/lib.pretty/.x.kicad_mod.bp-tmp-12-3"), "half").unwrap();
+        let t = snapshot(&wt, "t2").await.unwrap(); assert!(!run_git(&r, &["ls-tree", "-r", "--name-only", &t]).contains(".x.kicad_mod"), "in a worktree");
+        // going back to a checkpoint leaves the files of the write alone
+        checkpoint_capture(&d, "t1", 0).await.unwrap(); std::fs::write(format!("{d}/a.txt"), "three").unwrap();
+        assert_eq!(checkpoint_revert(&d, "t1", 0).await, ""); assert_eq!(std::fs::read_to_string(format!("{d}/a.txt")).unwrap(), "two two"); assert_eq!(std::fs::read_to_string(format!("{d}/lib.pretty/.x.kicad_mod.bp-tmp-12-3")).unwrap(), "half");
+    }
+    #[tokio::test] async fn a_temp_file_of_a_write_under_way_is_in_no_commit_of_the_person() {
+        use super::super::syncsafe::tests::{a_write_under_way, git as run_git, holds_no_temps, EVERYWHERE};
+        let r = a_write_under_way("git-temps-commit"); let d = r.to_string_lossy().into_owned();
+        // the person's own lines stay as they are, and ours are written once
+        let mine = "# mine\r\n*.log"; std::fs::write(r.join(".git/info/exclude"), mine).unwrap(); std::fs::write(r.join("x.log"), "x").unwrap();
+        let said = step_commit(&d, "mine").await.unwrap(); assert!(said.starts_with("commit: "), "{said}");
+        let has = run_git(&r, &["ls-tree", "-r", "--name-only", "HEAD"]); holds_no_temps(&has, EVERYWHERE, "Commit"); assert!(!has.contains("x.log"));
+        let ex = std::fs::read_to_string(r.join(".git/info/exclude")).unwrap(); assert!(ex.ends_with(&format!("\n{mine}")) && ex.matches(".bp-tmp-[0-9]").count() == 1, "{ex}");
+        std::fs::write(format!("{d}/a.txt"), "three").unwrap(); step_commit(&format!("{d}/sub"), "again").await.unwrap(); snapshot(&d, "t1").await.unwrap();
+        assert_eq!(std::fs::read_to_string(r.join(".git/info/exclude")).unwrap(), ex);
+        assert_eq!(run_git(&r, &["status", "--porcelain"]), "", "nothing left to commit");
+    }
+    #[cfg(unix)] #[tokio::test(flavor = "multi_thread")] async fn the_persons_exclude_file_is_kept_whoever_writes_it_and_however_it_is() {
+        use super::super::syncsafe::tests::{a_write_under_way, git as run_git}; use std::os::unix::fs::PermissionsExt;
+        let ours = |ex: &str| ex.matches(".bp-tmp-[0-9]").count();
+        // a rule of the person that hides files with such names goes on hiding them: ours come first
+        let r = a_write_under_way("git-temps-rule"); let d = r.to_string_lossy().into_owned(); let ex = r.join(".git/info/exclude"); std::fs::write(&ex, ".*\n").unwrap();
+        let t = snapshot(&d, "t1").await.unwrap(); let has = run_git(&r, &["ls-tree", "-r", "--name-only", &t]);
+        assert!(has.contains("notes.bp-tmp-x") && !has.contains(".n.bp-tmp-"), "{has}"); assert_eq!(ours(&std::fs::read_to_string(&ex).unwrap()), 1);
+        // its rights, and a link to a file kept elsewhere
+        let r = a_write_under_way("git-temps-link"); let d = r.to_string_lossy().into_owned(); let ex = r.join(".git/info/exclude"); let away = crate::plat::tmp::dir("git-temps-away"); let real = away.join("my rules");
+        std::fs::write(&real, "*.log").unwrap(); std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o640)).unwrap(); let _ = std::fs::remove_file(&ex); std::os::unix::fs::symlink(&real, &ex).unwrap();
+        snapshot(&d, "t1").await.unwrap(); let now = std::fs::read_to_string(&real).unwrap(); assert!(ours(&now) == 1 && now.ends_with("\n*.log"), "{now}");
+        assert!(std::fs::symlink_metadata(&ex).unwrap().is_symlink()); assert_eq!(std::fs::metadata(&real).unwrap().permissions().mode() & 0o777, 0o640);
+        assert_eq!(std::fs::read_dir(&*away).unwrap().count(), 1, "nothing left beside it");
+        // no `info` folder, as some tools make a repository
+        let r = a_write_under_way("git-temps-none"); let d = r.to_string_lossy().into_owned(); std::fs::remove_dir_all(r.join(".git/info")).unwrap();
+        snapshot(&d, "t1").await.unwrap(); assert_eq!(ours(&std::fs::read_to_string(r.join(".git/info/exclude")).unwrap()), 1);
+        // snapshots of several threads and a new worktree at once: every line is there, each once
+        for i in 0..8 {
+            let r = a_write_under_way("git-temps-race"); let d = r.to_string_lossy().into_owned(); let ex = r.join(".git/info/exclude"); std::fs::write(&ex, "# mine\n*.log\n").unwrap();
+            let snaps = (0..4).map(|n| { let d = d.clone(); tokio::spawn(async move { snapshot(&d, &format!("t{n}")).await.unwrap() }) }).collect::<Vec<_>>();
+            let mut late = None; let wt = crate::commands::worktree::thread_wt(&d, false, "lane", "", &mut late).await; assert!(!wt.starts_with("error"), "{wt}"); for s in snaps { s.await.unwrap(); }
+            let now = std::fs::read_to_string(&ex).unwrap(); assert!(now.contains("# mine\n*.log\n") && ours(&now) == 1 && now.lines().filter(|l| *l == "/.backplane/").count() == 1, "round {i}: {now}");
+        }
+    }
+    /// (passes without the rule as well: a snapshot is worth more than what it is kept free of)
+    #[cfg(unix)] #[tokio::test] async fn an_exclude_file_that_cannot_be_written_costs_no_snapshot() {
+        use super::super::syncsafe::tests::{a_write_under_way, git as run_git}; use std::os::unix::fs::PermissionsExt;
+        let r = a_write_under_way("git-temps-shut"); let d = r.to_string_lossy().into_owned(); let (info, ex) = (r.join(".git/info"), r.join(".git/info/exclude")); std::fs::create_dir_all(&info).unwrap(); std::fs::write(&ex, "*.log\n").unwrap();
+        let mode = |m| std::fs::set_permissions(&info, std::fs::Permissions::from_mode(m)).unwrap(); mode(0o500);
+        let t = snapshot(&d, "t1").await; let same = std::fs::read_to_string(&ex).unwrap(); mode(0o700);
+        assert!(run_git(&r, &["ls-tree", "-r", "--name-only", &t.unwrap()]).contains("a.txt")); assert_eq!(same, "*.log\n");
+    }
+    #[test] fn the_first_commit_of_a_new_repository_leaves_temp_files_out() {
+        let d = crate::plat::tmp::dir("git-temps-init"); for f in ["a.txt", ".a.txt.bp-tmp-12-3", "notes.bp-tmp-x"] { std::fs::write(d.join(f), "x").unwrap() }
+        let o = std::process::Command::new("sh").args(["-c", INIT]).current_dir(&*d).envs([("GIT_AUTHOR_NAME", "t"), ("GIT_AUTHOR_EMAIL", "t@t"), ("GIT_COMMITTER_NAME", "t"), ("GIT_COMMITTER_EMAIL", "t@t")]).output().unwrap(); assert!(o.status.success(), "{o:?}");
+        assert_eq!(super::super::syncsafe::tests::git(&d, &["ls-tree", "--name-only", "HEAD"]), "a.txt\nnotes.bp-tmp-x\n");
+    }
 }

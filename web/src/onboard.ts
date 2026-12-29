@@ -2,8 +2,10 @@
 // 1:1 visual, copy, and state parity with native/gpui/src/screens/onboard.rs.
 // Driven exclusively by the hub presenter (`onboard.view` / `onboard.act` with `{ web: true }`).
 import type { Family } from "./methods";
+import { catPicker } from "./cat-picker";
 import { renderCloudCostCard, type CloudVmCostCardView } from "./cloud-cost-card";
 import { getLocale, t, trs } from "./i18n";
+import { makeProviderMarkSvg, providerBadge, makeToolLogo } from "./provider-mark";
 import {
   formatCloudProgress,
   isSafeAuthUrl,
@@ -16,17 +18,6 @@ export interface OnboardStepRail {
   title: string;
   group?: string;
   state: "done" | "skipped" | "todo" | string;
-}
-
-export interface OnboardChoiceCard {
-  id: string;
-  icon?: string;
-  title: string;
-  desc: string;
-  cta: string;
-  action: string;
-  value: string;
-  chosen?: boolean;
 }
 
 export interface OnboardEnterpriseForm {
@@ -83,7 +74,8 @@ export interface OnboardRow {
   tone?: string;
   /** One of a list where some are ready and some are not (setup's agents): "done" draws a tick before the label, "todo" an empty box. */
   mark?: string;
-  /** Cat picker: the name an empty name box gets when the bot is made. */
+  // The cat's control (`tour.cat`, cat-picker.ts)
+  /** The name an empty name box gets when the bot is made. */
   blank?: string;
   progress?: number;
   buttons?: OnboardButton[];
@@ -92,7 +84,6 @@ export interface OnboardRow {
   qr?: string[];
   qrnote?: string;
   costCard?: CloudVmCostCardView;
-  // Cat picker row fields (`kind === "cat"`)
   act?: string;
   look?: number | null;
   color?: string;
@@ -124,11 +115,6 @@ export interface OnboardOrgConfigured {
   summary?: string;
 }
 
-export interface OnboardGuideItem {
-  title: string;
-  desc: string;
-}
-
 export interface OnboardLandTarget {
   kind: "thread" | "bot";
   id: string;
@@ -140,7 +126,89 @@ export interface OnboardResumeBanner {
   value: string;
 }
 
+/** One design tool of step 1, as the hub found it on its computer. */
+export interface OnboardTool {
+  id: string;
+  name: string;
+  desc?: string;
+  note?: string;
+  state: "ready" | "missing" | "installing" | "checking" | "failed" | string;
+  version?: string;
+  path?: string;
+  progress?: number | null;
+  buttons?: OnboardButton[];
+}
+
+export interface OnboardToolGroup {
+  id: string;
+  title: string;
+  items: OnboardTool[];
+}
+
+export interface OnboardAgentAccount {
+  id: string;
+  label: string;
+  detail?: string;
+  ready: boolean;
+  default?: boolean;
+  star?: OnboardButton | null;
+}
+
+/** One agent of step 1. `setup` is what the gate counts: installed, answering and signed in. */
+export interface OnboardAgent {
+  id: string;
+  name: string;
+  logo?: string;
+  installed: boolean;
+  working: boolean;
+  setup: boolean;
+  state?: "ready" | "signin" | "update" | "missing" | "checking" | "unsure" | string;
+  status?: string;
+  models?: Array<{ id: string; name: string }>;
+  accounts?: OnboardAgentAccount[];
+  buttons?: OnboardButton[];
+}
+
+export type OnboardPrompt = OnboardField & { label: string; note?: string; lines?: number };
+
+/** A whole project to start from, with what each side of it asks for. */
+export interface OnboardExample {
+  id: string;
+  title: string;
+  on?: boolean;
+  action: string;
+  value: string;
+  parts?: Array<{ kind: "electronics" | "simulation" | "mechanics" | string; text: string }>;
+}
+
+export interface OnboardProject {
+  fields: Array<OnboardField & { label: string }>;
+  /** The first thread's first message; blank makes an empty project with a blank thread. */
+  prompt?: OnboardPrompt | null;
+  examples?: OnboardExample[];
+  error?: string;
+  existing?: { title: string; root: string } | null;
+}
+
+export interface OnboardBotCard {
+  id: string;
+  title: string;
+  body: string;
+}
+
 export interface OnboardTour {
+  tools?: OnboardToolGroup[];
+  agents?: OnboardAgent[];
+  /** Rows behind "More options". Step 1: usage, data folder, Git, the 0.14 import, Enterprise. Step 3: where the assistant lives, Pair a phone. */
+  extras?: OnboardRow[];
+  project?: OnboardProject | null;
+  bots?: OnboardBotCard[];
+  name_field?: (OnboardField & { label: string; error?: string }) | null;
+  /** The first bot's cat: its name box and colours (cat-picker.ts). */
+  cat?: OnboardRow | null;
+  manage?: OnboardButton | null;
+  /** Continue waits while `ok` is false; `text` says what for. The hub refuses the press as well. */
+  gate?: { ok: boolean; text?: string } | null;
   id: string;
   step: number;
   count: number;
@@ -159,12 +227,9 @@ export interface OnboardTour {
   open_url?: string;
   panel?: string;
   rows?: OnboardRow[];
-  choice_cards?: OnboardChoiceCard[];
   enterprise_form?: OnboardEnterpriseForm | null;
   org_configured?: OnboardOrgConfigured | null;
   choices?: Array<{ label: string; action: string; value: string }>;
-  starters?: string[];
-  guide?: OnboardGuideItem[];
   steps: OnboardStepRail[];
   state?: string;
   progress?: string;
@@ -219,6 +284,71 @@ export function _keepOnboardI18nKeys(): string[] {
     t("onboard.agents.label"), t("onboard.agents.found.ready"), t("onboard.agents.found.todo"), t("onboard.agents.install.another"),
     t("onboard.assistant.label"), t("onboard.assistant.role"), t("onboard.assistant.name.blank"),
     t("onboard.assistant.name.hint"), t("onboard.assistant.what"), t("onboard.guide.assistant.desc"),
+    t("onboard.step.hero"),
+    t("onboard.step.rail.tools"),
+    t("onboard.step.rail.project"),
+    t("onboard.step.rail.bots"),
+    t("onboard.step.electronics"),
+    t("onboard.step.mechanical"),
+    t("onboard.step.tool.kicad"),
+    t("onboard.step.tool.tscircuit"),
+    t("onboard.step.tool.blood"),
+    t("onboard.step.tool.experimental"),
+    t("onboard.step.tool.solidcraft"),
+    t("onboard.step.tool.freecad"),
+    t("onboard.step.tool.checking"),
+    t("onboard.step.tool.cli"),
+    t("onboard.step.tool.waiting"),
+    t("onboard.step.agents"),
+    t("onboard.step.agents.star"),
+    t("onboard.step.star.make"),
+    t("onboard.step.star.make.this"),
+    t("onboard.step.signin.needs"),
+    t("onboard.step.signin.run"),
+    t("onboard.step.signin.unsure"),
+    t("onboard.step.signin.vouch"),
+    t("onboard.step.signin.vouched"),
+    t("onboard.step.update.needed"),
+    t("onboard.step.gate.looking"),
+    t("onboard.step.gate.none"),
+    t("onboard.step.gate.signin"),
+    t("onboard.step.gate.first"),
+    t("onboard.step.more"),
+    t("onboard.step.enterprise.note"),
+    t("onboard.step.project.title"),
+    t("onboard.step.project.sub"),
+    t("onboard.step.project.create"),
+    t("onboard.step.project.name"),
+    t("onboard.step.project.where"),
+    t("onboard.step.project.need.name"),
+    t("onboard.step.project.failed"),
+    t("onboard.step.project.skip"),
+    t("onboard.step.project.prompt"), t("onboard.step.project.prompt.hint"), t("onboard.step.project.prompt.note"),
+    t("onboard.step.project.examples"), t("gpui.simulation"), t("onboard.step.project.mechanical"),
+    t("onboard.step.ex.air"), t("onboard.step.ex.air.e"), t("onboard.step.ex.air.s"), t("onboard.step.ex.air.m"),
+    t("onboard.step.ex.motor"), t("onboard.step.ex.motor.e"), t("onboard.step.ex.motor.s"), t("onboard.step.ex.motor.m"),
+    t("onboard.step.ex.tracker"), t("onboard.step.ex.tracker.e"), t("onboard.step.ex.tracker.s"), t("onboard.step.ex.tracker.m"),
+    t("onboard.step.bots.title"),
+    t("onboard.step.bots.create"),
+    t("onboard.step.bots.orders"),
+    t("onboard.step.bots.orders.note"),
+    t("onboard.step.bots.email"),
+    t("onboard.step.bots.email.note"),
+    t("onboard.step.bots.follow"),
+    t("onboard.step.bots.follow.note"),
+    t("onboard.step.bots.coordinate"),
+    t("onboard.step.bots.coordinate.note"),
+    t("onboard.step.bots.name"),
+    t("onboard.step.bots.where"),
+    t("onboard.step.bots.where.note"),
+    t("onboard.step.open.bot"),
+    t("onboard.step.open.project"),
+    t("onboard.step.settings.steps"),
+    t("onboard.step.fact.working"),
+    t("onboard.step.fact.setup"),
+    t("onboard.step.checking"), t("onboard.step.fact.yes"),
+    t("onboard.step.fact.no"),
+    t("tour.back"), t("common.refresh"), t("agy.install"), t("gpui.install.guide"), t("gpui.f.installed"), t("machines.setup.ui.absent"), t("machines.setup.ui.ready"), t("gpui.acct.cli.login"), t("teach.choice.continue"), t("gpui.f.finish.later"), t("bots.name"), t("gpui.folder"), t("web.accounts.signin"), t("gpui.mgmt.fab.drc.update"), t("gpui.f.check.again"), t("tools.retry"), t("voice.default"), t("mech.group.models"), t("files.download"), t("gpui.clone.change"), t("common.hide"), t("common.show"), t("machines.setup.ui.busy.checking"), t("common.copy"), t("gpui.e.privacy.share"), t("gpui.acct.sign.in.expired"),
   ];
 }
 
@@ -233,7 +363,9 @@ function el<K extends keyof HTMLElementTagNameMap>(
   return node;
 }
 
-function svgIcon(kind: "cloud" | "laptop" | "check-circle" | "alert-circle" | "clock", size = 18): SVGSVGElement {
+type IconKind = "cloud" | "laptop" | "check-circle" | "alert-circle" | "clock" | "star" | "check" | "minus" | "cpu" | "box" | "package" | "mail" | "message" | "branch" | "wave";
+
+function svgIcon(kind: IconKind, size = 18): SVGSVGElement {
   const ns = "http://www.w3.org/2000/svg";
   const svg = document.createElementNS(ns, "svg");
   svg.setAttribute("width", String(size));
@@ -249,6 +381,16 @@ function svgIcon(kind: "cloud" | "laptop" | "check-circle" | "alert-circle" | "c
     laptop: ["M20 16V7a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v9", "M2 16h20l-1 3H3l-1-3Z"],
     "check-circle": ["M22 11.08V12a10 10 0 1 1-5.93-9.14", "M22 4 12 14.01l-3-3"],
     "alert-circle": ["M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20Z", "M12 8v4", "M12 16h.01"],
+    star: ["M12 2.6l2.9 5.9 6.5.95-4.7 4.58 1.1 6.47L12 17.45 6.2 20.5l1.1-6.47L2.6 9.45l6.5-.95Z"],
+    check: ["M20 6 9 17l-5-5"],
+    minus: ["M6 12h12"],
+    wave: ["M2 12h4l3-8 6 16 3-8h4"],
+    cpu: ["M6 6h12v12H6Z", "M10 10h4v4h-4Z", "M9 2v4", "M15 2v4", "M9 18v4", "M15 18v4", "M2 9h4", "M2 15h4", "M18 9h4", "M18 15h4"],
+    box: ["M12 2.5 20.5 7v10L12 21.5 3.5 17V7Z", "M3.5 7 12 11.7 20.5 7", "M12 11.7v9.8"],
+    package: ["M12 2.5 20.5 7v10L12 21.5 3.5 17V7Z", "M3.5 7 12 11.7 20.5 7", "M12 11.7v9.8", "M8 4.7l8.5 4.6"],
+    mail: ["M3 5h18v14H3Z", "M3 6l9 7 9-7"],
+    message: ["M4 4h16v12H9l-5 4Z", "M8 9h8", "M8 12h5"],
+    branch: ["M6 4v16", "M6 9h7a4 4 0 0 1 4 4v3", "M4 4h4", "M4 20h4", "M15 18h4"],
     clock: ["M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20Z", "M12 6v6l4 2"],
   };
   for (const d of paths[kind] || []) {
@@ -318,32 +460,6 @@ function translateOrgSummary(tour: OnboardTour): string {
   return trs(raw);
 }
 
-function catAvatarSvg(color: string): SVGSVGElement {
-  const ns = "http://www.w3.org/2000/svg";
-  const svg = document.createElementNS(ns, "svg");
-  svg.setAttribute("width", "56");
-  svg.setAttribute("height", "56");
-  svg.setAttribute("viewBox", "0 0 64 64");
-  svg.setAttribute("fill", "none");
-  const head = document.createElementNS(ns, "path");
-  head.setAttribute("d", "M16 26 L12 10 L26 18 Q32 16 38 18 L52 10 L48 26 Q54 34 52 44 Q48 54 32 54 Q16 54 12 44 Q10 34 16 26 Z");
-  head.setAttribute("fill", color || "#d97757");
-  svg.append(head);
-  for (const cx of ["24", "40"]) {
-    const eye = document.createElementNS(ns, "circle");
-    eye.setAttribute("cx", cx);
-    eye.setAttribute("cy", "34");
-    eye.setAttribute("r", "3");
-    eye.setAttribute("fill", "#111");
-    svg.append(eye);
-  }
-  const nose = document.createElementNS(ns, "path");
-  nose.setAttribute("d", "M29 40 L35 40 L32 43 Z");
-  nose.setAttribute("fill", "#111");
-  svg.append(nose);
-  return svg;
-}
-
 function makeErrorBanner(title: string, detail: string): HTMLElement {
   const box = el("div", "bp-ob-error-banner");
   box.setAttribute("data-testid", "ob-error-banner");
@@ -359,123 +475,6 @@ function makeErrorBanner(title: string, detail: string): HTMLElement {
 /** Whether coming back to the page asks the hub for its checks again: only on the step that shows them. */
 export function recheckOnReturn(tour: OnboardTour | null): boolean {
   return !!tour && tour.id === "setup";
-}
-
-function renderCatRow(r: OnboardRow, cb: OnboardCallbacks): HTMLElement {
-  const act = r.act || "ob-uber";
-  const presets = r.presets?.length
-    ? r.presets
-    : [
-        { name: "Copper", color: "#d97757" },
-        { name: "Sky", color: "#6b9bd2" },
-        { name: "Mint", color: "#68b588" },
-        { name: "Gold", color: "#c8a24e" },
-        { name: "Violet", color: "#a87cc4" },
-        { name: "Rose", color: "#d46a8c" },
-      ];
-  const curColor = r.color || "";
-  const nameField = r.fields?.[0];
-  const customField = r.fields?.[1];
-
-  const wrap = el("div", `bp-ob-cat-card${r.tone === "warn" ? " is-warn" : ""}`);
-  wrap.setAttribute("data-testid", "ob-cat-picker");
-
-  const top = el("div", "bp-ob-cat-top");
-  const preview = el("div", "bp-ob-cat-preview");
-  preview.append(catAvatarSvg(curColor || presets[0]?.color || "#d97757"));
-  top.append(preview);
-
-  const controls = el("div", "bp-ob-cat-controls");
-  if (nameField) {
-    const nameRow = el("div", "bp-ob-fields");
-    const inp = el("input", "bp-input bp-ob-input");
-    inp.type = "text";
-    inp.setAttribute("data-field", nameField.name);
-    // an empty box is named by the hub when the bot is made (`blank`): the hint says the name it would get
-    inp.placeholder = trs(nameField.hint || "Name");
-    if (r.blank) inp.setAttribute("data-blank", r.blank);
-    inp.value = nameField.value ?? "";
-    inp.autocomplete = "off";
-    inp.addEventListener("input", () => cb.onFieldChange(nameField.name, inp.value));
-    inp.addEventListener("keydown", (ev) => {
-      if (ev.key === "Enter") {
-        ev.preventDefault();
-        cb.onAction(act, "go");
-      }
-    });
-    nameRow.append(inp);
-    if (r.go?.label) {
-      const goBtn = el("button", "bp-ob-btn", trs(r.go.label));
-      goBtn.type = "button";
-      goBtn.setAttribute("data-testid", "ob-cat-save");
-      goBtn.addEventListener("click", () => cb.onAction(act, "go"));
-      nameRow.append(goBtn);
-    }
-    controls.append(nameRow);
-  }
-
-  const swRow = el("div", "bp-ob-swatches");
-  const ownBtn = el("button", `bp-ob-btn bp-ob-btn-sm${!curColor ? " is-active" : ""}`, trs(r.words?.own || "Its own"));
-  ownBtn.type = "button";
-  ownBtn.setAttribute("data-testid", "ob-cat-color-own");
-  ownBtn.addEventListener("click", () => cb.onAction(act, "color\u001f"));
-  swRow.append(ownBtn);
-
-  for (const p of presets) {
-    const sw = el("button", `bp-ob-swatch${p.color.toLowerCase() === curColor.toLowerCase() ? " is-active" : ""}`);
-    sw.type = "button";
-    sw.style.backgroundColor = p.color;
-    sw.title = p.name;
-    sw.setAttribute("data-testid", `ob-cat-swatch-${p.color}`);
-    sw.addEventListener("click", () => cb.onAction(act, `color\u001f${p.color}`));
-    swRow.append(sw);
-  }
-
-  const shufBtn = el("button", "bp-ob-btn bp-ob-btn-sm", trs(r.words?.shuffle || "Different cat"));
-  shufBtn.type = "button";
-  shufBtn.setAttribute("data-testid", "ob-cat-shuffle");
-  shufBtn.addEventListener("click", () => cb.onAction(act, "shuffle"));
-  swRow.append(shufBtn);
-
-  if (r.picked) {
-    const autoBtn = el("button", "bp-ob-btn bp-ob-btn-sm", trs(r.words?.auto || "The name's cat"));
-    autoBtn.type = "button";
-    autoBtn.setAttribute("data-testid", "ob-cat-auto");
-    autoBtn.addEventListener("click", () => cb.onAction(act, "auto"));
-    swRow.append(autoBtn);
-  }
-  controls.append(swRow);
-
-  if (customField) {
-    const customRow = el("div", "bp-ob-fields");
-    const cinp = el("input", "bp-input bp-ob-input bp-ob-input-sm");
-    cinp.type = "text";
-    cinp.setAttribute("data-field", customField.name);
-    cinp.placeholder = trs(customField.hint || "#rrggbb");
-    cinp.value = customField.value ?? "";
-    cinp.autocomplete = "off";
-    cinp.addEventListener("input", () => cb.onFieldChange(customField.name, cinp.value));
-    cinp.addEventListener("keydown", (ev) => {
-      if (ev.key === "Enter") {
-        ev.preventDefault();
-        cb.onAction(act, "custom");
-      }
-    });
-    const useBtn = el("button", "bp-ob-btn bp-ob-btn-sm", trs(r.words?.use || "Use"));
-    useBtn.type = "button";
-    useBtn.setAttribute("data-testid", "ob-cat-custom-use");
-    useBtn.addEventListener("click", () => cb.onAction(act, "custom"));
-    customRow.append(cinp, useBtn);
-    controls.append(customRow);
-  }
-
-  if (r.note) {
-    controls.append(el("div", "bp-ob-row-note", trs(r.note)));
-  }
-
-  top.append(controls);
-  wrap.append(top);
-  return wrap;
 }
 
 function renderStandardRow(
@@ -557,6 +556,279 @@ function renderStandardRow(
   return rowEl;
 }
 
+/** The step whose "More options" is open: a redraw (every check that comes back is one) keeps it so. */
+let moreOpen = "";
+
+/** Whether step 1 (or any step with a gate) lets the person go on. A hub that sends no gate has none. */
+export function gateOpen(tour: Pick<OnboardTour, "gate"> | null): boolean {
+  return tour?.gate?.ok !== false;
+}
+
+function rowButtons(list: OnboardButton[] | undefined, press: (action: string, value: string) => void, quiet = false): HTMLElement | null {
+  if (!list?.length) return null;
+  const wrap = el("div", "bp-ob-row-btns");
+  for (const b of list) {
+    const btn = el("button", `bp-ob-btn bp-ob-btn-sm${b.on && !quiet ? " is-primary" : ""}`, trs(b.label));
+    btn.type = "button";
+    btn.setAttribute("data-action", b.action);
+    btn.setAttribute("data-value", b.value);
+    btn.addEventListener("click", () => press(b.action, b.value));
+    wrap.append(btn);
+  }
+  return wrap;
+}
+
+function progressBar(v: number): HTMLElement {
+  const bar = el("div", "bp-ob-progress");
+  const fill = el("div", "bp-ob-progress-fill");
+  fill.style.width = `${Math.max(0, Math.min(100, Math.round(v * 100)))}%`;
+  bar.append(fill);
+  return bar;
+}
+
+/** Electronics beside Mechanical CAD: each tool with what was found, or the press that gets it. */
+function renderTools(groups: OnboardToolGroup[], press: (action: string, value: string) => void): HTMLElement {
+  const wrap = el("div", "bp-ob-tools");
+  wrap.setAttribute("data-testid", "ob-tools");
+  for (const g of groups) {
+    const box = el("section", "bp-ob-toolgroup");
+    box.setAttribute("data-testid", `ob-tools-${g.id}`);
+    const head = el("h2", "bp-ob-group-title");
+    head.append(svgIcon(g.id === "electronics" ? "cpu" : "box", 15), el("span", "", trs(g.title)));
+    box.append(head);
+    for (const tool of g.items) {
+      const row = el("div", "bp-ob-tool");
+      row.setAttribute("data-testid", `ob-tool-${tool.id}`);
+      row.setAttribute("data-state", tool.state);
+      const mark = el("span", `bp-ob-toolmark is-${tool.state}`);
+      mark.setAttribute("role", "img");
+      const logo = makeToolLogo(tool.id);
+      mark.setAttribute("aria-label", trs(tool.state === "ready" ? "Installed" : "Not installed"));
+      if (tool.state === "ready") mark.append(svgIcon("check", 11));
+      const text = el("div", "bp-ob-tool-text");
+      const line = el("div", "bp-ob-tool-line");
+      line.append(el("span", "bp-ob-tool-name", tool.name));
+      if (tool.version) line.append(el("span", "bp-ob-tool-version", tool.version));
+      text.append(line);
+      if (tool.desc) text.append(el("div", "bp-ob-tool-note", trs(tool.desc)));
+      // the box and the button already say installed or not; a note that only repeats them, or the line above, is left out
+      if (tool.note && !["Installed", "Not installed"].includes(tool.note) && !tool.desc?.startsWith(tool.note)) text.append(el("div", `bp-ob-tool-note${tool.state === "failed" ? " is-bad" : ""}`, trs(tool.note)));
+      if (tool.path) {
+        const where = el("div", "bp-ob-tool-path", tool.path);
+        where.title = tool.path;
+        text.append(where);
+      }
+      if (typeof tool.progress === "number" && Number.isFinite(tool.progress)) text.append(progressBar(tool.progress));
+      if (logo) row.append(logo);
+      row.append(text);
+      // a press says it is not there; the mark is for what was found, or is on its way
+      if (tool.state === "ready" || !tool.buttons?.length) row.append(mark);
+      const btns = rowButtons(tool.buttons, press, true);
+      if (btns) row.append(btns);
+      box.append(row);
+    }
+    wrap.append(box);
+  }
+  return wrap;
+}
+
+/** An agent's state in the person's language: the hub puts a command or versions in some of them. */
+function agentStatus(raw: string): string {
+  let m = /^Needs sign-in\. Run (.+) in a terminal\.$/.exec(raw);
+  if (m) return t("onboard.step.signin.run", raw, { cmd: m[1] });
+  m = /^Sign-in not confirmed\. Run (.+) in a terminal if needed\.$/.exec(raw);
+  if (m) return t("onboard.step.signin.unsure", raw, { cmd: m[1] });
+  m = /^Update needed: version (.+) is older than (.+)$/.exec(raw);
+  if (m) return t("onboard.step.update.needed", raw, { found: m[1], need: m[2] });
+  return trs(raw);
+}
+
+function renderAgent(a: OnboardAgent, press: (action: string, value: string) => void): HTMLElement {
+  const card = el("article", `bp-ob-agent${a.setup ? " is-setup" : ""}${a.installed ? "" : " is-missing"}`);
+  card.setAttribute("data-testid", `ob-agent-${a.id}`);
+  card.setAttribute("data-setup", a.setup ? "1" : "0");
+
+  const top = el("div", "bp-ob-agent-top");
+  const badge = providerBadge(a.logo || a.id);
+  const logo = el("span", "bp-ob-agent-logo");
+  logo.style.color = badge.color;
+  const svg = badge.mark ? makeProviderMarkSvg(badge.mark) : null;
+  if (svg) logo.append(svg);
+  else logo.textContent = badge.glyph;
+  const id = el("div", "bp-ob-agent-id");
+  id.append(el("div", "bp-ob-agent-name", a.name));
+  if (a.status) id.append(el("div", "bp-ob-agent-status", agentStatus(a.status)));
+  top.append(logo, id);
+  // the accent is for Continue and for what an agent already here still needs
+  const btns = rowButtons(a.buttons, press, !a.installed);
+  if (btns) top.append(btns);
+  card.append(top);
+  // not on this computer: its mark, name and Install are all there is to say
+  if (!a.installed) return card;
+
+  const facts = el("ul", "bp-ob-facts");
+  // keys of their own: elsewhere "Working" says busy and "Set up" is a press
+  for (const [key, label, ok] of [["installed", trs("Installed"), a.installed], ["working", t("onboard.step.fact.working", "Working"), a.working], ["setup", t("onboard.step.fact.setup", "Set up"), a.setup]] as const) {
+    const f = el("li", `bp-ob-fact is-${ok ? "yes" : "no"}`);
+    f.setAttribute("data-fact", key);
+    f.setAttribute("data-ok", ok ? "1" : "0");
+    f.setAttribute("aria-label", `${label}: ${ok ? t("onboard.step.fact.yes", "Yes") : t("onboard.step.fact.no", "No")}`);
+    f.append(svgIcon(ok ? "check" : "minus", 11), el("span", "", label));
+    facts.append(f);
+  }
+  card.append(facts);
+
+  if (a.accounts?.length) {
+    const list = el("div", "bp-ob-accounts");
+    for (const acc of a.accounts) {
+      const row = el("div", `bp-ob-account${acc.ready ? "" : " is-waiting"}`);
+      row.setAttribute("data-testid", `ob-account-${acc.id}`);
+      const text = el("div", "bp-ob-account-text");
+      text.append(el("div", "bp-ob-account-label", acc.label === "CLI login" ? trs(acc.label) : acc.label));
+      if (acc.detail && acc.detail !== acc.label) text.append(el("div", "bp-ob-account-detail", trs(acc.detail)));
+      row.append(text);
+      if (acc.default || acc.star) {
+        const star = el("button", `bp-ob-star${acc.default ? " is-on" : ""}`);
+        star.type = "button";
+        star.title = trs(acc.default ? "Default" : "Make this default");
+        star.setAttribute("aria-pressed", acc.default ? "true" : "false");
+        star.setAttribute("aria-label", `${acc.label}: ${star.title}`);
+        star.setAttribute("data-testid", `ob-star-${acc.id}`);
+        star.append(svgIcon("star", 15), el("span", "", trs(acc.default ? "Default" : "Make default")));
+        const b = acc.star;
+        if (b && !acc.default) star.addEventListener("click", () => press(b.action, b.value));
+        row.append(star);
+      }
+      list.append(row);
+    }
+    card.append(list);
+  }
+
+  if (a.models?.length) {
+    const models = el("div", "bp-ob-models");
+    models.setAttribute("aria-label", trs("Models"));
+    for (const m of a.models) models.append(el("span", "bp-ob-model", m.name));
+    card.append(models);
+  }
+  return card;
+}
+
+/** A box with its label over it; Enter goes on, as the footer's button does. */
+function labelledField(f: OnboardField & { label: string }, cb: OnboardCallbacks): HTMLElement {
+  const wrap = el("label", "bp-ob-field-group");
+  const inp = el("input", "bp-input bp-ob-input-full");
+  inp.type = "text";
+  inp.setAttribute("data-field", f.name);
+  inp.placeholder = trs(f.hint);
+  inp.value = f.value ?? "";
+  inp.autocomplete = "off";
+  inp.spellcheck = false;
+  inp.addEventListener("input", () => cb.onFieldChange(f.name, inp.value));
+  inp.addEventListener("keydown", (ev) => {
+    if (ev.key !== "Enter") return;
+    ev.preventDefault();
+    cb.onAction("ob-next", "");
+  });
+  wrap.append(el("span", "bp-ob-form-label", trs(f.label)), inp);
+  return wrap;
+}
+
+/** What the first thread starts with. Enter is a new line here: it is a brief, not a name. */
+function promptField(f: OnboardPrompt, cb: OnboardCallbacks): HTMLElement {
+  const wrap = el("label", "bp-ob-field-group");
+  const box = el("textarea", "bp-input bp-ob-prompt");
+  box.setAttribute("data-field", f.name);
+  box.rows = f.lines ?? 6;
+  box.placeholder = trs(f.hint);
+  box.value = f.value ?? "";
+  box.addEventListener("input", () => cb.onFieldChange(f.name, box.value));
+  wrap.append(el("span", "bp-ob-form-label", trs(f.label)), box);
+  if (f.note) wrap.append(el("span", "bp-ob-tool-note", trs(f.note)));
+  return wrap;
+}
+
+const PART_KINDS: Record<string, [IconKind, string]> = { electronics: ["cpu", "Electronics"], simulation: ["wave", "Simulation"], mechanics: ["box", "Mechanical"] };
+
+/** Whole projects to start from: a press puts the example's prompt in the box above, to use as it is or to edit. */
+function exampleCards(list: OnboardExample[], press: (action: string, value: string) => void): HTMLElement {
+  const wrap = el("div", "bp-ob-field-group");
+  wrap.setAttribute("role", "group");
+  wrap.setAttribute("aria-label", trs("Or start from an example"));
+  const grid = el("div", "bp-ob-examples");
+  for (const x of list) {
+    const card = el("button", `bp-ob-example${x.on ? " is-on" : ""}`);
+    card.type = "button";
+    card.setAttribute("aria-pressed", x.on ? "true" : "false");
+    card.setAttribute("data-testid", `ob-example-${x.id}`);
+    card.append(el("span", "bp-ob-example-title", trs(x.title)));
+    for (const part of x.parts ?? []) {
+      const [icon, word] = PART_KINDS[part.kind] ?? PART_KINDS.electronics;
+      const line = el("span", "bp-ob-example-part");
+      const text = el("span", "bp-ob-example-text");
+      text.append(el("span", "bp-ob-example-kind", trs(word)), el("span", "bp-ob-example-what", trs(part.text)));
+      line.append(svgIcon(icon, 15), text);
+      card.append(line);
+    }
+    card.addEventListener("click", () => press(x.action, x.value));
+    grid.append(card);
+  }
+  wrap.append(el("span", "bp-ob-form-label", trs("Or start from an example")), grid);
+  return wrap;
+}
+
+function renderProject(p: OnboardProject, press: (action: string, value: string) => void, cb: OnboardCallbacks): HTMLElement {
+  const form = el("div", "bp-ob-form");
+  form.setAttribute("data-testid", "ob-project");
+  if (p.existing) {
+    const have = el("div", "bp-ob-existing");
+    have.append(svgIcon("check", 14), el("span", "bp-ob-tool-name", p.existing.title), el("span", "bp-ob-tool-path", p.existing.root));
+    form.append(have);
+  }
+  if (p.prompt) form.append(promptField(p.prompt, cb));
+  if (p.examples?.length) form.append(exampleCards(p.examples, press));
+  if (p.fields?.length) {
+    const pair = el("div", "bp-ob-pair");
+    for (const f of p.fields) pair.append(labelledField(f, cb));
+    form.append(pair);
+  }
+  if (p.error) form.append(makeErrorBanner("", p.error));
+  return form;
+}
+
+function connectPanel(provider: string, press: (action: string, value: string) => void, cb: OnboardCallbacks): HTMLElement {
+  const panelWrap = el("div", "bp-ob-connect-panel");
+  panelWrap.setAttribute("data-testid", "ob-connect-panel");
+  panelWrap.setAttribute("data-provider", provider);
+  if (cb.mountConnectPanel) {
+    cb.mountConnectPanel(panelWrap, provider);
+  } else {
+    const note = el("div", "bp-ob-row-note", trs("Connect your provider account in Settings → Accounts."));
+    const openBtn = el("button", "bp-ob-btn is-primary", trs("Open Settings → Accounts"));
+    openBtn.type = "button";
+    openBtn.addEventListener("click", () => press("ob-open-accounts", ""));
+    panelWrap.append(note, openBtn);
+  }
+  return panelWrap;
+}
+
+const BOT_ICONS: Record<string, IconKind> = { orders: "package", email: "mail", followup: "message", coordinate: "branch" };
+
+function renderBots(bots: OnboardBotCard[]): HTMLElement {
+  const grid = el("div", "bp-ob-bots");
+  grid.setAttribute("data-testid", "ob-bots");
+  for (const b of bots) {
+    const card = el("article", "bp-ob-bot");
+    card.setAttribute("data-testid", `ob-bot-${b.id}`);
+    const ico = el("span", "bp-ob-bot-icon");
+    ico.append(svgIcon(BOT_ICONS[b.id] ?? "message", 18));
+    const text = el("div", "bp-ob-bot-text");
+    text.append(el("h2", "bp-ob-bot-title", trs(b.title)), el("p", "bp-ob-bot-body", trs(b.body)));
+    card.append(ico, text);
+    grid.append(card);
+  }
+  return grid;
+}
+
 /**
  * Pure renderer for a hub `tour` object into `host`.
  */
@@ -571,34 +843,37 @@ export function renderOnboardTour(
   root.setAttribute("data-testid", "onboard-overlay");
   root.setAttribute("data-step", tour.id);
 
-  // Left step rail (hidden <= 620px via CSS)
-  const rail = el("nav", "bp-ob-rail");
-  rail.setAttribute("aria-label", t("settings.setup", "Setup"));
-  let lastGroup = "";
-  for (const s of tour.steps || []) {
-    if (s.group && s.group !== lastGroup) {
-      rail.append(el("div", "bp-ob-rail-group", trs(s.group)));
-      lastGroup = s.group;
-    }
-    const here = s.id === tour.id;
-    const item = el("button", `bp-ob-rail-step${here ? " is-active" : ""}`);
+  // Top bar: the logo and the three steps
+  const bar = el("header", "bp-ob-bar");
+  const brand = el("img", "bp-ob-brand");
+  brand.src = document.documentElement.classList.contains("light") ? "/assets/favicon-light.svg" : "/assets/favicon.svg";
+  brand.alt = "Backplane";
+  const stepper = el("nav", "bp-ob-stepper");
+  stepper.setAttribute("aria-label", t("settings.setup", "Setup"));
+  const steps = tour.steps || [];
+  const at = steps.findIndex((s) => s.id === tour.id);
+  steps.forEach((s, i) => {
+    const here = i === at;
+    const item = el("button", `bp-ob-step${here ? " is-active" : ""} is-${s.state || "todo"}`);
     item.type = "button";
     item.setAttribute("data-testid", `ob-rail-${s.id}`);
     item.setAttribute("data-state", s.state || "todo");
-    const mark = el("span", `bp-ob-mark is-${s.state || "todo"}${here ? " is-here" : ""}`);
-    if (s.state === "done") mark.textContent = "✓";
-    else if (s.state === "skipped") mark.textContent = "–";
-    const label = el("span", "bp-ob-rail-label", trs(s.title));
-    item.append(mark, label);
+    if (here) item.setAttribute("aria-current", "step");
+    // nothing past a shut gate can be reached from here either
+    item.disabled = i > at && !gateOpen(tour);
+    const mark = el("span", "bp-ob-step-mark");
+    if (s.state === "done" && !here) mark.append(svgIcon("check", 12));
+    else mark.append(el("span", "", String(i + 1)));
+    item.append(mark, el("span", "bp-ob-step-label", trs(s.title)));
     item.addEventListener("click", () => cb.onAction("ob-go", s.id));
-    rail.append(item);
-  }
+    stepper.append(item);
+  });
+  bar.append(brand, stepper);
 
   const main = el("div", "bp-ob-main");
-  const isFocal = tour.focal === true || tour.id === "welcome" || tour.id === "cloud";
+  const isFocal = tour.focal === true;
   const scroll = el("div", `bp-ob-scroll${isFocal && (tour.rows?.length ?? 0) <= 2 ? " is-focal" : ""}`);
   const ef = tour.enterprise_form && typeof tour.enterprise_form === "object" ? tour.enterprise_form : null;
-  const hasCards = Array.isArray(tour.choice_cards) && tour.choice_cards.length > 0;
 
   const triggerBtn = (action: string, value: string): void => {
     if (action === "open-url" && isOpenableUrl(value)) {
@@ -612,68 +887,7 @@ export function renderOnboardTour(
     }
   };
 
-  if (hasCards) {
-    const col = el("div", "bp-ob-focal bp-ob-focal-wide");
-    if (tour.id === "welcome") {
-      const logo = el("img", "bp-ob-logo");
-      logo.src = document.documentElement.classList.contains("light") ? "/assets/favicon-light.svg" : "/assets/favicon.svg";
-      logo.alt = "Backplane";
-      col.append(logo);
-    } else if (tour.counter) {
-      col.append(el("div", "bp-ob-counter", formatCounter(tour.counter)));
-    }
-    col.append(
-      el("h1", "bp-ob-focal-title", trs(tour.title)),
-      el("p", "bp-ob-focal-subhead", trs(tour.body)),
-    );
-    const grid = el("div", "bp-ob-cards");
-    grid.setAttribute("data-testid", "ob-choice-cards");
-    for (const card of tour.choice_cards || []) {
-      const box = el("div", `bp-ob-card${card.chosen ? " is-chosen" : ""}`);
-      box.setAttribute("data-testid", `ob-card-${card.id}`);
-      const top = el("div", "bp-ob-card-top");
-      const titleWrap = el("div", "bp-ob-card-title-wrap");
-      const ico = el("span", "bp-ob-card-icon");
-      ico.append(svgIcon(card.icon === "cloud" ? "cloud" : "laptop", 18));
-      titleWrap.append(ico, el("div", "bp-ob-card-title", trs(card.title)));
-      top.append(titleWrap);
-      if (card.chosen) top.append(el("span", "bp-ob-card-chosen", trs("Chosen")));
-      const desc = el("p", "bp-ob-card-desc", trs(card.desc));
-      const cta = el("button", "bp-ob-btn bp-ob-btn-full", trs(card.cta));
-      cta.type = "button";
-      cta.setAttribute("data-testid", `ob-card-btn-${card.id}`);
-      cta.addEventListener("click", () => cb.onAction(card.action, card.value));
-      const copyWrap = el("div", "bp-ob-card-copy");
-      copyWrap.append(top, desc);
-      box.append(copyWrap, cta);
-      grid.append(box);
-    }
-    col.append(grid);
-
-    if (tour.id === "welcome") {
-      const rows = tour.rows || [];
-      const usageRow = rows.find((r) => r.label === "Share anonymous usage");
-      const usageOn = Boolean(usageRow?.buttons?.[0]?.on);
-      const quiet = el("div", "bp-ob-quiet-meta");
-      const usageToggle = el("button", "bp-ob-quiet-link", trs(usageOn ? "Anonymous usage: On" : "Anonymous usage: Off"));
-      usageToggle.type = "button";
-      usageToggle.setAttribute("data-testid", "ob-usage-toggle");
-      usageToggle.addEventListener("click", () => cb.onAction("ob-usage", usageOn ? "off" : "on"));
-      quiet.append(usageToggle);
-      col.append(quiet);
-
-      // Render any 0.14 import rows below
-      const extraRows = rows.slice(2);
-      if (extraRows.length > 0) {
-        const importWrap = el("div", "bp-ob-rows bp-ob-rows-compact");
-        for (const r of extraRows) {
-          importWrap.append(renderStandardRow(r, tour.id, triggerBtn, cb));
-        }
-        col.append(importWrap);
-      }
-    }
-    scroll.append(col);
-  } else if (ef) {
+  if (ef) {
     const col = el("div", "bp-ob-focal bp-ob-focal-form");
     if (tour.counter) col.append(el("div", "bp-ob-counter", formatCounter(tour.counter)));
     if (ef.mode === "waiting") {
@@ -799,10 +1013,10 @@ export function renderOnboardTour(
     col.append(stack);
     scroll.append(col);
   } else {
-    // Task steps (Agents & tools, Start building): centered balanced column
-    const body = el("div", "bp-ob-body");
+    // The three steps: tools and agents, a project, bots
+    const body = el("div", `bp-ob-body${tour.agents || tour.project ? " is-wide" : ""}`);
     const head = el("header", "bp-ob-head");
-    if (tour.counter) head.append(el("div", "bp-ob-counter", formatCounter(tour.counter)));
+    if (tour.counter && steps.length < 2) head.append(el("div", "bp-ob-counter", formatCounter(tour.counter)));
     const titleRow = el("div", "bp-ob-head-row");
     titleRow.append(el("h1", "bp-ob-title", trs(tour.title)));
     if (tour.refresh_action) {
@@ -820,9 +1034,36 @@ export function renderOnboardTour(
     }
     body.append(head);
 
-    const rows = tour.rows || [];
+    if (tour.tools?.length) body.append(renderTools(tour.tools, triggerBtn));
+    if (tour.agents) {
+      const sec = el("section", "bp-ob-agents");
+      const gh = el("h2", "bp-ob-group-title", trs("Agents"));
+      sec.append(gh);
+      for (const [here, cls] of [[true, "bp-ob-agent-grid"], [false, "bp-ob-agent-grid is-tiles"]] as const) {
+        const list = tour.agents.filter((a) => a.installed === here);
+        if (!list.length) continue;
+        const grid = el("div", cls);
+        grid.setAttribute("data-testid", here ? "ob-agents" : "ob-agents-missing");
+        for (const a of list) grid.append(renderAgent(a, triggerBtn));
+        sec.append(grid);
+      }
+      if (tour.panel) sec.append(connectPanel(tour.panel, triggerBtn, cb));
+      body.append(sec);
+    }
+    if (tour.project) body.append(renderProject(tour.project, triggerBtn, cb));
+    if (tour.bots?.length) body.append(renderBots(tour.bots));
+    if (tour.name_field) {
+      const box = el("div", "bp-ob-form");
+      box.setAttribute("data-testid", "ob-first-bot");
+      if (tour.cat) box.append(el("h2", "bp-ob-group-title", trs(tour.name_field.label)), catPicker(tour.cat, cb, () => cb.onAction("ob-next", "")));
+      else box.append(labelledField(tour.name_field, cb));
+      if (tour.name_field.error) box.append(makeErrorBanner("", tour.name_field.error));
+      body.append(box);
+    }
+
+    // `rows` repeats `extras` for clients from before the three steps
+    const rows = tour.extras ? [] : tour.rows || [];
     const hasMakeRow = rows.some((r) => r.label === "Make it");
-    const starters = Array.isArray(tour.starters) ? tour.starters : [];
 
     if (rows.length > 0) {
       const rowsWrap = el("div", "bp-ob-rows");
@@ -831,24 +1072,7 @@ export function renderOnboardTour(
           const cardEl = renderCloudCostCard(r.costCard, { showButtons: false });
           if (cardEl) rowsWrap.append(cardEl);
         }
-        if (r.kind === "cat") {
-          rowsWrap.append(renderCatRow(r, cb));
-        } else {
-          rowsWrap.append(renderStandardRow(r, tour.id, triggerBtn, cb));
-        }
-        if (r.label === "First task" && starters.length > 0) {
-          const chips = el("div", "bp-ob-starters");
-          chips.setAttribute("data-testid", "ob-starters");
-          for (let si = 0; si < starters.length; si++) {
-            const prompt = starters[si];
-            const chip = el("button", "bp-ob-starter-chip", trs(prompt));
-            chip.type = "button";
-            chip.setAttribute("data-testid", `ob-starter-${si}`);
-            chip.addEventListener("click", () => cb.onAction("ob-starter", prompt));
-            chips.append(chip);
-          }
-          rowsWrap.append(chips);
-        }
+        rowsWrap.append(renderStandardRow(r, tour.id, triggerBtn, cb));
         if (r.costCard && !hasMakeRow && r.note?.startsWith("Chosen")) {
           const cardEl = renderCloudCostCard(r.costCard, { showButtons: false });
           if (cardEl) rowsWrap.append(cardEl);
@@ -857,37 +1081,18 @@ export function renderOnboardTour(
       body.append(rowsWrap);
     }
 
-    // Inline Connect panel for Claude / Codex when `tour.panel` is set
-    if (tour.panel) {
-      const panelWrap = el("div", "bp-ob-connect-panel");
-      panelWrap.setAttribute("data-testid", "ob-connect-panel");
-      panelWrap.setAttribute("data-provider", tour.panel);
-      if (cb.mountConnectPanel) {
-        cb.mountConnectPanel(panelWrap, tour.panel);
-      } else {
-        const note = el("div", "bp-ob-row-note", trs("Connect your provider account in Settings → Accounts."));
-        const openBtn = el("button", "bp-ob-btn is-primary", trs("Open Settings → Accounts"));
-        openBtn.type = "button";
-        openBtn.addEventListener("click", () => triggerBtn("ob-open-accounts", ""));
-        panelWrap.append(note, openBtn);
-      }
-      body.append(panelWrap);
-    }
+    if (tour.panel && !tour.agents) body.append(connectPanel(tour.panel, triggerBtn, cb));
 
-    // Concise 4-card Quick Guide on Step 3
-    const guide = Array.isArray(tour.guide) ? tour.guide : [];
-    if (guide.length > 0) {
-      const guideGrid = el("div", "bp-ob-guide");
-      guideGrid.setAttribute("data-testid", "ob-guide");
-      for (const g of guide) {
-        const card = el("div", "bp-ob-guide-card");
-        card.append(
-          el("div", "bp-ob-guide-title", trs(g.title)),
-          el("div", "bp-ob-guide-desc", trs(g.desc)),
-        );
-        guideGrid.append(card);
-      }
-      body.append(guideGrid);
+    if (tour.extras?.length) {
+      const more = el("details", "bp-ob-more");
+      more.setAttribute("data-testid", "ob-more");
+      more.open = moreOpen === tour.id;
+      more.addEventListener("toggle", () => { moreOpen = more.open ? tour.id : moreOpen === tour.id ? "" : moreOpen; });
+      const line = el("summary", "bp-ob-more-line", trs("More options"));
+      const extras = el("div", "bp-ob-rows bp-ob-extras");
+      for (const r of tour.extras) extras.append(renderStandardRow(r, tour.id, triggerBtn, cb));
+      more.append(line, extras);
+      body.append(more);
     }
 
     scroll.append(body);
@@ -911,8 +1116,22 @@ export function renderOnboardTour(
       backBtn.addEventListener("click", () => cb.onAction("ob-back", ""));
       left.append(backBtn);
     }
-    const errEl = el("div", "bp-ob-refused", refused ? trs(refused) : "");
+    // what Continue waits for, beside it; a refusal from the hub takes its place
+    const open = gateOpen(tour);
+    const waits = !refused && !open ? tour.gate?.text || "" : "";
+    const errEl = el("div", `bp-ob-refused${waits ? " is-gate" : ""}`, refused ? trs(refused) : waits ? trs(waits) : "");
+    errEl.id = "bp-ob-gate";
+    errEl.setAttribute("role", "status");
+    if (waits) errEl.setAttribute("data-testid", "ob-gate");
     const right = el("div", "bp-ob-footer-right");
+    if (tour.manage?.label) {
+      const m = tour.manage;
+      const b = el("button", "bp-ob-btn", trs(m.label));
+      b.type = "button";
+      b.setAttribute("data-testid", "ob-manage");
+      b.addEventListener("click", () => triggerBtn(m.action, m.value));
+      right.append(b);
+    }
     if (hasSkip) {
       const skipAct = tour.skip_action || "ob-skip";
       const skipBtn = el("button", "bp-ob-btn", trs(tour.skip));
@@ -925,14 +1144,18 @@ export function renderOnboardTour(
       const nextBtn = el("button", `bp-ob-btn${tour.quiet_next ? "" : " is-primary"}`, trs(tour.next));
       nextBtn.type = "button";
       nextBtn.setAttribute("data-testid", "ob-next");
-      nextBtn.addEventListener("click", () => cb.onAction("ob-next", ""));
+      if (!open) {
+        nextBtn.disabled = true;
+        nextBtn.setAttribute("aria-describedby", "bp-ob-gate");
+      }
+      nextBtn.addEventListener("click", () => { if (open) cb.onAction("ob-next", ""); });
       right.append(nextBtn);
     }
     footer.append(left, errEl, right);
     main.append(footer);
   }
 
-  root.append(rail, main);
+  root.append(bar, main);
   host.append(root);
 }
 
@@ -945,6 +1168,13 @@ export class OnboardOverlay {
   private tour: OnboardTour | null = null;
   private resumeBanner: OnboardResumeBanner | null = null;
   private wantOpen = false;
+  /** Presses so far: an answer to a view asked before the last one is old, and is dropped. */
+  private presses = 0;
+  private drawn = "";
+  /** An input method is part way through a word: a redraw would drop it. */
+  private composing = false;
+  private poll: ReturnType<typeof setInterval> | undefined;
+  private typing: ReturnType<typeof setTimeout> | undefined;
   private rpc: (method: Family<"onboard">, params: Record<string, unknown>) => Promise<Record<string, unknown>>;
   private onClose: (land: OnboardLandTarget | null) => void;
   private onOpenAccounts: () => void;
@@ -966,6 +1196,8 @@ export class OnboardOverlay {
     this.mountConnectPanel = opts.mountConnectPanel;
     this.host = el("div", "bp-ob-backdrop bp-hidden");
     document.body.append(this.host);
+    this.host.addEventListener("compositionstart", () => { this.composing = true; });
+    this.host.addEventListener("compositionend", () => { this.composing = false; });
     this.keyHandler = (ev: KeyboardEvent) => this.onKeyDown(ev);
     window.addEventListener("keydown", this.keyHandler);
     // back in this tab while setup shows its agents: one installed or signed in somewhere else (a terminal, another tab) is found now
@@ -987,8 +1219,10 @@ export class OnboardOverlay {
   }
 
   public async refresh(force = false): Promise<void> {
+    const asked = this.presses;
     try {
       const res = await this.rpc("onboard.view", { web: true, drafts: this.drafts, force });
+      if (asked !== this.presses || this.composing) return;
       const tour = (res?.tour ?? null) as OnboardTour | null;
       const resume = (res?.resume && typeof res.resume === "object" ? res.resume : null) as OnboardResumeBanner | null;
       this.setResume(resume);
@@ -1000,6 +1234,10 @@ export class OnboardOverlay {
 
   public close(): void {
     this.tour = null;
+    this.drawn = "";
+    this.composing = false;
+    clearInterval(this.poll);
+    this.poll = undefined;
     this.host.classList.add("bp-hidden");
     this.host.innerHTML = "";
   }
@@ -1013,18 +1251,19 @@ export class OnboardOverlay {
     if (!this.tour) return;
     if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
     const tag = (ev.target as HTMLElement | null)?.tagName || "";
-    const inInput = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+    // a focused button or link keeps Enter for itself: a star or Install pressed by keyboard must not also leave the step
+    const inInput = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || tag === "BUTTON" || tag === "A";
     if (ev.key === "Escape") {
       ev.preventDefault();
-      if (this.tour.id === "welcome" && this.tour.enterprise_form?.mode === "idle") {
+      if (this.tour.enterprise_form?.mode === "idle") {
         void this.act("ob-back", "");
       } else {
         void this.act("ob-skip", "");
       }
       return;
     }
-    if (ev.key === "Enter" && !inInput) {
-      if (this.tour.next || (this.tour.id === "welcome" && this.tour.choice_cards?.length)) {
+    if (ev.key === "Enter" && !inInput && gateOpen(this.tour)) {
+      if (this.tour.next) {
         ev.preventDefault();
         void this.act("ob-next", "");
       }
@@ -1032,25 +1271,42 @@ export class OnboardOverlay {
   }
 
   private applyTour(tour: OnboardTour | null): void {
+    const prev = this.tour;
     this.tour = tour;
     if (!tour) {
+      clearInterval(this.poll);
+      this.poll = undefined;
+      this.drawn = "";
       this.host.classList.add("bp-hidden");
       this.host.innerHTML = "";
       return;
     }
-    if (this.wantOpen && (tour.id === "welcome" || tour.id === "cloud") && tour.open_url && isOpenableUrl(tour.open_url)) {
+    // Enterprise's form is on step 1: its page opens once the hub has the address, and never from a later step
+    if (this.wantOpen && tour.id === "setup" && tour.open_url && isOpenableUrl(tour.open_url)) {
       this.wantOpen = false;
       window.open(tour.open_url, "_blank", "noopener,noreferrer");
-    } else if (tour.id !== "welcome" && tour.id !== "cloud") {
+    } else if (tour.id !== "setup") {
       this.wantOpen = false;
     }
+    // The hub sends this page no word when a check, an install or a sign-in ends, so it is asked while setup is up. What has not changed is not drawn again.
+    this.poll ??= setInterval(() => { if (!document.hidden) void this.refresh(); }, 1500);
+    const drawn = getLocale() + JSON.stringify(tour);
+    if (drawn === this.drawn) return;
+    this.drawn = drawn;
     this.host.classList.remove("bp-hidden");
+    const keep = prev?.id === tour.id ? this.place() : null;
     renderOnboardTour(this.host, tour, {
       onAction: (action, value) => { void this.act(action, value); },
       onFieldChange: (name, text) => {
         this.drafts[`@f.${name}`] = text;
         // a new name: what the last one was refused for is no longer kept
         if (name === "obubername") delete this.drafts["@ob.uber.err"];
+        // the project's folder follows its name until a folder is typed: the hub says it, so ask once the typing pauses
+        // and an example stops being the chosen one once its prompt is edited
+        if (name === "obname" || name === "obprompt") {
+          clearTimeout(this.typing);
+          this.typing = setTimeout(() => { if (this.tour) void this.refresh(); }, 200);
+        }
       },
       onOpenAccounts: () => {
         this.close();
@@ -1058,9 +1314,38 @@ export class OnboardOverlay {
       },
       mountConnectPanel: this.mountConnectPanel,
     });
+    if (keep) this.putBack(keep);
+  }
+
+  /** Where the person is on the page: a check that comes back redraws it, and must not scroll it to the top or take the keyboard. */
+  private place(): { top: number; focus: string; caret: [number, number] | null; text: string; inner: number } {
+    const at = document.activeElement as HTMLInputElement | null;
+    const mine = at && this.host.contains(at) ? at : null;
+    const attr = ["data-testid", "data-field"].find((n) => mine?.getAttribute(n));
+    return {
+      top: this.host.querySelector(".bp-ob-scroll")?.scrollTop ?? 0,
+      focus: attr ? `[${attr}="${CSS.escape(mine!.getAttribute(attr)!)}"]` : "",
+      caret: mine && (mine.tagName === "INPUT" || mine.tagName === "TEXTAREA") ? [mine.selectionStart ?? 0, mine.selectionEnd ?? 0] : null,
+      text: mine?.value ?? "",
+      inner: mine?.scrollTop ?? 0,
+    };
+  }
+
+  private putBack(p: { top: number; focus: string; caret: [number, number] | null; text: string; inner: number }): void {
+    const scroll = this.host.querySelector(".bp-ob-scroll");
+    if (scroll) scroll.scrollTop = p.top;
+    const at = p.focus ? this.host.querySelector<HTMLInputElement>(p.focus) : null;
+    at?.focus({ preventScroll: true });
+    if (at && p.caret !== null) {
+      // what was typed since the hub was asked stays
+      at.value = p.text;
+      at.setSelectionRange(...p.caret);
+      at.scrollTop = p.inner;
+    }
   }
 
   private async act(action: string, value: string): Promise<void> {
+    this.presses++;
     if (action === "ob-cloud-signin") this.wantOpen = true;
     if (action === "ob-cloud-cancel" || action === "ob-cloud-local") this.wantOpen = false;
     try {

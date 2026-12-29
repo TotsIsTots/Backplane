@@ -38,6 +38,7 @@ impl RpcHandler for SettingSet {
             // quiet hours are a window the push gate can read, or off; urgent is on or off: a value it could not read would silently turn the respect off
             if key == crate::push::QUIET && !(value.is_empty() || value == "off" || crate::push::window(value).is_some()) { return vec![json!({"t":"reply","id":id,"ok":false,"error":"quiet hours are HH:MM-HH:MM, or off"})] }
             if key == crate::push::QUIET_URGENT && !matches!(value, "" | "on" | "off") { return vec![json!({"t":"reply","id":id,"ok":false,"error":"urgent is on or off"})] }
+            if key == crate::push::SOUND_VOLUME && !crate::push::sound_volume_ok(value) { return vec![json!({"t":"reply","id":id,"ok":false,"error":"volume must be 0..100"})] }
             if key == "tray.enabled" && !matches!(value, "" | "on" | "off") { return vec![json!({"t":"reply","id":id,"ok":false,"error":"tray.enabled is on or off"})] }
             if key == crate::agents::budget::ENABLED_KEY && !matches!(value, "" | "on" | "off") { return vec![json!({"t":"reply","id":id,"ok":false,"error":"limits.budgets is on or off"})] }
             if matches!(key, "update.silent.app" | "update.silent.providers" | "update.silent.peers") && !matches!(value, "" | "on" | "off") { return vec![json!({"t":"reply","id":id,"ok":false,"error":format!("{key} is on or off")})] }
@@ -61,6 +62,17 @@ impl RpcHandler for SettingSet {
             let _fav_guard = if key == super::models::FAVORITES_KEY { Some(favorites_lock().lock().await) } else { None };
             let at = now_ms() / 1000;
             let mut batch = vec![json!({"$":"SettingSet","key":key,"value":value,"at":at})];
+            // An account star must never switch providers if the login has
+            // expired since it was drawn. Validate before committing either.
+            if let Some(account) = p.get("account").filter(|_| key == "agent.provider") {
+                if !super::accounts_hub::is_granted(_who) || account["provider"] != value {
+                    return vec![json!({"t":"reply","id":id,"ok":false,"error":ACCOUNT_GATE})]
+                }
+                let Some(event) = super::accounts::default_event(hub, account, at).await else {
+                    return vec![json!({"t":"reply","id":id,"ok":false,"error":super::accounts::RECONNECT})]
+                };
+                batch.push(event);
+            }
             if matches!(key, "agent.provider" | "text.provider") {
                 let model_key = if key == "agent.provider" { "agent.model" } else { "text.model" };
                 let prev_prov = hub.setting(key).await.unwrap_or_default();

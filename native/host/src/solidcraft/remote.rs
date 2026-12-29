@@ -412,8 +412,14 @@ async fn serve_push_with_guard(
             .iter()
             .map(|(rel, _, _, bytes, _)| (dest_root.join(rel), bytes.clone()))
             .collect();
-        if let Err(e) = syncsafe::write_all_or_none(&pairs) {
-            return json!({"t":"reply","ok":false,"error":e});
+        match syncsafe::write_all_or_none(&pairs) {
+            Ok(()) => {}
+            // saved here since the check above: a conflict like any other
+            Err(syncsafe::NotWritten::Changed(at)) if copy_w.is_empty() => {
+                let conflicts: Vec<_> = at.into_iter().map(|i| ConflictEntry { rel: decoded[i].0.clone(), base_sha256: decoded[i].1.clone(), remote_sha256: sha256_file(&pairs[i].0).unwrap_or_default(), reason: String::new() }).collect();
+                return json!({"t":"reply","ok":false,"error":"conflict","conflict":conflicts});
+            }
+            Err(e) => return json!({"t":"reply","ok":false,"error":e.to_string()}),
         }
         let written: Vec<Value> = decoded
             .into_iter()
@@ -1127,7 +1133,7 @@ mod tests {
         // >300 KiB file to verify chunked farblob transfer bypasses the 256 KiB /far/rpc request cap.
         let big_step: Vec<u8> = (0..(320 * 1024 + 17)).map(|i| ((i * 13) % 251) as u8).collect();
         std::fs::write(proj.join("mech/case.sc"), b"sc-v1").unwrap();
-        std::fs::write(proj.join("mech/big.step"), &big_step).unwrap();
+        std::fs::write(proj.join("mech/big.step.gz"), &big_step).unwrap();
         std::fs::write(proj.join("mech/other.sc"), b"other-v1").unwrap();
         owner
             .hub
@@ -1166,7 +1172,7 @@ mod tests {
         let pulled = sync_pull(&viewer.hub, &link, "p1", PullMode::Merge).await.unwrap();
         assert_eq!(pulled["pulled"], 3, "{pulled}");
         let mirror = cache_dir(&viewer.home, &link, "p1");
-        assert_eq!(std::fs::read(mirror.join("mech/big.step")).unwrap(), big_step);
+        assert_eq!(std::fs::read(mirror.join("mech/big.step.gz")).unwrap(), big_step);
         assert_eq!(std::fs::read(mirror.join("mech/case.sc")).unwrap(), b"sc-v1");
 
         // 2. Local edit >300 KiB -> sync_push via farblob::upload -> atomically lands on owner
@@ -1337,6 +1343,8 @@ mod tests {
     async fn a_push_that_fails_on_the_way_keeps_what_went_and_sends_the_rest_next() { pushes(crate::files::mirrorpush::tests::Case::Fails).await }
     #[tokio::test(flavor = "multi_thread")]
     async fn a_push_killed_at_any_step_makes_no_conflict() { pushes(crate::files::mirrorpush::tests::Case::Killed).await }
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_saved_on_the_owner_during_a_push_is_kept() { pushes(crate::files::mirrorpush::tests::Case::Edited).await }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_pull_killed_at_any_step_makes_no_conflict_and_sends_nothing_back() {

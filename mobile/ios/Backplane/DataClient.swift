@@ -562,7 +562,7 @@ final class DataClient {
         restarting = nil; hubBack = nil; restartStrip()
         home = nil; secondPrompt = nil; memoryConflicts = nil
         notice = HubNotice(); star = nil; telemetryNotice = nil; noProvider = nil; migration = DMigration(); migrationOpen = false; migrationError = ""
-        dueThreads = []; dueProjects = []
+        dueThreads = []; dueThreadsHadSeq = false; dueProjects = []
         projects = []; threads = []; entries = [:]; older = [:]; olderFailed = []; olderUnknown = []; pageBoundaries = [:]; emptyPages = [:]; loadedThreads = []; listsLoaded = false; open = nil; queues = [:]; queueError = [:]
         features = []; sections = []; groupsTo = []; sideTabs = []; bots = []; rooms = []; swarms = []
         chips = []; machine = "" // another hub's machines
@@ -625,6 +625,7 @@ final class DataClient {
         }
     }
     private func close() {
+        flushLists(refreshSections: false)
         streamerSending = false
         olderRequests.removeAll()
         gen += 1
@@ -921,6 +922,8 @@ final class DataClient {
             heardOffer(o["hubOffer"] as? String ?? "")
             noProvider = DNoProvider.of(o["noProvider"])
             if let s = o["notifySound"] as? Bool { notifySoundEnabled = s }
+            if let v = o["notifySoundVolume"] as? Int { notifySoundVolume = max(0, min(100, v)) }
+            else if let v = o["notifySoundVolume"] as? Double { notifySoundVolume = max(0, min(100, Int(v.rounded()))) }
             needsSoundTracker.reset()
         case "reply":
             guard let id = o["id"] as? Int ?? (o["id"] as? Double).map(Int.init), let k = calls.removeValue(forKey: id) else { return }
@@ -1205,11 +1208,12 @@ final class DataClient {
     }
 
     var notifySoundEnabled = true
+    var notifySoundVolume = 100
     @ObservationIgnored private var needsSoundTracker = NeedsSoundTracker()
     private func observeNeedsSound(_ list: [DSection]) {
         let ids = list.filter { $0.id == "needs" }.flatMap { $0.rows.map(\.id) }
-        if needsSoundTracker.observe(ids, enabled: notifySoundEnabled && AppSettings.shared.alertSound) {
-            NotifySound.play()
+        if needsSoundTracker.observe(ids, enabled: notifySoundEnabled && notifySoundVolume > 0 && AppSettings.shared.alertSound) {
+            NotifySound.play(volume: notifySoundVolume)
         }
     }
     private(set) var sectionsOpen = Set(UserDefaults.standard.stringArray(forKey: "data.sections.open") ?? [])
@@ -1230,15 +1234,16 @@ final class DataClient {
     }
     func sidebarAct(_ action: String, _ value: String) async { _ = try? await call("sidebar.act", ["action": action, "value": value]) as DEmpty; await loadSections() }
     /// Why a press did nothing, as the note over the screen (`say`): `failure` is drawn only while offline, so a refusal put there was never seen.
-    func refused(_ e: Error) { say(conn == .online ? e.localizedDescription : Tr.t("Not connected to the hub.")) }
-    /// A thread to a project, to a machine, into a folder, out of it, or into a new one; a folder open or shut. A refusal is shown.
+    func refused(_ e: Error) { say(why(e)) }
+    private func why(_ e: Error) -> String { conn == .online ? e.localizedDescription : Tr.t("Not connected to the hub.") }
+    /// `sidebarAct` for a press in a row's menu, on its buttons or by a swipe: a refusal is shown.
     func rowAct(_ action: String, _ value: String) async {
         do { let _: DEmpty = try await call("sidebar.act", ["action": action, "value": value]) }
         catch { refused(error) }
         await loadSections()
     }
     /// A section row's snooze or wake by the hub's own value (the row's `snooze` option or `wake`: "<thread>|1h", "|tomorrow", "|1w", "|off").
-    func snoozeRow(_ value: String) async { await sidebarAct("row-snooze", value) }
+    func snoozeRow(_ value: String) async { await rowAct("row-snooze", value) }
     /// A project's page opened here: a visit, so the bench (Recent) follows this phone too. The hub writes it at most once in ten minutes; an
     /// older hub refuses the action, which changes nothing.
     func visitProject(_ key: String) async { guard has("sections"), !key.isEmpty else { return }; _ = try? await call("sidebar.act", ["action": "project-page", "value": key]) as DEmpty }
@@ -1723,7 +1728,7 @@ final class DataClient {
         func decode<T: Decodable>(_ key: String, _ type: T.Type) -> T? { WireJSON.decode(o[key], as: type) }
         // a row that changed is held for one batch (flushLists): a burst (a 0.14 import writes thousands) is one sort and one redraw, not one per row,
         // so the socket's frames never queue up behind the list. Anything else first applies what is held, so the order stays the hub's
-        if k == "thread", let t = decode("thread", DThread.self) { dueThreads.append(t); dueLists(); return }
+        if k == "thread", let t = decode("thread", DThread.self) { dueThreads.append(t); if pushSeq != nil { dueThreadsHadSeq = true }; dueLists(); return }
         if k == "project", let p = decode("project", DProject.self) { dueProjects.append(p); dueLists(); return }
         flushLists()
         switch k {
@@ -1784,6 +1789,10 @@ final class DataClient {
             }
         case "swarm":
             if let r = o["room"] as? String { swarmMoved[r, default: 0] += 1; swarmsMoved() }
+        case "notifySound":
+            if let s = o["notifySound"] as? Bool { notifySoundEnabled = s }
+            if let v = o["notifySoundVolume"] as? Int { notifySoundVolume = max(0, min(100, v)) }
+            else if let v = o["notifySoundVolume"] as? Double { notifySoundVolume = max(0, min(100, Int(v.rounded()))) }
         case "notify":
             notified(o)
         case "clear":
@@ -1837,6 +1846,7 @@ final class DataClient {
         }
     }
     @ObservationIgnored private var dueThreads: [DThread] = []
+    @ObservationIgnored private var dueThreadsHadSeq = false
     @ObservationIgnored private var dueProjects: [DProject] = []
     @ObservationIgnored private var dueTask: Task<Void, Never>?
     private func dueLists() {
@@ -1844,17 +1854,17 @@ final class DataClient {
         dueTask = Task { [weak self] in try? await Task.sleep(for: .milliseconds(200)); self?.flushLists() }
     }
     /// the held rows, in the order they came: one sort and one change of each list
-    func flushLists() {
+    func flushLists(refreshSections: Bool = true) {
         dueTask?.cancel(); dueTask = nil
         if !dueThreads.isEmpty {
             let due = dueThreads; dueThreads = []
+            let hadSeq = dueThreadsHadSeq; dueThreadsHadSeq = false
             for t in due { deletedThreadsThisSync.remove(t.id) } // it is back: a linked machine's threads go and come with the link
-            var ts = threads; var at = Dictionary(ts.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { a, _ in a })
-            for t in due { if let i = at[t.id] { ts[i] = t } else { at[t.id] = ts.count; ts.append(t) } }
-            threads = ts.sorted { $0.updatedAt > $1.updatedAt }
-            if due.contains(where: \.history) { historyMoved() }
-            sectionsMoved()
-            scheduleSave()
+            let merged = SnapshotReconcile.mergePushedThreads(existing: threads, pushed: due)
+            if merged.changed { threads = merged.threads }
+            if refreshSections && (merged.changed || hadSeq) && due.contains(where: \.history) { historyMoved() }
+            if refreshSections && (merged.changed || hadSeq) { sectionsMoved() }
+            if merged.changed { scheduleSave() }
         }
         if !dueProjects.isEmpty {
             let due = dueProjects; dueProjects = []
@@ -2333,7 +2343,7 @@ final class DataClient {
     func deleteMessage(_ tid: String, _ id: String) async {
         do { _ = try await call("message.delete", MessageDelete.param(thread: tid, id: id), as: DEmpty.self); dropEntry(tid, id) } catch { say(MessageDelete.refusal(error.localizedDescription, post: false)) }
     }
-    /// A room's posts changed by a delete: the open room reads them again.
+    /// A send or deletion invalidated the open room's posts.
     private(set) var roomPostsMoved = 0
     func roomPostDelete(_ room: String, _ id: String) async {
         do { _ = try await call("room.post.delete", MessageDelete.postParam(room: room, id: id), as: DEmpty.self); roomPostsMoved += 1 } catch { say(MessageDelete.refusal(error.localizedDescription, post: true)) }
@@ -2495,13 +2505,14 @@ final class DataClient {
         catch { failure = error.localizedDescription; return false }
     }
     func badgeList() async -> DBadgeList? { try? await call("badge.list") }
-    func projectAct(_ id: String, _ action: String, title: String = "", value: String = "") async {
+    /// `refused`: where a refusal is shown instead of the note, for a sheet that would cover it.
+    func projectAct(_ id: String, _ action: String, title: String = "", value: String = "", refused shown: ((String) -> Void)? = nil) async {
         var p: [String: Any] = ["project": id, "action": action]; if !title.isEmpty { p["title"] = title }; if !value.isEmpty { p["value"] = value }
         do {
             _ = try await call("project.act", p, as: DEmpty.self)
             flushLists()
             if action == "remove" { projects.removeAll { $0.id == id }; threads.removeAll { $0.project == id }; scheduleSave(); await loadSections() } else { await refresh() }
-        } catch { failure = error.localizedDescription }
+        } catch { if let shown { shown(why(error)) } else { refused(error) } }
     }
     func search(_ q: String) async -> DSearch? { try? await call("search", ["q": q]) }
     func buyOf(_ thread: String) async -> DBuy? { guard has("buy") else { return nil }; return (try? await call("thread.buy", ["thread": thread], as: DBuyReply.self))?.buy }
@@ -2703,11 +2714,22 @@ final class DataClient {
     func botDelete(_ bot: String) async { _ = try? await call("bot.delete", ["bot": bot]) as DEmpty; await loadBots() }
     /// Delete room (`room.delete`; the row asked first), and the list is read again.
     func roomDelete(_ room: String) async { _ = try? await call("room.delete", ["room": room]) as DEmpty; await loadBots() }
-    func roomPosts(_ room: String) async -> [DPost] { ((try? await call("room.posts", ["room": room, "limit": 60]) as DPosts)?.posts) ?? [] }
+    // A failed read during reconnect tells us nothing about whether the room is empty,
+    // whereas an explicit `ROOM_DELETED` reply confirms the room was deleted.
+    func roomPosts(_ room: String) async -> RoomRefresh.Outcome<DPost> {
+        do {
+            return .posts(try await call("room.posts", ["room": room, "limit": 60], as: DPosts.self).posts)
+        } catch let e as DError where RoomRefresh.isRoomDeleted(code: e.code) {
+            return .deleted
+        } catch {
+            return .transientFailure
+        }
+    }
     func roomPost(_ room: String, _ text: String, images: [Data] = [], swarm: Bool = false) async throws {
         var params: [String: Any] = ["room": room, "text": text, "clientId": UUID().uuidString]
         if !images.isEmpty { params["attachments"] = Self.attachmentsParam(images) }
         _ = try await call(swarm ? "swarm.post" : "room.post", params, as: DEmpty.self)
+        if !swarm { roomPostsMoved += 1 }
     }
 
     // MARK: swarms (feature swarm, docs/SWARM.md Client data)
@@ -2745,9 +2767,11 @@ final class DataClient {
             if UIApplication.shared.applicationState == .active { SurfaceCenter.shared.toast(SurfaceToast(info: o, title: "", body: "", category: Self.category(o))) }
             return
         }
-        let soundOn = notifySoundEnabled && AppSettings.shared.alertSound && (o["sound"] as? Bool ?? true)
+        if let v = o["soundVolume"] as? Int { notifySoundVolume = max(0, min(100, v)) }
+        else if let v = o["soundVolume"] as? Double { notifySoundVolume = max(0, min(100, Int(v.rounded()))) }
+        let soundOn = notifySoundEnabled && notifySoundVolume > 0 && AppSettings.shared.alertSound && (o["sound"] as? Bool ?? true)
         if UIApplication.shared.applicationState == .active {
-            if needsSoundTracker.takeSlot(enabled: soundOn) { NotifySound.play() }
+            if needsSoundTracker.takeSlot(enabled: soundOn) { NotifySound.play(volume: notifySoundVolume) }
             let t = SurfaceToast(info: o, title: o["title"] as? String ?? "", body: o["body"] as? String ?? "", category: Self.category(o))
             if t.thread != viewing || !t.target.sub.isEmpty { SurfaceCenter.shared.toast(t) }
             return

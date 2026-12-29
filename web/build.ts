@@ -32,6 +32,10 @@ function buildProviderMarksBundle(): string {
   return `export const PROVIDER_MARKS: Record<string, { viewBox: string; d: string }> = ${JSON.stringify(marks)};\n`;
 }
 
+// The design tools' own logos, whole pictures in their own colours: files of their own, asked for only by setup (src/provider-mark.ts makeToolLogo).
+const TOOLS_DIR = join(ROOT, "assets/tools");
+const TOOL_LOGO_NAMES = ["kicad", "tscircuit", "kicad-blood", "solidcraft", "freecad"];
+
 function walkFiles(dir: string): string[] {
   if (!existsSync(dir)) return [];
   const out: string[] = [];
@@ -419,7 +423,7 @@ async function buildInto(outDir: string): Promise<void> {
 
   const tsFiles = walkFiles(SRC_DIR).filter((f) => f.endsWith(".ts"));
   // the pairing page is built apart with its own texts (below): the app does not carry them too
-  const i18nKeys = collectI18nKeys(tsFiles.filter((f) => f !== join(SRC_DIR, "pair.ts")));
+  const i18nKeys = collectI18nKeys(tsFiles.filter((f) => f !== join(SRC_DIR, "pair.ts") && f !== join(SRC_DIR, "cat-lounge.ts")));
   const { source: i18nSource, fingerprint: i18nSubsetSha256 } = buildI18nBundle(i18nKeys);
 
   const i18nPlugin = (source: string): Bun.BunPlugin => ({
@@ -510,6 +514,7 @@ async function buildInto(outDir: string): Promise<void> {
   // Pairing runs before the app loads and uses only literal t() calls in pair.ts.
   // KiCad Web Editor, Solid3D, and Terminal load lazily; build them with only their own i18n subset.
   const pair = join(SRC_DIR, "pair.ts");
+  const lounge = join(SRC_DIR, "cat-lounge.ts");
   const termEntry = join(SRC_DIR, "viewers/terminal.ts");
   const kicadEditorEntry = join(SRC_DIR, "viewers/kicad-editor.ts");
   const solid3dEntry = join(SRC_DIR, "viewers/solid3d.ts");
@@ -517,6 +522,8 @@ async function buildInto(outDir: string): Promise<void> {
     [entrypoints, i18nSource],
     [[join(SRC_DIR, "viewers/viewer-pane.ts")], i18nSource, [viewerSharedPlugin]],
     [[pair], buildI18nBundle(literalI18nKeys([pair])).source],
+    // the cat lounge at the end of Settings, Agents: loaded by the first press on its paw, its words with it
+    [[lounge], buildI18nBundle(literalI18nKeys([lounge])).source],
   ];
   if (existsSync(termEntry)) {
     builds.push([[termEntry], buildI18nBundle(literalI18nKeys([termEntry])).source]);
@@ -579,6 +586,7 @@ async function buildInto(outDir: string): Promise<void> {
     const src = join(ROOT, "assets/web", icon);
     if (existsSync(src)) writeFileSync(join(assetsDir, icon), readFileSync(src));
   }
+  for (const name of TOOL_LOGO_NAMES) writeFileSync(join(assetsDir, `tool-${name}.svg`), readFileSync(join(TOOLS_DIR, `${name}.svg`)));
   const notifyMp3 = join(ROOT, "assets/sounds/notify.mp3");
   if (existsSync(notifyMp3)) writeFileSync(join(assetsDir, "notify.mp3"), readFileSync(notifyMp3));
 
@@ -589,6 +597,7 @@ async function buildInto(outDir: string): Promise<void> {
     ...walkFiles(join(WEB_DIR, "vendor")),
     join(WEB_DIR, "build.ts"),
     ...PROVIDER_MARK_NAMES.map((n) => join(PROVIDERS_DIR, `${n}.svg`)),
+    ...TOOL_LOGO_NAMES.map((n) => join(TOOLS_DIR, `${n}.svg`)),
     join(ROOT, "assets/web/favicon.svg"),
     join(ROOT, "assets/web/favicon-light.svg"),
     join(ROOT, "assets/sounds/notify.mp3"),

@@ -59,11 +59,8 @@ impl Cli {
             None => {
                 let extra = if cfg!(windows) { windows_store_codex_dirs() } else { vec![] };
                 let front = codex_managed_front();
-                if front.is_none() && extra.is_empty() {
-                    std::env::join_paths(search_dirs()).ok()
-                } else {
-                    std::env::join_paths(effective_dirs_with_front(front, search_dirs(), extra)).ok()
-                }
+                let dirs = crate::settings::tools_install::promote_mac_git(effective_dirs_with_front(front, search_dirs(), extra));
+                std::env::join_paths(dirs).ok()
             }
         }
     }
@@ -363,7 +360,7 @@ pub fn usual_dirs_for(home: &Path, windows: bool, mac: bool, env: &dyn Fn(&str) 
         v.extend(node_versions(&var("NVM_HOME").unwrap_or_else(|| appdata.join("nvm")), ""));
         v.push(appdata.join("npm"));
         v.extend(node_versions(&var("FNM_DIR").unwrap_or_else(|| appdata.join("fnm")).join("node-versions"), "installation"));
-        for d in [local.join("Volta/bin"), local.join("agy/bin"), h(".bun/bin"), h(".deno/bin"), local.join("pnpm"), local.join("Yarn/bin")] { v.push(d) }
+        for d in [local.join("Volta/bin"), local.join("agy/bin"), local.join("omp"), local.join("Programs/muse"), h(".bun/bin"), h(".deno/bin"), local.join("pnpm"), local.join("Yarn/bin")] { v.push(d) }
         for d in agents { v.push(h(d)) }
         for d in [h("scoop/shims"), local.join("Microsoft/WinGet/Links"), h(".cargo/bin")] { v.push(d) }
         for k in ["ProgramFiles", "ProgramW6432"] { if let Some(p) = var(k) { v.push(p.join("nodejs")); v.push(p.join("Volta")) } }
@@ -429,7 +426,7 @@ pub fn search_dirs() -> &'static [PathBuf] {
         let mut later: Vec<PathBuf> = std::iter::once(crate::settings::tools_install::tools_dir()).chain(AGENT_DIRS.iter().map(|d| home.join(d))).collect();
         if cfg!(windows) {
             let local = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| home.join("AppData/Local"));
-            later.push(local.join("agy/bin"));
+            later.extend(["agy/bin", "omp", "Programs/muse"].map(|d| local.join(d))); // Antigravity's, Oh My Pi's and Muse Code's own installers
         }
         merge_dirs(&[cur, login_dirs(), usual_dirs(&home), later])
     })
@@ -450,6 +447,16 @@ pub fn unshim(p: &Path, node: &dyn Fn() -> Option<PathBuf>) -> Option<(PathBuf, 
         _ => return None,
     };
     cmd_target(&std::fs::read_to_string(&cmd).ok()?, cmd.parent()?, node)
+}
+/// On Windows, unwrap an npm `.cmd` / `#!/bin/sh` shim directly to its target `.exe` or `node.exe <script>` so background
+/// probes and account/onboard checks never bounce through `cmd.exe` or `bp-sh`/`sh.exe`.
+pub fn unshim_for_probe(cmd: &Path) -> (PathBuf, Vec<String>) {
+    if cfg!(windows) {
+        if let Some((prog, pre)) = unshim(cmd, &|| find_in(search_dirs(), "node", true)) {
+            return (prog, pre);
+        }
+    }
+    (cmd.to_path_buf(), vec![])
 }
 /// What an npm .cmd shim's text starts (see [`unshim`]): the last command that passes `%*` on, its `%dp0%` (the shim's folder) made real.
 /// Both of npm's forms: `"%dp0%\node_modules\...\claude.exe" %*` and `"%_prog%" "%dp0%\node_modules\...\codex.js" %*` (`_prog` is node);
@@ -879,7 +886,7 @@ fn spawn_with(kind: crate::proc::Kind, person: Option<&PersonChild>, program: &P
     // production: the agent runs with the merged PATH (its own children find node, git...); a test's stand-in folder comes first on the hub's own
     let mut path: Option<Vec<PathBuf>> = if person.is_none() && extra_path.is_none() {
         let extra = if cfg!(windows) { windows_store_codex_dirs() } else { vec![] };
-        Some(effective_dirs_with_front(managed_front.clone(), search_dirs(), extra))
+        Some(crate::settings::tools_install::promote_mac_git(effective_dirs_with_front(managed_front.clone(), search_dirs(), extra)))
     } else {
         None
     };

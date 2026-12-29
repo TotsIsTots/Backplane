@@ -1,4 +1,4 @@
-use crate::{delta,wire};
+use crate::{delta,presses,wire};
 use anyhow::{ensure, Context, Result};
 #[cfg(test)] use futures_util::SinkExt;
 use futures_util::StreamExt;
@@ -10,7 +10,7 @@ use tokio_tungstenite::tungstenite::{Message, protocol::WebSocketConfig};
 #[derive(Debug)] pub enum Command {
     Fold { value: String, blocks: Vec<String>, pages: Vec<String> },
     PdfPage { id: u64, generation: u64, hub: String, params: crate::screens::settings::Secret },
-    DockProbe { method: &'static str, params: Value, target: Value }, Rpc(String,crate::screens::settings::Secret,&'static str), Sleep(f64), Select(String), Send(String), Draft(String), DraftAt(String,usize), Action(String,String), /** these files went with a message on the window's own list */ Went(Vec<String>), Page(String), Ask(String,Value,u64), /** read this history page of the thread, then stand on the newest again */ History(String), /** open this subagent's own view over the thread (its call's id; "" goes back to the thread) */ Sub(String), /** switch to another hub in-process without relaunching the app: (ws_url, token_file, paired) */ SwitchHub(String,PathBuf,bool), /** the window uses the files and addresses of the hub `Event::Moved` named: whatever it sent before this was meant for the other hub */ Moved, /** everything before this is written to the hub (or was refused): the window may go */ Bye(std::sync::mpsc::Sender<()>) }
+    DockProbe { method: &'static str, params: Value, target: Value }, Rpc(String,crate::screens::settings::Secret,&'static str), Sleep(f64), Select(String), Send(String), Draft(String), DraftAt(String,usize), Action(String,String), /** a press for the thread it was drawn for (whose.rs): thread, action, value */ For(String,String,String), /** these files went with a message on the window's own list */ Went(Vec<String>), Page(String), Ask(String,Value,u64), /** read this history page of the thread, then stand on the newest again */ History(String), /** open this subagent's own view over the thread (its call's id; "" goes back to the thread) */ Sub(String), /** switch to another hub in-process without relaunching the app: (ws_url, token_file, paired) */ SwitchHub(String,PathBuf,bool), /** the window uses the files and addresses of the hub `Event::Moved` named: whatever it sent before this was meant for the other hub */ Moved, /** everything before this is written to the hub (or was refused): the window may go */ Bye(std::sync::mpsc::Sender<()>) }
 #[derive(Debug)] pub enum Event { /** the hub said it is restarting: its words (`hub.restarting`) */ Restarting(String), /** the hub's system tray asked this window to raise and optionally open a thread or Settings */ TrayAction(String,String), /** the hub's system tray is quitting Backplane cleanly */ TrayQuit, /** the hub put this text in a thread's composer */ Compose(String,String), /** a line that is no error (Intent saved) */ Note(String), /** the hub refused this device's credential: it was revoked */ Unpaired, /** a terminal's output: key, pid (None in a snapshot), bytes, and a snapshot's cols x rows */ Term(String,Option<i32>,Vec<u8>,Option<(usize,usize)>,Option<String>), /** a new connection's greeting: what a terminal printed meanwhile is lost */ Hello, /** the browser helper's tabs of an owner's page (info `browser.tabs.<owner>`, JSON text) */ BrowserTabs(String,String), /** the hub's `hub.offer` (info, a JSON string; "" for none) */ HubOffer(String), /** an embedded KiCad's state (info `editor.kicad.<digest>`, JSON text; "" when gone) */ KicadEditor(String,String), /** an embedded SolidCraft's state (info `editor.solidcraft.<digest>`, JSON text; "" when gone) */ SolidCraftEditor(String,String), /** files KiCad holds back over the person's unsaved edits (info `kicad.reload.<digest>`, JSON text) */ KicadReload(String), /** live KiCad co-editing state and notices (info `kicad.coedit.<digest>`, JSON text) */ KicadCoedit(String), /** a comment sent from KiCad to Backplane (info `kicad.comment.<digest>`, JSON text) */ KicadComment(String), /** KiCad's long jobs (info `kicad.progress.<digest>`, JSON text) */ KicadProgress(String), /** the Backplane KiCad update: info `kicad.update` or `kicad.install` (key, JSON text) */ KicadUpdate(String,String), /** a management panel's info (`mgmt.*`): key, JSON text ("" when gone) */ Mgmt(String,String), /** an `editor.kicad.*` RPC's answer: method and full reply */ KicadReply(String,Value), /** an `editor.solidcraft.*` RPC's answer: method and full reply */ SolidCraftReply(String,Value), /** the connection failed over to the home hub (its key), or came back (None) */ Using(Option<String>), /** the same, before anything goes to that hub: its key while it is the home hub, and its (ws_url, token_file, paired). The worker waits for `Command::Moved` */ Moved(Option<String>,String,PathBuf,bool), /** a person's download in the Browser tab: owner, id, name, error */ BrowserDownload(Value),BrowserTeach(String,bool,String), /** a new browser frame is ready for this owner (`{"t":"shot","bot":...,"n":N}`) */ BrowserShot(String,u64), /** who drives an owner's browser (`info` `drive.<owner>`: "" agent, "takeover", "teach") */ BrowserDrive(String,String), PlotTooBig(usize), /** a direct request's result (the accounts snapshot) */ Data(&'static str,Value), /** a `{"t":"voice"}` frame (screens/voice.rs) */ Voice(Value), /** history.steps' answer */ Steps(Value), /** history.refs' answer: git dir, top, refs lines, board, schematic */ Refs(Value), /** a cross-probe's pieces on canvas slot: (chunk, piece) */ Probe(usize,Vec<(usize,usize)>), /** a schematic's sheets: rows `depth<TAB>leaf<TAB>name<TAB>file` per line, and each sheet file's references (`file<TAB>ref<TAB>ref...` per line) */ Sheets(String,String), /** an agent's viewer_show: thread, kind, path, and the KiCad frame its embedded pane is to show ("" none) */ ViewShow(String,String,String,String,String), /** what a tapped piece is (kicad.info's answer) */ Pick(String), Rpc(&'static str,bool,String), Answer(u64,Value), Plot(Vec<u8>), NetWake, Picture(Value,Timing), /** a typed letter reached the hub and changed nothing that is drawn: the draft it holds now */ DraftSeen(crate::delta::DraftSeen,Timing), Status(String), Accepted, /** a history page read for this cursor (None: its answer went stale) */ Older(String,Option<Value>), /** the star suggestion the hub shows now (null: none) */ Star(Value), /** the one-time telemetry notice the hub offers now (null: none) */ TmNotice(Value), /** the one-time notice that the hub no longer pushes on its own (#1171; null: none) */ GpNotice(Value), Error(String), /** the hub answered, and said no: shown, but the connection is fine */ Refused(String) }
 impl Event {
     /// What the performance overlay calls it.
@@ -96,18 +96,18 @@ fn unnamed(named:bool,keyed:bool,saved:Option<String>,token_here:bool)->Start {
     #[test] fn commands_sent_during_backoff_are_queued_and_switch_hub_interrupts_immediately() {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         rt.block_on(async {
-            let (tx, mut rx) = mpsc::channel(512);
+            let (tx, mut rx) = mpsc::channel(512); let (ev_tx, ev_rx) = async_channel::unbounded();
             let mut queued = VecDeque::new();
             tx.send(Command::Send("hello".into())).await.unwrap();
             tx.send(Command::Select("t42".into())).await.unwrap();
-            assert!(backoff_wait(Duration::from_millis(30), &mut rx, &mut queued).await.is_none());
+            assert!(backoff_wait(Duration::from_millis(30), &mut rx, &mut queued, &VecDeque::new(), &ev_tx).await.is_none());
             /* i18n-ok: test */ assert_eq!(queued.len(), 2, "Send and Select queued during backoff are preserved");
             assert!(matches!(queued.pop_front(), Some(Command::Send(s)) if s == "hello"));
             assert!(matches!(queued.pop_front(), Some(Command::Select(s)) if s == "t42"));
             // 300 Drafts around a Send: consecutive Drafts coalesce and Send survives
             tx.send(Command::Send("must-survive".into())).await.unwrap();
             for i in 0..300 { /* i18n-ok: test */ tx.send(Command::Draft(format!("typing {i}"))).await.unwrap(); }
-            assert!(backoff_wait(Duration::from_millis(40), &mut rx, &mut queued).await.is_none());
+            assert!(backoff_wait(Duration::from_millis(40), &mut rx, &mut queued, &VecDeque::new(), &ev_tx).await.is_none());
             assert_eq!(queued.len(), 2);
             assert!(matches!(queued.pop_front(), Some(Command::Send(s)) if s == "must-survive"));
             /* i18n-ok: test */ assert!(matches!(queued.pop_front(), Some(Command::Draft(s)) if s == "typing 299"));
@@ -115,10 +115,11 @@ fn unnamed(named:bool,keyed:bool,saved:Option<String>,token_here:bool)->Start {
             queued.push_back(Command::Send("old-hub".into()));
             tx.send(Command::SwitchHub("ws://b:3799".into(), PathBuf::from("/tmp/b.token"), true)).await.unwrap();
             let t0 = std::time::Instant::now();
-            let end = backoff_wait(Duration::from_secs(10), &mut rx, &mut queued).await;
+            let end = backoff_wait(Duration::from_secs(10), &mut rx, &mut queued, &VecDeque::new(), &ev_tx).await;
             /* i18n-ok: test */ assert!(t0.elapsed() < Duration::from_secs(1), "SwitchHub wakes backoff immediately");
             assert!(matches!(end, Some(SessionEnd::Switch(ws, _, true)) if ws == "ws://b:3799"));
             /* i18n-ok: test */ assert!(queued.is_empty(), "old-hub queued commands are cleared on SwitchHub");
+            assert!(matches!(ev_rx.try_recv(), Ok(Event::Data("press-lost", t)) if t == crate::i18n::t("gpui.press.moved")) && ev_rx.is_empty());
         });
     }
 }
@@ -170,6 +171,8 @@ struct View {
     /// The files that wait above the box and the hub has not confirmed on this connection.
     ends:crate::screens::attach_ends::Ends,
     files:Option<Files>,
+    /// What needs an open view (a press, a Send) waits here while `view.open` is on its way. A line that breaks meanwhile leaves in it what `presses::keeps`.
+    waits:VecDeque<Command>,
 }
 /// A connection's watch (the board, schematic or 3D page the hub draws for it) ends with it. The hub sends the order to watch again with a
 /// connection's first picture, unless the session's mark `@view.at` says that is done: kept over a reconnect it was, and no save showed until the
@@ -228,7 +231,7 @@ impl View {
     fn new(config:&Config)->Self {let mut v=Self::fresh(config);let reopen=crate::local::Local::load().default_view!="list"; let saved_view=crate::screens::place::take_view(); if let (true,Some((target,session)))=(reopen,saved_view){v.target=target;v.session=crate::screens::place::opened_session(&session,millis());v.restored=Restore::First;}v}
     fn fresh(config:&Config)->Self {Self {launcher:config.launched,at:None,left:None,again:None,asked_again:0,restored:Restore::None,saved:None,drawn:false,rpcs:BTreeMap::new(),asks:BTreeMap::new(),hub:crate::pairing::http_of(&config.hub),cid:note_cid(format!("gpui-{}-{}",std::process::id(),millis())),
         greeting:Value::Null,target:json!({"kind":"recent","id":""}),session:json!({"sel":"","rid":millis(),"drafts":{},"open":{},"adding":false,"panel":false,"info":{}}),
-        view_id:String::new(),revision:0,next:(1_u64<<47)+millis(),pending:HashMap::new(),outgoing:HashMap::new(),rpc_names:BTreeMap::new(),dirty:false,controls:HashMap::new(),sent:BTreeMap::new(),paging:None,want_pages:VecDeque::new(),older_on:false,older_reqs:Default::default(),send_reqs:Default::default(),draft_reqs:Default::default(),as_drawn:Default::default(),greeted:None,follow:Follow::default(),ends:Default::default(),files:None,req_draft:BTreeMap::new(),offered:BTreeMap::new(),bases:delta::Bases::default()}}
+        view_id:String::new(),revision:0,next:(1_u64<<47)+millis(),pending:HashMap::new(),outgoing:HashMap::new(),rpc_names:BTreeMap::new(),dirty:false,controls:HashMap::new(),sent:BTreeMap::new(),paging:None,want_pages:VecDeque::new(),older_on:false,older_reqs:Default::default(),send_reqs:Default::default(),draft_reqs:Default::default(),as_drawn:Default::default(),greeted:None,follow:Follow::default(),waits:VecDeque::new(),ends:Default::default(),files:None,req_draft:BTreeMap::new(),offered:BTreeMap::new(),bases:delta::Bases::default()}}
     /// What the window sent and no hub gets any more, because the connection moves. Files that went with a message still did: they are not above that hub's boxes.
     fn dropped(&mut self,queued:&mut VecDeque<Command>) {for c in queued.drain(..) {if let Command::Went(paths)=c {self.ends.went(&paths);}}}
     /// `left`, kept for the hub at `hub` when this is its view: a third hub picked during a move finds the address of the second already, with the first one's view.
@@ -306,6 +309,9 @@ impl View {
         self.left=Some(self.draft_key());self.target=to;self.session["sel"]=sel;self.session["sub"]=json!("");
         Some(self.request("view.open",json!({})))
     }
+    /// A press drawn for thread `of`, while the window is on its way back from a refused open: is it for another thread than the one it goes back to?
+    /// It is dropped here and said, and not left to the hub: one from before `of` would carry it out on the thread gone back to.
+    fn strays(&self,of:&str)->bool {self.left.is_some()&&unqualify(self.session["sel"].as_str().unwrap_or(""))!=of}
     /// A command of the hub's is about to go out: what it does to the watch. False: it waits (`hold`). `thread`: the picture the command came with (None: it
     /// was not drawn); a layout's tiles are bound to their sources from it, when the watch goes out.
     fn follow(&mut self,request:&mut Value,hold:bool,thread:Option<&Value>,dock:&mut Option<(u64,Value)>,announce:&mut bool)->bool {
@@ -484,6 +490,7 @@ impl View {
                 /* i18n-ok: test */ assert!(end.is_none() && matches!(queued.make_contiguous(), [Command::Went(p)] if *p == ["/late.png"]), "only which files went is kept");
                 /* i18n-ok: test */ assert!(matches!(rx.try_recv(), Ok(Command::Action(_, v)) if v == "on this hub"), "only what was pressed after the move is left");
                 assert!(rx.try_recv().is_err());
+                /* i18n-ok: test */ assert!(matches!(ev_rx.try_recv(), Ok(Event::Data("press-lost", t)) if t == crate::i18n::t("gpui.press.moved")) && ev_rx.is_empty(), "said once, after the move");
             }
             // the person chooses a hub while it moves: the choice counts
             let (tx, mut rx) = mpsc::channel(16); let (ev_tx, _ev_rx) = async_channel::unbounded(); let mut queued = VecDeque::new();
@@ -933,7 +940,7 @@ impl View {
         });
     }
     /// What a window did with the refusals of a stand-in hub: what it asked for (method, target), the drafts of its last request, and what it told the person.
-    struct Refusals { asked: Vec<(String, String)>, drafts: Value, said: Vec<String> }
+    struct Refusals { asked: Vec<(String, String)>, /** action, value and thread named of each press */ pressed: Vec<Value>, drafts: Value, said: Vec<String> }
     /// The window shows t1, then come `presses`; `no(method, thread, how often that was asked)` is the hub's refusal from there on, given after 100 ms, so that
     /// every press is in before it. After each view it opens the hub says `view.changed` once, as when anything in the sidebar moves. Ends after `n` requests.
     fn refusals(presses: Vec<Command>, n: usize, no: fn(&str, &str, usize) -> Option<Value>) -> Refusals {
@@ -949,7 +956,7 @@ impl View {
                 let (tcp, _) = listener.accept().await.unwrap();
                 let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
                 ws.send(Message::Text(json!({"t":"view","version":1,"renderer":"mobile","generation":"1","epoch":"e1"}).to_string().into())).await.unwrap();
-                let (mut asked, mut drafts) = (Vec::<(String, String)>::new(), Value::Null);
+                let (mut asked, mut pressed, mut drafts) = (Vec::<(String, String)>::new(), vec![], Value::Null);
                 while asked.len() < n {
                     let Some(req) = next_req(&mut ws).await else { break };
                     let (m, id) = (req["m"].as_str().unwrap_or("").to_string(), req["p"]["target"]["id"].as_str().unwrap_or("").to_string());
@@ -959,6 +966,7 @@ impl View {
                         drafts = req["p"]["session"]["drafts"].clone();
                         let nth = asked.iter().filter(|a| a.0 == m && a.1 == id).count();
                         asked.push((m.clone(), id.clone()));
+                        if m == "view.action" { pressed.push(json!([req["p"]["action"], req["p"]["value"], req["p"]["of"]])); }
                         if let Some(error) = no(&m, &id, nth) {
                             tokio::time::sleep(Duration::from_millis(100)).await;
                             ws.send(Message::Text(json!({"t":"reply","id":req["id"],"ok":false,"error":error}).to_string().into())).await.unwrap();
@@ -968,7 +976,7 @@ impl View {
                     ws.send(view_reply(&req, &srv_hub, json!({"thread":{"id":id}}))).await.unwrap();
                     if on && m == "view.open" { ws.send(Message::Text(json!({"t":"view.changed","generation":"1","epoch":"e1","viewId":"v1","target":req["p"]["target"]}).to_string().into())).await.unwrap(); }
                 }
-                (asked, drafts)
+                (asked, pressed, drafts)
             });
             let mut cfg = test_config();
             cfg.hub = format!("ws://127.0.0.1:{port}");
@@ -983,11 +991,11 @@ impl View {
             assert_eq!(next_picture(&ev_rx).await["shown"]["thread"]["id"], "t1");
             watching.store(true, std::sync::atomic::Ordering::Relaxed);
             for c in presses { cmd_tx.send(c).await.unwrap(); }
-            let (asked, drafts) = tokio::time::timeout(Duration::from_secs(20), server).await.expect("the window asked for no more").unwrap();
+            let (asked, pressed, drafts) = tokio::time::timeout(Duration::from_secs(20), server).await.expect("the window asked for no more").unwrap();
             drop(cmd_tx); let _ = sess.await;
             let mut said = Vec::new();
-            while let Ok(e) = ev_rx.try_recv() { match e { Event::Refused(_) => said.push("refused".into()), Event::Compose(th, text) => said.push(format!("{th}: {text}")), Event::Data("to-list", left) => said.push(format!("list, not {left}")), _ => {} } } // i18n-ok: test
-            Refusals { asked, drafts, said }
+            while let Ok(e) = ev_rx.try_recv() { match e { Event::Refused(_) => said.push("refused".into()), Event::Note(n) => said.push(n), Event::Compose(th, text) => said.push(format!("{th}: {text}")), Event::Data("to-list", left) => said.push(format!("list, not {left}")), _ => {} } } // i18n-ok: test
+            Refusals { asked, pressed, drafts, said }
         })
     }
     fn ask(m: &str, id: &str) -> (String, String) { (m.into(), id.into()) }
@@ -1013,6 +1021,28 @@ impl View {
         let r = refusals(vec![Command::Select("gone".into()), Command::Action("answer".into(), "q1|yes".into())], 4, |_, id, _| is_gone(id, "gone"));
         assert_eq!(r.asked[..2], [ask("view.open", "gone"), ask("view.open", "t1")]);
         assert!(r.asked[2..].contains(&ask("view.action", "t1")), "{:?}", r.asked);
+    }
+    /// The command the window makes of a press on a button drawn for thread `of`.
+    fn press(of: &str, action: &str, value: &str) -> Command { crate::whose::press(of, action, value) }
+    /// Pressed on the thread that the hub then refuses to open: it goes to no other, and the person is told.
+    #[test] fn a_press_for_a_refused_thread_goes_to_no_other_and_is_said() {
+        let r = refusals(vec![Command::Select("gone".into()), press("gone", "revert", "confirm"), press("gone", "git", "commit_push")], 3, |_, id, _| is_gone(id, "gone"));
+        assert_eq!(r.asked, [ask("view.open", "gone"), ask("view.open", "t1"), ask("view.update", "t1")]);
+        assert_eq!(r.said, ["refused", "Nothing was changed: that button was for a thread that is no longer open here. Open it and press again."]); // i18n-ok: test
+    }
+    /// Pressed on t1, still drawn while the refused thread was asked for: the window goes back to t1, and the press goes through there, by its name.
+    #[test] fn a_press_for_the_thread_gone_back_to_goes_out_there() {
+        let r = refusals(vec![Command::Select("gone".into()), press("t1", "revert", "confirm"), Command::Action("answer".into(), "q1|yes".into())], 4, |_, id, _| is_gone(id, "gone"));
+        assert_eq!(r.asked[..2], [ask("view.open", "gone"), ask("view.open", "t1")]);
+        assert_eq!(r.pressed[0], json!(["revert", "confirm", "t1"]));
+        assert_eq!(r.said, ["refused"]);
+    }
+    /// Pressed after the refusal, before the view gone back to is there: for that one it waits, for any other it is dropped. No refusal: the hub decides.
+    #[test] fn on_the_way_back_only_a_press_for_the_thread_gone_back_to_waits() {
+        let mut v = View::fresh(&test_config()); v.session["sel"] = json!("t1");
+        assert!(!v.strays("gone") && !v.strays("t1"));
+        v.left = Some("gone".into()); assert!(v.strays("gone") && !v.strays("t1"));
+        v.session["sel"] = json!(""); assert!(v.strays("gone") && v.strays("t1"), "the list has no thread"); // i18n-ok: test
     }
     /// The thread on show deleted elsewhere: the window asks for it once more and then goes to the list, and lives there.
     #[test] fn a_shown_thread_that_is_deleted_gives_way_to_the_list() {
@@ -1119,6 +1149,120 @@ impl View {
             drop(cmd_tx);
             assert!(matches!(sess.await.unwrap().unwrap(), SessionEnd::Quit));
             server.await.unwrap();
+        });
+    }
+    /// How a line of the stand-in hub ends: before its greeting (503, still starting), before it answered the view, after so many presses were read, or once all is still.
+    #[derive(Clone, Copy)] enum Ends { Starting, Early, After(usize), Quiet }
+    /// The hub goes away with t1 open, `presses` are made, then it comes back for these `lines`. What it was asked on each, and what the person was told.
+    fn pressed_away(presses: Vec<Command>, lines: Vec<Ends>) -> (Vec<Vec<Value>>, Vec<String>) {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        rt.block_on(async {
+            let tok = TempToken::new("pressed-away");
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(); let at = listener.local_addr().unwrap(); let srv_hub = format!("http://{at}");
+            async fn greet(l: &tokio::net::TcpListener) -> tokio_tungstenite::WebSocketStream<tokio::net::TcpStream> {
+                let mut ws = loop { let (tcp, _) = l.accept().await.unwrap(); if let Ok(ws) = tokio_tungstenite::accept_async(tcp).await { break ws } }; // (else another program's look at the port)
+                ws.send(Message::Text(json!({"t":"view","version":1,"renderer":"mobile","generation":"1","epoch":"e1"}).to_string().into())).await.unwrap(); ws
+            }
+            let mut cfg = test_config(); cfg.hub = format!("ws://{at}"); cfg.token_file = tok.0.clone();
+            let (tx, rx) = connect(cfg);
+            let told = tokio::spawn(async move { let mut said = vec![]; while let Ok(e) = rx.recv().await { match e { Event::Refused(t) | Event::Note(t) => said.push(t), Event::Data("press-lost", t) => said.push(t.as_str().unwrap().into()), _ => {} } } said });
+            tx.send(Command::Select("t1".into())).await.unwrap();
+            let mut ws = greet(&listener).await;
+            loop {
+                let req = next_req(&mut ws).await.unwrap(); if req["m"] != "view.open" { continue }
+                ws.send(view_reply(&req, &srv_hub, json!({"thread": {"id": req["p"]["target"]["id"]}}))).await.unwrap();
+                if req["p"]["target"]["id"] == "t1" { break }
+            }
+            drop(ws); drop(listener); tokio::time::sleep(Duration::from_millis(100)).await;
+            for p in presses { tx.try_send(p).expect("the window's own channel is full"); tokio::time::sleep(Duration::from_millis(1)).await; } // i18n-ok: test
+            let listener = tokio::net::TcpListener::bind(at).await.unwrap(); let mut all = vec![];
+            for end in lines {
+                if let Ends::Starting = end {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let (mut tcp, _) = listener.accept().await.unwrap(); let _ = tcp.read(&mut [0u8; 4096]).await;
+                    tcp.write_all(b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\nContent-Length: 0\r\n\r\n").await.unwrap(); continue // i18n-ok: test
+                }
+                let mut ws = greet(&listener).await; let mut got: Vec<Value> = vec![];
+                while let Ok(Some(req)) = tokio::time::timeout(Duration::from_millis(1500), next_req(&mut ws)).await {
+                    if !req["m"].as_str().is_some_and(|m| m.starts_with("view.")) { continue }
+                    got.push(req.clone());
+                    // (every press is in the window's hands before the first view is answered, or the line breaks)
+                    if got.len() == 1 { tokio::time::sleep(Duration::from_millis(300)).await; if let Ends::Early = end { break } }
+                    if matches!(end, Ends::After(n) if actions(&got).len() >= n) { break }
+                    if ws.send(view_reply(&req, &srv_hub, json!({"thread": {"id": req["p"]["target"]["id"]}}))).await.is_err() { break }
+                }
+                all.push(got);
+            }
+            drop(tx); (all, told.await.unwrap())
+        })
+    }
+    /// The presses among `got`: the thread of the view each went to, and its value.
+    fn actions(got: &[Value]) -> Vec<String> {
+        got.iter().filter(|r| r["m"] == "view.action").map(|r| format!("{} {}", r["p"]["target"]["id"].as_str().unwrap_or(""), r["p"]["value"].as_str().unwrap_or(""))).collect()
+    }
+    fn act(action: &str, value: &str) -> Command { Command::Action(action.into(), value.into()) }
+    fn settings(n: usize) -> Vec<Command> { (0..n).map(|i| act("setting", &format!("k{i}=1"))).collect() }
+    fn mixed() -> Vec<Command> {
+        vec![act("setting", "a=1"), Command::Draft("one".into()), press("t1", "revert", "confirm"), act("interrupt", "t1"), Command::Draft("two".into()), Command::Select("t2".into()), act("row-delete", "t3"),
+            Command::Draft("three".into()), act("row-pin", "t4"), act("todo-check", "5"), Command::Select("t1".into()), Command::Draft("four".into()), act("setting", "b=1")]
+    }
+    #[test] fn of_300_presses_with_the_hub_away_each_is_done_once_or_said() {
+        let (got, said) = pressed_away(settings(300), vec![Ends::Quiet]);
+        assert_eq!(actions(&got[0]), (0..256).map(|i| format!("t1 k{i}=1")).collect::<Vec<_>>()); assert_eq!(said, vec![crate::i18n::t("gpui.press.away"); 44]); // i18n-ok: test
+    }
+    /// A hub that restarts, and two lines that break before the view is there: every setting is done, once, in order, and there is nothing to say.
+    #[test] fn presses_outlive_a_hub_that_restarts_and_lines_that_break_before_the_view() {
+        let (got, said) = pressed_away(settings(100), vec![Ends::Starting, Ends::Early, Ends::Early, Ends::Quiet]);
+        assert_eq!(actions(&got.concat()), (0..100).map(|i| format!("t1 k{i}=1")).collect::<Vec<_>>()); assert_eq!(said, [""; 0]); // i18n-ok: test
+    }
+    /// What the hub has read is never sent again, answered or not.
+    #[test] fn a_line_that_breaks_while_presses_go_repeats_none() {
+        let (got, _) = pressed_away(settings(100), vec![Ends::After(20), Ends::Quiet]);
+        let all = actions(&got.concat()); assert!(all.len() >= 20 && all.iter().collect::<BTreeSet<_>>().len() == all.len(), "{all:?}");
+    }
+    /// One ordinary break: the hub is asked the same, in the same order, as before `presses.rs` was there (this list was taken from that window). A Stop, a
+    /// revert and a delete pressed while it was away still go.
+    #[test] fn after_one_break_the_hub_is_asked_what_it_always_was() {
+        let (got, said) = pressed_away(mixed(), vec![Ends::Quiet]);
+        let asked: Vec<String> = got[0].iter().map(|r| { let p = &r["p"]; format!("{} {} {} {} of={} draft={}", r["m"].as_str().unwrap(), p["target"]["id"].as_str().unwrap(), p["action"].as_str().unwrap_or("-"), p["value"].as_str().unwrap_or("-"), p["of"].as_str().unwrap_or("-"), p["session"]["drafts"][p["target"]["id"].as_str().unwrap()].as_str().unwrap_or("-")) }).collect(); // i18n-ok: test
+        assert_eq!(asked, ["view.open t1 - - of=- draft=-", "view.open t2 - - of=- draft=-", "view.open t1 - - of=- draft=two", "view.action t1 setting a=1 of=- draft=two", "view.action t1 revert confirm of=t1 draft=two", "view.action t1 interrupt t1 of=- draft=two", "view.action t1 row-delete t3 of=- draft=two", "view.action t1 row-pin t4 of=- draft=two", "view.action t1 todo-check 5 of=- draft=two", "view.action t1 setting b=1 of=- draft=two"]); // i18n-ok: test
+        assert_eq!(said, [""; 0]);
+    }
+    /// A second break before the view: what names its own thread is done once, on that one; what was for that moment or for the thread on show is not done, and that is said.
+    #[test] fn after_a_second_break_only_what_names_its_own_thread_is_done_and_the_rest_is_said() {
+        let (got, said) = pressed_away(mixed(), vec![Ends::Early, Ends::Quiet]);
+        assert_eq!(actions(&got.concat()), ["t1 a=1", "t1 t4", "t1 b=1"]); assert_eq!(said, [crate::i18n::t("gpui.press.away")]);
+    }
+    /// Revert pressed on A while its view is not open, then B opened: the press goes out in B's view and still says it was for A, which the hub
+    /// refuses (present/screen.rs `a_press_for_another_thread_changes_nothing_and_says_so`).
+    #[test] fn a_press_that_waited_still_names_its_thread() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let tok = TempToken::new("press-thread");
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let srv_hub = format!("http://127.0.0.1:{port}");
+            let server = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap(); let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                ws.send(Message::Text(json!({"t":"view","version":1,"renderer":"mobile","generation":"1","epoch":"e1"}).to_string().into())).await.unwrap();
+                let mut pressed = vec![];
+                while pressed.len() < 2 {
+                    let Some(req) = next_req(&mut ws).await else { break };
+                    let p = &req["p"];
+                    // A's view never opens: only the one the person went to does
+                    if p["target"]["id"] != "b" { continue }
+                    if req["m"] == "view.action" { pressed.push(json!([p["action"], p["value"], p["of"]])); }
+                    if req["m"].as_str().is_some_and(|m| m.starts_with("view.")) { ws.send(view_reply(&req, &srv_hub, json!({"thread": {"id": "b"}}))).await.unwrap(); }
+                }
+                pressed
+            });
+            let mut cfg = test_config(); cfg.hub = format!("ws://127.0.0.1:{port}"); cfg.token_file = tok.0.clone();
+            let mut v = View::fresh(&cfg); v.target = json!({"kind":"thread","id":"a"}); let mut queued = VecDeque::new();
+            let (cmd_tx, mut cmd_rx) = mpsc::channel(8); let (ev_tx, _ev_rx) = async_channel::unbounded();
+            for c in [press("a", "revert", "confirm"), Command::Select("b".into()), Command::Action("view".into(), "diff".into())] { cmd_tx.send(c).await.unwrap(); }
+            let _ = session(&cfg, &mut cmd_rx, &mut queued, &ev_tx, &mut v, None).await;
+            assert_eq!(server.await.unwrap(), [json!(["revert", "confirm", "a"]), json!(["view", "diff", null])]); // i18n-ok: test
+            drop(cmd_tx);
         });
     }
     /// A picture above the box when the line drops: the next connection, which knows of none, is told of it before the message that waited goes out,
@@ -1596,6 +1740,8 @@ async fn backoff_wait(
     delay: Duration,
     commands: &mut mpsc::Receiver<Command>,
     queued: &mut VecDeque<Command>,
+    waits: &VecDeque<Command>,
+    events: &async_channel::Sender<Event>,
 ) -> Option<SessionEnd> {
     let sleep = tokio::time::sleep(delay);
     tokio::pin!(sleep);
@@ -1604,25 +1750,11 @@ async fn backoff_wait(
             _ = &mut sleep => return None,
             cmd = commands.recv() => match cmd {
                 Some(Command::SwitchHub(ws, token_file, paired)) => {
+                    if queued.iter().chain(waits).any(presses::counts) { presses::say(events, "gpui.press.moved").await; }
                     queued.retain(|c| matches!(c, Command::Went(_))); // whose files they were is known until the switch
                     return Some(SessionEnd::Switch(ws, token_file, paired));
                 }
-                Some(c @ (Command::Draft(_) | Command::DraftAt(_, _))) => {
-                    if matches!(queued.back(), Some(Command::Draft(_) | Command::DraftAt(_, _))) {
-                        *queued.back_mut().unwrap() = c;
-                    } else {
-                        if queued.len() >= 256 {
-                            if let Some(i) = queued.iter().position(|c| matches!(c, Command::Draft(_) | Command::DraftAt(_, _))) { queued.remove(i); } else { queued.pop_front(); }
-                        }
-                        queued.push_back(c);
-                    }
-                }
-                Some(other) => {
-                    if queued.len() >= 256 {
-                        if let Some(i) = queued.iter().position(|c| matches!(c, Command::Draft(_) | Command::DraftAt(_, _))) { queued.remove(i); } else { queued.pop_front(); }
-                    }
-                    queued.push_back(other);
-                }
+                Some(c) => presses::away(queued, events, c).await,
                 None => return Some(SessionEnd::Quit),
             }
         }
@@ -1633,17 +1765,19 @@ async fn backoff_wait(
 /// Which files went with a message is left in `queued`, for the hub they are on.
 /// None: it has changed over. Some: the person chose a hub meanwhile, or the window closed.
 async fn change_over(home:Option<String>,cfg:&Config,queued:&mut VecDeque<Command>,commands:&mut mpsc::Receiver<Command>,events:&async_channel::Sender<Event>)->Option<SessionEnd> {
-    queued.retain(|c|matches!(c,Command::Went(_)));
+    let mut left=queued.iter().any(presses::counts);queued.retain(|c|matches!(c,Command::Went(_)));
     let _=events.send(Event::Moved(home,cfg.hub.clone(),cfg.token_file.clone(),cfg.paired)).await;
-    loop {
+    let end=loop {
         match commands.recv().await {
-            Some(Command::Moved)=>return None,
-            Some(Command::SwitchHub(ws,token_file,paired))=>return Some(SessionEnd::Switch(ws,token_file,paired)),
+            Some(Command::Moved)=>break None,
+            Some(Command::SwitchHub(ws,token_file,paired))=>break Some(SessionEnd::Switch(ws,token_file,paired)),
             Some(c @ Command::Went(_))=>queued.push_back(c),
-            Some(_)=>{}
+            Some(c)=>left|=presses::counts(&c),
             None=>return Some(SessionEnd::Quit),
         }
-    }
+    };
+    if left {presses::say(events,"gpui.press.moved").await;}
+    end
 }
 pub fn connect(mut config:Config)->(Sender<Command>,async_channel::Receiver<Event>) {
     crate::screens::place::open(&config);
@@ -1686,7 +1820,7 @@ pub fn connect(mut config:Config)->(Sender<Command>,async_channel::Receiver<Even
                 if let Err(error)=&r { if let Some(next)=failover(&config,&cfg,on_home.as_deref(),down.map_or(Duration::ZERO,|d|d.elapsed()),format!("{error:#}")=="home:back"||(on_home.is_some()&&refused(true,error))).await {
                     let from=cfg.hub.clone();
                     match next {Some((key,ws,cred))=>{cfg.hub=ws;cfg.token_file=cred;cfg.paired=true;on_home=Some(key);}None=>{cfg=config.clone();on_home=None;}}
-                    waits.reset();down=None;
+                    waits.reset();down=None;queued.append(&mut view.waits); // (given up with the rest, and said)
                     let end=change_over(on_home.clone(),&cfg,&mut queued,&mut commands,&events).await;
                     view.dropped(&mut queued);saved_targets.insert(from,view.left());
                     match end {
@@ -1710,11 +1844,12 @@ pub fn connect(mut config:Config)->(Sender<Command>,async_channel::Receiver<Even
                     }
                     Err(error) if refused(cfg.paired,&error)=>{let _=events.send(Event::Unpaired).await;break;}
                     Err(error)=>{ // Never log the handshake URL or its credential.
+                        let lost=presses::broke(&mut view.waits);
                         if let Some(secs)=parse_net_sleep_secs(&format!("{error:#}")) {
                             // the e2e harness's net_sleep: the socket is gone for `secs`, then the normal reconnect runs
                             /* i18n-ok: connection status, compared with Connected; drawn through trs */ let _=events.send(Event::Status("Disconnected (net_sleep)".into())).await;
                             view.reset_connection();
-                            tokio::time::sleep(Duration::from_secs_f64(secs)).await;let _=events.send(Event::NetWake).await;waits.reset();continue;
+                            tokio::time::sleep(Duration::from_secs_f64(secs)).await;let _=events.send(Event::NetWake).await;if lost {presses::say(&events,"gpui.press.away").await;}waits.reset();continue;
                         }
                         let token=std::fs::read_to_string(&cfg.token_file).unwrap_or_default();let mut text=format!("{error:#}");if !token.trim().is_empty(){text=text.replace(token.trim(),"<token>");}eprintln!("GPUI_LOG {{\"disconnect\":{}}}",serde_json::Value::String(text));
                         view.reset_connection();
@@ -1728,7 +1863,8 @@ pub fn connect(mut config:Config)->(Sender<Command>,async_channel::Receiver<Even
                         } else {
                             let _ = events.send(Event::Error(disconnected_text())).await;
                         }
-                        match backoff_wait(wait, &mut commands, &mut queued).await {
+                        if lost {presses::say(&events,"gpui.press.away").await;}
+                        match backoff_wait(wait, &mut commands, &mut queued, &view.waits, &events).await {
                             Some(SessionEnd::Quit) => return,
                             Some(SessionEnd::Switch(ws, token_file, paired)) => {
                                 apply_switch(&mut config,&mut cfg,&mut view,&mut on_home,&mut down,&mut waits,&mut saved_targets,&mut queued,ws,token_file,paired);
@@ -1826,8 +1962,6 @@ async fn session(config:&Config,commands:&mut mpsc::Receiver<Command>,queued:&mu
     // must not take its document path along to a replacement connection.
     let pdf_generation = rpc_id();
     let mut pdf_page = None;
-    // Commands that require an open `view_id` (Send, Page) wait here while `view.open` is in flight instead of aborting the session.
-    let mut wait_view: VecDeque<Command> = VecDeque::new();
     loop {
         if let Some(files)=v.files_changed() {let _=events.send(Event::Data("files",files)).await;}
         if announce {
@@ -1842,13 +1976,13 @@ async fn session(config:&Config,commands:&mut mpsc::Receiver<Command>,queued:&mu
             if !v.view_id.is_empty() {
                 if let Some(path) = v.ends.stale(&v.session) { return Some(Command::Action("detach".into(), path)); }
                 if let Some(end) = v.ends.due() { return Some(Command::Action("attach-end".into(), end)); }
-                if !v.ends.telling() { if let Some(c) = wait_view.pop_front() { return Some(c); } }
+                if !v.ends.telling() { if let Some(c) = v.waits.pop_front() { return Some(c); } }
             }
             if let Some(c)=queued.pop_front() { Some(c) } else { commands.recv().await }
         }, if !v.greeting.is_null()=>{
             let Some(command)=command else{return Ok(SessionEnd::Quit)};
             if let Command::Sleep(s)=&command {anyhow::bail!("net_sleep:{s}");}
-            if let Command::SwitchHub(ws,token_file,paired)=command {wait_view.clear();return Ok(SessionEnd::Switch(ws,token_file,paired));}
+            if let Command::SwitchHub(ws,token_file,paired)=command {if queued.iter().chain(&v.waits).any(presses::counts) {presses::say(events,"gpui.press.moved").await;}return Ok(SessionEnd::Switch(ws,token_file,paired));}
             prof_only!{if let Some((name,awaits))=crate::devprof::interaction_of(&command){crate::devprof::sent(name,awaits);}}
             if matches!(command,Command::Moved) {continue} // the answer to a move that a choice of the person overtook
             let mut request=match command {
@@ -1869,21 +2003,22 @@ async fn session(config:&Config,commands:&mut mpsc::Receiver<Command>,queued:&mu
                 Command::Ask(m,p,tag)=>{static ASK:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1<<31);let id=ASK.fetch_add(1,std::sync::atomic::Ordering::Relaxed);insert_bounded(&mut v.asks,64,id,tag);json!({"id":id,"m":m,"p":p})},
                 Command::Sub(key)=>{v.session["sub"]=json!(key);if v.view_id.is_empty(){continue;}v.request("view.update",json!({}))},
                 Command::Select(id)=>{let id=unqualify(&id);v.left=None;v.again=None;v.asked_again=0;v.want_pages.clear();v.target=json!({"kind":"thread","id":id});v.session["sel"]=json!(id);v.session["sub"]=json!("");if let Some(m)=v.session["drafts"].as_object_mut(){m.remove(&format!("@caret:{id}"));}v.view_id.clear();v.request("view.open",json!({}))},
-                Command::Went(paths)=>{use crate::screens::attach_ends::named;v.ends.went(&paths);wait_view.retain(|c|!matches!(c,Command::Action(a,end) if a=="attach-end"&&named(end).is_some_and(|(_,p)|paths.contains(&p))));continue;},
-                Command::Send(text)=>{if v.left.is_some() {let _=events.send(Event::Refused(crate::i18n::t("gpui.hub.view.notready"))).await;continue;}if v.view_id.is_empty()||v.ends.telling(){if wait_view.len()<64{wait_view.push_back(Command::Send(text));}continue;}if text.len()>wire::TEXT_MAX {let _=events.send(Event::Refused(crate::i18n::t("gpui.hub.text.long"))).await;continue;}let id=v.draft_key();v.session["drafts"][id]=json!(text);let req=v.request("view.action",json!({"action":"send","value":""}));if let Some(rid)=req["id"].as_u64(){insert_bounded_set(&mut v.send_reqs,64,rid);}req},
+                Command::Went(paths)=>{use crate::screens::attach_ends::named;v.ends.went(&paths);v.waits.retain(|c|!matches!(c,Command::Action(a,end) if a=="attach-end"&&named(end).is_some_and(|(_,p)|paths.contains(&p))));continue;},
+                Command::Send(text)=>{if v.left.is_some() {let _=events.send(Event::Refused(crate::i18n::t("gpui.hub.view.notready"))).await;continue;}if v.view_id.is_empty()||v.ends.telling(){presses::wait(&mut v.waits,events,Command::Send(text)).await;continue;}if text.len()>wire::TEXT_MAX {let _=events.send(Event::Refused(crate::i18n::t("gpui.hub.text.long"))).await;continue;}let id=v.draft_key();v.session["drafts"][id]=json!(text);let req=v.request("view.action",json!({"action":"send","value":""}));if let Some(rid)=req["id"].as_u64(){insert_bounded_set(&mut v.send_reqs,64,rid);}req},
                 // typed while the view is not open (reconnecting): kept in the session the next view.open carries; a view.action now would name no view (STALE_VIEW)
                 Command::Draft(text)=>{if let Some(id)=&v.left {v.session["drafts"][id]=json!(text);continue;}let caret=text.len();let (text,caret)=View::told_draft(text,caret);let id=v.draft_key();if !id.is_empty(){v.session["drafts"][format!("@caret:{id}")]=json!(caret.to_string());}v.session["drafts"][id]=json!(text);if v.view_id.is_empty(){continue;}v.draft(text)},
                 Command::DraftAt(text,caret)=>{if let Some(id)=&v.left {v.session["drafts"][id]=json!(text);continue;}let (text,caret)=View::told_draft(text,caret);let id=v.draft_key();if !id.is_empty(){v.session["drafts"][format!("@caret:{id}")]=json!(caret.to_string());}v.session["drafts"][id]=json!(text);if v.view_id.is_empty(){continue;}v.draft(text)},
                 Command::Fold { value, blocks, pages } => {
                     if v.view_id.is_empty() {
-                        if wait_view.len()<64 { wait_view.push_back(Command::Fold { value, blocks, pages }); }
+                        presses::wait(&mut v.waits, events, Command::Fold { value, blocks, pages }).await;
                         continue;
                     }
                     v.fold(value, blocks, pages)
                 },
                 Command::History(cursor)=>{if v.view_id.is_empty()||!v.pending.is_empty()||v.paging.is_some(){v.queue_page(cursor);continue;}v.page(&cursor)},
-                Command::Page(value)=>{if v.view_id.is_empty(){if wait_view.len()<64{wait_view.push_back(Command::Page(value));}continue;}v.request("view.action",json!({"action":"native-sidebar-page","value":value}))},
-                Command::Action(action,value)=>{let end=action=="attach-end";if v.view_id.is_empty(){let room=wait_view.len()<64;if end {v.ends.waits(&value,room);}if room{wait_view.push_back(Command::Action(action,value));}continue;}if end {v.ends.sent(&value,v.next+1);}if action.starts_with("row-")||action.starts_with("delete")||action.starts_with("rename")||action=="link-open"{eprintln!("GPUI_LOG {{\"action\":{},\"value\":{}}}",Value::String(action.clone()),Value::String(value.chars().take(80).collect()));}let detach=action=="detach";let req=v.request("view.action",json!({"action":action,"value":&value}));if detach {let was=crate::screens::attach_ends::taken_off(&mut v.session,&value);v.ends.detached(value,was);}req},
+                Command::Page(value)=>{if v.view_id.is_empty(){presses::wait(&mut v.waits,events,Command::Page(value)).await;continue;}v.request("view.action",json!({"action":"native-sidebar-page","value":value}))},
+                Command::For(of,action,value)=>{if v.strays(&of){let _=events.send(Event::Note(crate::i18n::t("gpui.press.elsewhere"))).await;continue;}if v.view_id.is_empty(){presses::wait(&mut v.waits,events,Command::For(of,action,value)).await;continue;}v.request("view.action",json!({"action":action,"value":value,"of":of}))},
+                Command::Action(action,value)=>{let end=action=="attach-end";if v.view_id.is_empty(){if end {v.ends.waits(&value,v.waits.len()<presses::MOST);}presses::wait(&mut v.waits,events,Command::Action(action,value)).await;continue;}if end {v.ends.sent(&value,v.next+1);}if action.starts_with("row-")||action.starts_with("delete")||action.starts_with("rename")||action=="link-open"{eprintln!("GPUI_LOG {{\"action\":{},\"value\":{}}}",Value::String(action.clone()),Value::String(value.chars().take(80).collect()));}let detach=action=="detach";let req=v.request("view.action",json!({"action":action,"value":&value}));if detach {let was=crate::screens::attach_ends::taken_off(&mut v.session,&value);v.ends.detached(value,was);}req},
             };
             with_places(&mut request);
             sink.send(Message::Binary(wire::encode(&request).into())).await?;
@@ -1981,12 +2116,13 @@ async fn session(config:&Config,commands:&mut mpsc::Receiver<Command>,queued:&mu
                     if ours&&paged.is_none()&&v.later(&x["error"]) {v.controls.remove(&id);eprintln!("GPUI_LOG {}",json!({"view_later":method,"asked":v.asked_again}));continue;}
                     if x["ok"]!=true {v.controls.remove(&id);eprintln!("GPUI_LOG {}",json!({"view_refused":method,"code":x["error"]["code"],"retryable":x["error"]["retryable"]}));if let Some(cursor)=paged {let _=events.send(Event::Older(cursor,None)).await;if let Some(request)=v.finish_failed_page(&target){sink.send(Message::Binary(wire::encode(&request).into())).await?;}}let _=events.send(Event::Refused(refused_view_text(&x["error"]))).await;
                         if ours {v.view_id.clear();if let Some(request)=v.refused_open(&target) {
-                            // what waited for that view was for its thread, and goes to no other (an answer names its own question, and goes): messages come back to its box, in order, before what was typed since
+                            // what waited for that view was for its thread, and goes to no other (an answer names its own question, and goes; a press that names the thread gone back to goes, any other is said): messages come back to its box, in order, before what was typed since
                             let id=v.left.clone().unwrap_or_default();let typed=v.session["drafts"][&id].as_str().unwrap_or("").to_string();
-                            let mut texts=Vec::new();
-                            wait_view.retain(|c|match c {Command::Send(t)=>{texts.push(t.clone());false},Command::Page(_)=>true,Command::Action(a,_)=>["attach-end","answer","flag","link-open"].contains(&a.as_str()),_=>false});
+                            let mut texts=Vec::new();let mut strayed=false;
+                            let mut waits=std::mem::take(&mut v.waits);waits.retain(|c|match c {Command::Send(t)=>{texts.push(t.clone());false},Command::For(of,..)=>{let no=v.strays(of);strayed|=no;!no},Command::Page(_)=>true,Command::Action(a,_)=>["attach-end","answer","flag","link-open"].contains(&a.as_str())||{strayed|=presses::counts(c);false},_=>false});v.waits=waits;
                             if !texts.is_empty() {if !texts.contains(&typed) {texts.push(typed);}texts.retain(|t|!t.trim().is_empty());let text=texts.join("\n\n");
                                 if !text.is_empty() {v.session["drafts"][&id]=json!(text);let _=events.send(Event::Compose(id,text)).await;}}
+                            if strayed {let _=events.send(Event::Note(crate::i18n::t("gpui.press.elsewhere"))).await;}
                             // the list: no thread is open there (a Send with the refused one still selected emptied the box and went nowhere)
                             if v.target["kind"]=="recent" {let left=if target["kind"]=="thread" {target["id"].clone()} else {json!("")};let _=events.send(Event::Data("to-list",left)).await;}
                             sink.send(Message::Binary(wire::encode(&request).into())).await?;}}
@@ -2327,11 +2463,13 @@ mod rpc_tests {
             for (what,lock,packed) in [("the hub",format!("{me} {port} flock\n"),false),("started again as another version",format!("{me} {port} flock 9.9.9\n"),false),
                 ("a tunnel on the port it had",format!("{gone} {port} flock\n"),true),("the hub on another port, a tunnel here",format!("{me} {} flock\n",port.wrapping_add(1)),true),("the hub is back",format!("{me} {port} flock\n"),false)] {
                 std::fs::write(home.join("hub.lock"),lock).unwrap();
+                // (a program on this computer that looks for a hub on a port it had, as this test's port may be: it is no window)
+                let mut other=tokio::net::TcpStream::connect(("127.0.0.1",port)).await.unwrap();tokio::io::AsyncWriteExt::write_all(&mut other,b"GET /hello HTTP/1.1\r\nHost: x\r\n\r\n").await.unwrap(); // i18n-ok: test
                 if client.is_none() {client=Some(connect(config.clone()));}
-                let (tcp,_)=tokio::time::timeout(Duration::from_secs(20),listener.accept()).await.expect(what).unwrap();
                 let mut asked=None;
                 // refused before any greeting: the window tries again after its usual wait
-                let _=tokio_tungstenite::accept_hdr_async(tcp,|r:&tokio_tungstenite::tungstenite::handshake::server::Request,a|{asked=Some(r.uri().query().unwrap_or("").split('&').any(|p|p=="z=deflate"));Ok(a)}).await;
+                tokio::time::timeout(Duration::from_secs(20),async {while asked.is_none() {let (tcp,_)=listener.accept().await.unwrap();
+                    let _=tokio_tungstenite::accept_hdr_async(tcp,|r:&tokio_tungstenite::tungstenite::handshake::server::Request,a|{asked=Some(r.uri().query().unwrap_or("").split('&').any(|p|p=="z=deflate"));Ok(a)}).await;}}).await.expect(what);
                 assert_eq!(asked,Some(packed),"{what}");
             }
             drop(client);let _=std::fs::remove_dir_all(&home);

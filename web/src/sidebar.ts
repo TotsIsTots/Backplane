@@ -140,6 +140,8 @@ export interface BotItem {
   name: string;
   thread: string;
   color?: string;
+  /** which of the cats it is (the hub's bots/cat.rs) */
+  look?: number;
   uber?: boolean;
   mood?: string;
   note?: string;
@@ -587,6 +589,9 @@ export interface SidebarCallbacks {
   onDeleteRoom?: (room: RoomItem) => Promise<void> | void;
   onSelectSwarm?: (roomId: string) => void;
   onNewBot?: () => void;
+  /** Create Uberbot, offered while `needsUber` says the hub has none. */
+  onNewUber?: () => void;
+  needsUber?: () => boolean;
   /** Show the sidebar if it is folded (the crew switcher's "Crew ›" opens the sidebar's Crew tab). */
   onShowSidebar?: () => void;
   onNewRoom?: () => void;
@@ -621,7 +626,6 @@ export interface SidebarCallbacks {
   onMoveToMachine?: (threadId: string, targets: Array<{ label: string; value: string; note?: string }>) => void;
   /** Dismiss a failed home move banner (`home.move.dismiss`). */
   onDismissHomeMove?: () => void;
-  onRetryHomeMove?: (to: string) => void;
 }
 
 export interface HomeBannerState {
@@ -989,7 +993,7 @@ function catColorFor(bot: Pick<BotItem, "name" | "color" | "uber">): string {
 }
 
 /** Real Backplane sitting cat sprite (64x64 rig geometry from assets/cat-rigs) rendered crisp at 20px–26px. */
-function makeCatSprite(size: number, bot: Pick<BotItem, "name" | "color" | "uber" | "mood">): SVGSVGElement {
+export function makeCatSprite(size: number, bot: Pick<BotItem, "name" | "color" | "uber" | "mood">): SVGSVGElement {
   const svg = document.createElementNS(SVG_NS, "svg");
   svg.setAttribute("viewBox", "0 0 64 64");
   svg.setAttribute("width", String(size));
@@ -998,9 +1002,11 @@ function makeCatSprite(size: number, bot: Pick<BotItem, "name" | "color" | "uber
   svg.classList.add("bp-cat-sprite");
 
   const fur = catColorFor(bot);
-  const stroke = bot.uber ? "#7b7590" : "#2e283a";
+  // the uberbot's own coat is dark; in a colour it is drawn as any cat is
+  const dark = bot.uber && !bot.color?.trim();
+  const stroke = dark ? "#7b7590" : "#2e283a";
   const earIn = "#f2a7b8";
-  const belly = bot.uber ? "#635d78" : "rgba(255,255,255,0.28)";
+  const belly = dark ? "#635d78" : "rgba(255,255,255,0.28)";
   const sleeping = bot.mood === "sleep" || (!bot.mood && bot.uber);
 
   const addPath = (d: string, fill: string, st?: string, sw = "1.8"): void => {
@@ -1321,17 +1327,14 @@ export class SidebarView {
     dismissBtn.setAttribute("aria-label", label);
     dismissBtn.addEventListener("click", () => this.cb.onDismissHomeMove?.());
     if (st.isError) {
-      const retryTo = home?.moving?.to?.trim() || "";
-      const retryBtn = document.createElement("button");
-      retryBtn.type = "button";
-      retryBtn.className = "bp-side-home-retry";
-      retryBtn.textContent = t("common.retry", "Retry");
-      retryBtn.style.cssText = "background:none;border:none;color:var(--accent,#58a6ff);cursor:pointer;font:inherit;padding:0 4px;flex-shrink:0;";
-      retryBtn.addEventListener("click", () => {
-        if (retryTo && this.cb.onRetryHomeMove) this.cb.onRetryHomeMove(retryTo);
-        else this.cb.onOpenSettings?.();
-      });
-      this.homeBanner.replaceChildren(textEl, retryBtn, dismissBtn);
+      // a browser may not move it (webpolicy.rs `home.move`): the Machines page says where that is done
+      const openBtn = document.createElement("button");
+      openBtn.type = "button";
+      openBtn.className = "bp-side-home-retry";
+      openBtn.textContent = t("web.open.machines", "Open Machines");
+      openBtn.style.cssText = "background:none;border:none;color:var(--accent,#58a6ff);cursor:pointer;font:inherit;padding:0 4px;flex-shrink:0;";
+      openBtn.addEventListener("click", () => this.cb.onOpenSettings?.());
+      this.homeBanner.replaceChildren(textEl, openBtn, dismissBtn);
       return;
     }
     this.homeBanner.replaceChildren(textEl, dismissBtn);
@@ -1545,7 +1548,8 @@ export class SidebarView {
   private renderCrewTop(): void {
     const uber = this.bots.find((b) => b.uber);
     const others = this.bots.filter((b) => !b.uber);
-    if (!uber && others.length === 0) {
+    const make = this.uberButton("bp-crew-pill-uber", "crew-pill-create-uber");
+    if (!uber && others.length === 0 && !make) {
       this.crewOpen = false;
       this.crewEl.classList.add("bp-hidden");
       this.crewEl.replaceChildren();
@@ -1580,10 +1584,18 @@ export class SidebarView {
       pill.appendChild(btn);
     }
 
+    if (make) pill.appendChild(make);
+    if (make && others.length === 0) {
+      this.crewOpen = false;
+      this.crewEl.classList.remove("bp-hidden");
+      this.crewEl.replaceChildren(pill);
+      return;
+    }
+
     const plan = crewTopPlan(others.map(moodOf));
     const toggle = document.createElement("button");
     toggle.type = "button";
-    toggle.className = "bp-crew-pill-switch" + (uber ? " split" : "");
+    toggle.className = "bp-crew-pill-switch" + (uber || make ? " split" : "");
     toggle.setAttribute("data-testid", "crew-pill-toggle");
     toggle.setAttribute("aria-haspopup", "true");
     toggle.setAttribute("aria-expanded", String(open));
@@ -1666,6 +1678,18 @@ export class SidebarView {
     this.crewEl.replaceChildren(...kids);
   }
 
+  /** Create Uberbot, where the uberbot would stand; null when there is one, or the hub has not said its bots. */
+  private uberButton(cls: string, testid: string): HTMLButtonElement | null {
+    if (!this.cb.onNewUber || !this.cb.needsUber?.()) return null;
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = `${cls} bp-crew-create`;
+    b.setAttribute("data-testid", testid);
+    b.append(makeSvgIcon(["M12 5v14", "M5 12h14"], 13), t("bots.uber.create", "Create Uberbot"));
+    b.addEventListener("click", () => this.cb.onNewUber?.());
+    return b;
+  }
+
   /** Full Crew tab body: Uberbot (Bub), Bots list with real 20px cats + status words + `+ New bot`, Rooms list + `+ New room`. */
   private renderCrewTab(frag: DocumentFragment, q: string): void {
     const uber = this.bots.find((b) => b.uber);
@@ -1715,6 +1739,9 @@ export class SidebarView {
       sec.appendChild(row);
       frag.appendChild(sec);
     }
+
+    const make = q ? null : this.uberButton("bp-crew-create-row", "crew-create-uber");
+    if (make) frag.appendChild(make);
 
     if (otherBots.length > 0 || (Boolean(this.cb.onNewBot) && !q)) {
       const sec = document.createElement("section");

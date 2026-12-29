@@ -1,5 +1,6 @@
-//! Setup's one-press installs of what lives outside Backplane: the agent CLIs with their vendors' own installers (no Node), Codex as its standalone release
-//! binary checked against the digest GitHub publishes for it, and Tailscale and FreeCAD through winget on Windows. `plan` is pure: tool, system, what is
+//! Setup's one-press installs of what lives outside Backplane: the agent CLIs with their vendors' own installers, Codex as its standalone release
+//! binary checked against the digest GitHub publishes for it, Pi and DeepSeek Harness from npm with a pinned Node of their own (so neither needs Node
+//! on the computer), and Tailscale and FreeCAD through winget on Windows. `plan` is pure: tool, system, what is
 //! already there -> what a press does. `start` runs a plan detached and says how it goes in the info key `onboard.installs` (`{tool: {state, note}}`).
 //! Nothing here asks for administrator rights itself. winget's own installers may show Windows' permission prompt once; the step says so beside the button.
 //! `kicad.install` (kicad/install.rs) is the same for Backplane KiCad.
@@ -16,6 +17,8 @@ pub enum Plan {
     Sh(&'static str, Vec<String>),
     /// `powershell -Command <command>`
     Ps(&'static str),
+    /// `powershell -Command "& { <script> } '<arg>' ..."`
+    PsScript(&'static str, Vec<String>),
     /// Nothing to run here: the page to open.
     Link(&'static str),
     /// A pinned Windows installer the hub downloads itself (resumable, checked against its pin) and runs silently for this user: FreeCAD on a
@@ -83,8 +86,50 @@ pub fn installer_line(p: &WinInstaller, dest: &Path) -> String { if inno(p) { fo
 pub fn uninstall_key(p: &WinInstaller) -> String { if inno(p) { "Git_is1".into() } else { format!("{}{}", p.name, p.version.replace('.', "")) } }
 /// The program a pinned install leaves in its folder, which the hub then uses: FreeCAD's console program, Git's git.exe.
 pub fn placed(p: &WinInstaller, dir: &Path) -> PathBuf { if inno(p) { dir.join("cmd").join("git.exe") } else { dir.join("bin").join("freecadcmd.exe") } }
+/// macOS Homebrew bin dir holding a runnable `git` when no directory ahead of `/usr/bin` already provides one.
+/// Preserves any user-selected `git` preceding `/usr/bin` and ignores non-executable files.
+pub fn mac_git_dir_in_dirs(cur: &[PathBuf], dirs: &[&Path]) -> Option<PathBuf> {
+    let usr_bin = cur.iter().position(|d| d == Path::new("/usr/bin"));
+    let ahead = usr_bin.map_or(cur, |u| &cur[..u]);
+    if ahead.iter().any(|d| is_runnable_file(&d.join("git"), "darwin")) { return None }
+    dirs.iter().copied().find(|d| is_runnable_file(&d.join("git"), "darwin")).map(Path::to_path_buf)
+}
+/// Moves the macOS Homebrew bin dir holding a runnable `git` immediately ahead of `/usr/bin` (Apple's `xcrun` stub)
+/// while keeping directories already ahead of `/usr/bin` (user overrides, managed tools) in front.
+pub fn promote_mac_git_in(mut cur: Vec<PathBuf>, dirs: &[&Path]) -> Vec<PathBuf> {
+    let Some(git_dir) = mac_git_dir_in_dirs(&cur, dirs) else { return cur };
+    cur.retain(|d| d != &git_dir);
+    let pos = cur.iter().position(|d| d == Path::new("/usr/bin")).unwrap_or(0);
+    cur.insert(pos, git_dir);
+    cur
+}
+/// On macOS, applies `promote_mac_git_in` for Homebrew's bin dirs; no-op elsewhere.
+pub fn promote_mac_git(dirs: Vec<PathBuf>) -> Vec<PathBuf> {
+    if !cfg!(target_os = "macos") { return dirs }
+    promote_mac_git_in(dirs, &[Path::new("/opt/homebrew/bin"), Path::new("/usr/local/bin")])
+}
+/// On macOS, returns the Homebrew `git` executable path when no runnable `git` precedes `/usr/bin` on `PATH`
+/// (read-only, never mutates the process environment). Returns `None` on other platforms or when `PATH` already resolves a non-stub `git`.
+pub fn mac_git_exe() -> Option<PathBuf> {
+    if !cfg!(target_os = "macos") { return None }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let cur: Vec<PathBuf> = std::env::split_paths(&path).collect();
+    mac_git_dir_in_dirs(&cur, &[Path::new("/opt/homebrew/bin"), Path::new("/usr/local/bin")]).map(|d| d.join("git"))
+}
+/// The `git` program to invoke: Homebrew's `git` on macOS when no runnable `git` precedes `/usr/bin` on `PATH`, else `"git"`.
+pub fn git_program() -> PathBuf { mac_git_exe().unwrap_or_else(|| PathBuf::from("git")) }
+/// On macOS, returns a `PATH` with Homebrew's `git` dir promoted immediately ahead of `/usr/bin` when needed; `None` otherwise (read-only).
+pub fn mac_git_promoted_path() -> Option<std::ffi::OsString> {
+    if !cfg!(target_os = "macos") { return None }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let cur: Vec<PathBuf> = std::env::split_paths(&path).collect();
+    let cands = [Path::new("/opt/homebrew/bin"), Path::new("/usr/local/bin")];
+    mac_git_dir_in_dirs(&cur, &cands)?;
+    std::env::join_paths(promote_mac_git_in(cur, &cands)).ok()
+}
 /// After an install, or a hub started before one: Git for Windows' `cmd` folder put on this hub's PATH when no git is on it, so the hub and
 /// the agents it starts find git without a restart (winget's and the installer's own PATH change reaches only new logins). Answers the folder.
+/// Windows-only: Unix processes never call `std::env::set_var` while multithreaded; macOS resolves Homebrew git per-command via `mac_git_exe` / `promote_mac_git`.
 pub fn git_pick_up() -> Option<PathBuf> {
     if !cfg!(windows) { return None }
     let path = std::env::var_os("PATH").unwrap_or_default();
@@ -156,9 +201,14 @@ pub const AGY_PS: &str = "irm https://antigravity.google/cli/install.ps1 | iex";
 pub const GROK_SH: &str = "https://x.ai/cli/install.sh";
 pub const GROK_PS: &str = "irm https://x.ai/cli/install.ps1 | iex";
 pub const OPENCODE_SH: &str = "https://opencode.ai/install";
+pub const MUSE_SH: &str = "https://dev.meta.ai/install.sh";
+pub const MUSE_PS: &str = "irm https://dev.meta.ai/install.ps1 | iex";
+/// Oh My Pi's installer; `--binary` (`-Binary`) asks for its signed prebuilt program, which needs no Bun.
+pub const OMP_SH: &str = "https://omp.sh/install";
+pub const OMP_PS: &str = "& ([scriptblock]::Create((irm https://omp.sh/install.ps1))) -Binary";
 pub const CODEX_RELEASES: &str = "https://github.com/openai/codex/releases/latest";
 
-/// A vendor's own installer script: downloaded to a file (so a failed download stops here) and run with bash.
+/// A vendor's own installer script: downloaded to a file (so a failed download stops here) and run with bash and the arguments after its address.
 pub const VENDOR_SH: &str = r#"set -eu
 # curl, else wget: a stock Ubuntu desktop has wget and no curl
 if command -v curl >/dev/null 2>&1; then get() { curl --proto '=https' --tlsv1.2 -fsSL --connect-timeout 30 --speed-limit 1024 --speed-time 30 -o "$1" "$2"; }
@@ -167,8 +217,148 @@ else get() { echo 'curl or wget is needed to download it, and neither was found'
 t=$(mktemp); trap 'rm -f "$t"' 0
 echo "Downloading the installer"
 get "$t" "$1" || { echo "Could not download $1" >&2; exit 1; }
+shift
 echo "Running the installer"
-bash "$t"
+bash "$t" "$@"
+"#;
+
+/// OpenCode has no Windows installer script: its latest release for this processor from GitHub, checked against the sha256 GitHub lists for it, into
+/// `.opencode\bin` in the person's home, where its own Unix installer puts it. The baseline build runs on every x64 processor. Argument: x64-baseline or arm64.
+pub const OPENCODE_PS: &str = r#"param($sys)
+$ErrorActionPreference = 'Stop'; $global:ProgressPreference = 'SilentlyContinue'
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+$name = 'opencode-windows-' + $sys + '.zip'
+$dest = Join-Path $env:USERPROFILE '.opencode\bin'
+$tmp = Join-Path $dest ('.opencode.' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+$why = ''
+try {
+  New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+  Write-Output 'Looking up the latest OpenCode release'
+  $rel = Invoke-RestMethod -UseBasicParsing -Uri 'https://api.github.com/repos/anomalyco/opencode/releases/latest'
+  $asset = $rel.assets | Where-Object { $_.name -ceq $name } | Select-Object -First 1
+  if (-not $asset) { throw ('The latest OpenCode release has no ' + $name) }
+  if ([string]$asset.digest -notmatch '^sha256:[0-9a-f]{64}$') { throw ('The OpenCode release lists no checksum for ' + $name) }
+  Write-Output ('Downloading OpenCode ' + $rel.tag_name)
+  $zip = Join-Path $tmp 'opencode.zip'
+  Invoke-WebRequest -UseBasicParsing -Uri ('https://github.com/anomalyco/opencode/releases/download/' + $rel.tag_name + '/' + $name) -OutFile $zip
+  Write-Output 'Checking the checksum'
+  if (('sha256:' + (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()) -cne $asset.digest) { throw 'OpenCode checksum mismatch' }
+  $tar = Join-Path $env:SystemRoot 'System32\tar.exe'
+  if (Test-Path -LiteralPath $tar) { & $tar -xf $zip -C $tmp; if ($LASTEXITCODE -ne 0) { throw 'Could not unpack OpenCode' } }
+  else { Expand-Archive -LiteralPath $zip -DestinationPath $tmp -Force }
+  $exe = Join-Path $tmp 'opencode.exe'
+  if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'The OpenCode archive holds no opencode.exe' }
+  Move-Item -LiteralPath $exe -Destination (Join-Path $dest 'opencode.exe') -Force
+  Write-Output ('Installed in ' + $dest)
+} catch { $why = $_.Exception.Message }
+Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+if ($why) { [Console]::Error.WriteLine($why); exit 1 }
+"#;
+
+/// The Node that Pi and DeepSeek Harness get: each its own copy, beside its package, so an older Node on the computer (or none) does not matter and
+/// neither's update can break the other. DeepSeek Harness takes ^24.22.3 or >=26.13.1, Pi 22.19 and newer. Bump with `NODE_PINS`: the sizes and
+/// the sha256 of https://nodejs.org/dist/v<version>/SHASUMS256.txt. The tests check the table's shape.
+pub const NODE_VERSION: &str = "24.24.0";
+/// (os, arch, Node's name for it, its archive, sha256, size)
+pub const NODE_PINS: &[(&str, &str, &str, &str, &str, u64)] = &[
+    ("linux", "x64", "linux-x64", "tar.gz", "dde10a3a9dc4b3a942ecd0aef322dd9ed3ad869eebe7988cfba8101efd6ea937", 58536341),
+    ("linux", "arm64", "linux-arm64", "tar.gz", "b6f6681e3560e4d61ffbcd6686e25640624276f4b6b28015647bbeee0fb9a5a8", 58151492),
+    ("darwin", "x64", "darwin-x64", "tar.gz", "584e8ea7a28ae61bd74d550c23883026b6febf7c0def35588a0ff62128875272", 54598457),
+    ("darwin", "arm64", "darwin-arm64", "tar.gz", "a729e07b7a04780eaf657544ab0a6d6c25a64a06f835cbc4caf50d9fe4126e14", 53188409),
+    ("windows", "x64", "win-x64", "zip", "97cde0e6f2bfc44422cdb37ea507ca06f257b8bd70852ee532d44684e46561fc", 37858374),
+    ("windows", "arm64", "win-arm64", "zip", "e182bd1026a6811c5ef22d8380dcc0bbb78006f752ee911f830f9b418e0da22f", 33985219),
+];
+/// The agents npm is their maker's own way to ship, with no prebuilt program: (program, package).
+pub const NPM_AGENTS: &[(&str, &str)] = &[("pi", "@earendil-works/pi-coding-agent"), ("dsh", "@deepseek-ai/dsh")];
+pub fn npm_plan_for(tools: &Path, cmd: &str, pkg: &str, os: &str, arch: &str) -> Option<Plan> {
+    let (_, _, sys, ext, sha, size) = NODE_PINS.iter().find(|p| p.0 == os && p.1 == arch)?;
+    let url = format!("https://nodejs.org/dist/v{NODE_VERSION}/node-v{NODE_VERSION}-{sys}.{ext}");
+    let args = vec![tools.to_string_lossy().into_owned(), cmd.into(), pkg.into(), url, sha.to_string(), size.to_string()];
+    Some(if os == "windows" { Plan::PsScript(NPM_PS, args) } else { Plan::Sh(NPM_SH, args) })
+}
+/// An npm agent with its own pinned Node: both unpacked and installed in a folder beside the destination, started once, and only then moved to
+/// `<tools>/<program>`, with a launcher in `<tools>/bin` (the hub's folder on its agents' PATH). A failure leaves what was there.
+/// The launcher adds its Node after the PATH, so what the agent starts finds an npm even on a computer without one.
+/// Arguments: the bin folder, the program, its package, Node's archive, its sha256 and size.
+pub const NPM_SH: &str = r#"set -eu
+bin=$1; cmd=$2; pkg=$3; url=$4; want=$5; size=$6
+fail() { echo "$*" >&2; exit 1; }
+if command -v curl >/dev/null 2>&1; then get() { curl --proto '=https' --tlsv1.2 -fsSL --connect-timeout 30 --speed-limit 1024 --speed-time 30 -o "$1" "$2"; }
+elif command -v wget >/dev/null 2>&1; then get() { wget -q --https-only --connect-timeout=30 --read-timeout=30 -O "$1" "$2"; }
+else fail 'curl or wget is needed to download it, and neither was found'; fi
+root=${bin%/*}; dest="$root/$cmd"
+mkdir -p "$bin"
+tmp=$(mktemp -d "$root/.$cmd.XXXXXX")
+trap '[ -e "$dest" ] || [ ! -e "$tmp/old" ] || mv "$tmp/old" "$dest"; rm -rf "$tmp"' 0
+trap 'exit 1' HUP INT TERM
+cd "$tmp"
+echo 'Downloading Node.js for it'
+get "$tmp/node" "$url" || fail 'Could not download Node.js'
+echo 'Checking the checksum'
+[ "$(wc -c < "$tmp/node" | tr -d ' \t\r\n')" = "$size" ] || fail 'Node.js size mismatch'
+if command -v sha256sum >/dev/null 2>&1; then got=$(sha256sum "$tmp/node" | cut -d' ' -f1); else got=$(shasum -a 256 "$tmp/node" | cut -d' ' -f1); fi
+[ "$want" = "$got" ] || fail 'Node.js checksum mismatch'
+mkdir "$tmp/new"
+tar -xzf "$tmp/node" -C "$tmp/new" --strip-components=1 || fail 'Could not unpack Node.js'
+rm -f "$tmp/node"
+echo "Installing $pkg from npm"
+PATH="$tmp/new/bin:$PATH" "$tmp/new/bin/node" "$tmp/new/lib/node_modules/npm/bin/npm-cli.js" install -g --prefix "$tmp/new" --no-fund --no-audit --no-update-notifier --loglevel=error "$pkg@latest" || fail "npm could not install $pkg"
+[ -e "$tmp/new/bin/$cmd" ] || fail "$pkg holds no $cmd"
+echo 'Starting it once'
+v=$("$tmp/new/bin/node" "$tmp/new/bin/$cmd" --version 2>&1) || { echo "$v" >&2; fail "$cmd was downloaded but does not start"; }
+[ ! -e "$dest" ] || mv "$dest" "$tmp/old"
+mv "$tmp/new" "$dest"
+q=$(printf %s "$dest" | sed "s/'/'\\\\''/g")
+printf '%s\n' '#!/bin/sh' "d='$q'" 'PATH="${PATH:+$PATH:}$d/bin"; export PATH' "exec \"\$d/bin/node\" \"\$d/bin/$cmd\" \"\$@\"" > "$tmp/launcher"
+chmod 755 "$tmp/launcher"
+mv -f "$tmp/launcher" "$bin/$cmd"
+echo "Installed in $dest"
+"#;
+/// `NPM_SH` for Windows. Its launcher is a .cmd in the form `agents/proc.rs` `cmd_target` reads, so the hub starts node itself with no cmd.exe between.
+pub const NPM_PS: &str = r#"param($bin, $cmd, $pkg, $url, $want, $size)
+$ErrorActionPreference = 'Stop'; $global:ProgressPreference = 'SilentlyContinue'
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+$root = Split-Path -Parent $bin; $dest = Join-Path $root $cmd
+$tmp = Join-Path $root ('.' + $cmd + '.' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+$old = Join-Path $tmp 'old'; $why = ''
+try {
+  New-Item -ItemType Directory -Force -Path $bin, $tmp, (Join-Path $tmp 'x') | Out-Null
+  Write-Output 'Downloading Node.js for it'
+  $zip = Join-Path $tmp 'node.zip'
+  Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $zip
+  Write-Output 'Checking the checksum'
+  if ((Get-Item -LiteralPath $zip).Length -ne [long]$size) { throw 'Node.js size mismatch' }
+  if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant() -cne $want) { throw 'Node.js checksum mismatch' }
+  Write-Output 'Unpacking Node.js'
+  $tar = Join-Path $env:SystemRoot 'System32\tar.exe'
+  if (Test-Path -LiteralPath $tar) { & $tar -xf $zip -C (Join-Path $tmp 'x'); if ($LASTEXITCODE -ne 0) { throw 'Could not unpack Node.js' } }
+  else { Expand-Archive -LiteralPath $zip -DestinationPath (Join-Path $tmp 'x') -Force }
+  $new = (Get-ChildItem -LiteralPath (Join-Path $tmp 'x') -Directory | Select-Object -First 1).FullName
+  $node = Join-Path $new 'node.exe'
+  Write-Output ('Installing ' + $pkg + ' from npm')
+  $env:PATH = $new + ';' + $env:PATH
+  Set-Location -LiteralPath $tmp
+  & $node (Join-Path $new 'node_modules\npm\bin\npm-cli.js') install -g --prefix $new --no-fund --no-audit --no-update-notifier --loglevel=error ($pkg + '@latest')
+  if ($LASTEXITCODE -ne 0) { throw ('npm could not install ' + $pkg) }
+  $at = 'node_modules\' + $pkg.Replace('/', '\')
+  $about = Get-Content -Raw -LiteralPath (Join-Path $new (Join-Path $at 'package.json')) | ConvertFrom-Json
+  $main = if ($about.bin -is [string]) { $about.bin } else { $about.bin.$cmd }
+  if (-not $main) { throw ($pkg + ' holds no ' + $cmd) }
+  $js = Join-Path $at ($main -replace '^\./', '').Replace('/', '\')
+  Write-Output 'Starting it once'
+  & $node (Join-Path $new $js) --version
+  if ($LASTEXITCODE -ne 0) { throw ($cmd + ' was downloaded but does not start') }
+  Set-Location -LiteralPath $root
+  if (Test-Path -LiteralPath $dest) { try { Move-Item -LiteralPath $dest -Destination $old } catch { throw ('Close every running ' + $cmd + ' first, then try again') } }
+  Move-Item -LiteralPath $new -Destination $dest
+  $q = [string][char]34; $nl = [Environment]::NewLine; $up = '%~dp0..\' + $cmd + '\'
+  [IO.File]::WriteAllText((Join-Path $bin ($cmd + '.cmd')), '@echo off' + $nl + $q + $up + 'node.exe' + $q + ' ' + $q + $up + $js + $q + ' %*' + $nl)
+  Write-Output ('Installed in ' + $dest)
+} catch { $why = $_.Exception.Message }
+Set-Location -LiteralPath $root
+if ((Test-Path -LiteralPath $old) -and -not (Test-Path -LiteralPath $dest)) { Move-Item -LiteralPath $old -Destination $dest }
+Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+if ($why) { [Console]::Error.WriteLine($why); exit 1 }
 "#;
 
 /// Codex's standalone binaries at a pinned release: download one or more pinned assets (`CODEX_TAG`, `codex_bundle`), check each asset's size and
@@ -226,6 +416,121 @@ while IFS= read -r name; do
   [ -n "$first" ] || first=$name
 done < "$tmp/names"
 echo "Installed in $dest/$first"
+"#;
+
+/// `CODEX_SH` for Windows: downloads one or more pinned Codex release assets from GitHub via curl.exe (or WebClient fallback),
+/// verifies every asset's exact byte size and SHA-256 into a staging directory, and atomically moves them into `$dest` only after
+/// every asset passes. Uses no POSIX shell (`sh.exe`) or Git Bash, and contains no double quotes (for `ps_call`).
+pub const CODEX_PS: &str = r#"param($dest, $tag)
+$ErrorActionPreference = 'Stop'; $global:ProgressPreference = 'SilentlyContinue'
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+if ($args.Count -lt 5 -or ($args.Count % 5) -ne 0) { [Console]::Error.WriteLine('Invalid Codex arguments'); exit 1 }
+if (-not $tag -or $tag -cnotmatch '^[A-Za-z0-9._-]+$') { [Console]::Error.WriteLine('Invalid Codex release'); exit 1 }
+$tmp = Join-Path ([IO.Path]::GetTempPath()) ('bp-codex-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+$stage = Join-Path $tmp 'stage'
+$curl = Join-Path $env:SystemRoot 'System32\curl.exe'
+$hasCurl = Test-Path -LiteralPath $curl
+$names = @(); $why = ''
+try {
+  New-Item -ItemType Directory -Force -Path $stage | Out-Null
+  for ($i = 0; $i -lt $args.Count; $i += 5) {
+    $asset = [string]$args[$i]; $name = [string]$args[$i + 1]; $kind = [string]$args[$i + 2]; $want = [string]$args[$i + 3]; $size = [string]$args[$i + 4]
+    if ($asset -cnotlike 'codex-*' -or $asset.Contains('/') -or $asset.Contains('\')) { throw 'Invalid Codex asset' }
+    if (-not $name -or $name -eq '.' -or $name -eq '..' -or $name -cnotmatch '^[A-Za-z0-9._-]+$') { throw 'Invalid Codex binary name' }
+    if ($want -cnotmatch '^[0-9a-f]{64}$' -or -not $size) { throw ('No pinned checksum for ' + $asset) }
+    $wantSize = [long]$size
+    Write-Output ('Downloading ' + $asset)
+    $pkg = Join-Path $tmp 'pkg'
+    if (Test-Path -LiteralPath $pkg) { Remove-Item -LiteralPath $pkg -Force }
+    $url = 'https://github.com/openai/codex/releases/download/' + $tag + '/' + $asset
+    if ($hasCurl) {
+      & $curl --proto '=https' --tlsv1.2 -fsSL --connect-timeout 30 --speed-limit 1024 --speed-time 30 -o $pkg $url
+      if ($LASTEXITCODE -ne 0) { throw ('Could not download ' + $asset) }
+    } else {
+      $wc = New-Object Net.WebClient
+      try { $wc.DownloadFile($url, $pkg) } finally { $wc.Dispose() }
+    }
+    Write-Output 'Checking the checksum'
+    if ((Get-Item -LiteralPath $pkg).Length -ne $wantSize) { throw 'Codex size mismatch' }
+    if ((Get-FileHash -LiteralPath $pkg -Algorithm SHA256).Hash.ToLowerInvariant() -cne $want) { throw 'Codex checksum mismatch' }
+    if ($kind -ceq 'tar.gz') {
+      $x = Join-Path $tmp 'x'
+      if (Test-Path -LiteralPath $x) { Remove-Item -LiteralPath $x -Recurse -Force }
+      New-Item -ItemType Directory -Force -Path $x | Out-Null
+      $tar = Join-Path $env:SystemRoot 'System32\tar.exe'
+      if (-not (Test-Path -LiteralPath $tar)) { throw 'Could not unpack Codex' }
+      & $tar -xzf $pkg -C $x
+      if ($LASTEXITCODE -ne 0) { throw 'Could not unpack Codex' }
+      $base = $name -replace '\.exe$', ''
+      $f = Get-ChildItem -LiteralPath $x -Recurse -File | Where-Object { $_.Name -like ($base + '*') } | Select-Object -First 1
+      if (-not $f) { throw 'The Codex archive holds no program' }
+      Move-Item -LiteralPath $f.FullName -Destination (Join-Path $stage $name) -Force
+      Remove-Item -LiteralPath $pkg -Force
+    } else {
+      Move-Item -LiteralPath $pkg -Destination (Join-Path $stage $name) -Force
+    }
+    $names += $name
+  }
+  New-Item -ItemType Directory -Force -Path $dest | Out-Null
+  $first = ''
+  $placed = @()
+  $keepBackups = @()
+  foreach ($name in $names) {
+    $target = Join-Path $dest $name
+    if (Test-Path -LiteralPath $target -PathType Container) { throw ($target + ' is a directory') }
+    $st = Join-Path $dest ('.codex-stage.' + $PID + '.' + $name)
+    Move-Item -LiteralPath (Join-Path $stage $name) -Destination $st -Force
+    $bak = ''
+    if (Test-Path -LiteralPath $target) {
+      $bak = Join-Path $dest ('.codex-old.' + $PID + '.' + $name)
+      try { Move-Item -LiteralPath $target -Destination $bak -Force } catch { throw ('Close every running ' + $name + ' first, then try again') }
+    }
+    try {
+      Move-Item -LiteralPath $st -Destination $target -Force
+      $placed += @{ target = $target; backup = $bak }
+    } catch {
+      if ($bak -and (Test-Path -LiteralPath $bak)) {
+        if (-not (Test-Path -LiteralPath $target)) {
+          try { Move-Item -LiteralPath $bak -Destination $target -Force } catch { $keepBackups += $bak }
+        } else {
+          $keepBackups += $bak
+        }
+      }
+      throw ('Close every running ' + $name + ' first, then try again')
+    }
+    if (-not $first) { $first = $name }
+  }
+  foreach ($p in $placed) {
+    if ($p.backup -and (Test-Path -LiteralPath $p.backup)) { Remove-Item -LiteralPath $p.backup -Force -ErrorAction SilentlyContinue }
+  }
+  Write-Output ('Installed in ' + (Join-Path $dest $first))
+} catch {
+  $why = $_.Exception.Message
+  if ($placed) {
+    for ($j = $placed.Count - 1; $j -ge 0; $j--) {
+      $p = $placed[$j]
+      $restored = $true
+      try {
+        if (Test-Path -LiteralPath $p.target) { Remove-Item -LiteralPath $p.target -Force }
+        if ($p.backup -and (Test-Path -LiteralPath $p.backup)) { Move-Item -LiteralPath $p.backup -Destination $p.target -Force }
+      } catch {
+        $restored = $false
+      }
+      if (-not $restored -and $p.backup -and (Test-Path -LiteralPath $p.backup)) {
+        $keepBackups += $p.backup
+      }
+    }
+  }
+  if ($keepBackups.Count -gt 0) {
+    $why = $why + ' (rollback incomplete; previous binary preserved at ' + ($keepBackups -join ', ') + ')'
+  }
+}
+Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+if ($dest -and (Test-Path -LiteralPath $dest -PathType Container)) {
+  Get-ChildItem -LiteralPath $dest -Filter ('.codex-stage.' + $PID + '.*') -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+  Get-ChildItem -LiteralPath $dest -Filter ('.codex-old.' + $PID + '.*') -ErrorAction SilentlyContinue | Where-Object { $keepBackups -notcontains $_.FullName } | Remove-Item -Force -ErrorAction SilentlyContinue
+}
+if ($why) { [Console]::Error.WriteLine($why); exit 1 }
 "#;
 
 /// FreeCAD's own release for Linux and macOS, from its GitHub releases, into `$2` (the hub's `freecad` folder, where `freecad/command` names
@@ -337,16 +642,13 @@ pub fn codex_bundle(os: &str, arch: &str) -> Option<CodexBundle> { CODEX_PINS.it
 pub fn codex_asset(os: &str, arch: &str) -> Option<CodexPin> { codex_bundle(os, arch).map(|b| b.codex) }
 pub fn codex_binary_name(os: &str) -> &'static str { if os == "windows" { "codex.exe" } else { "codex" } }
 pub fn codex_code_mode_host_name(os: &str) -> &'static str { if os == "windows" { "codex-code-mode-host.exe" } else { "codex-code-mode-host" } }
-pub fn codex_plan_for(tools: &Path, tag: &str, pins: &[CodexPin]) -> Plan {
+pub fn codex_plan_for(tools: &Path, os: &str, tag: &str, pins: &[CodexPin]) -> Plan {
     let mut args = vec![tools.to_string_lossy().into_owned(), tag.to_string()];
     for &(asset, name, kind, sha, size) in pins {
         args.extend([asset.into(), name.into(), kind.into(), sha.into(), size.to_string()]);
     }
-    Plan::Sh(CODEX_SH, args)
+    if os == "windows" { Plan::PsScript(CODEX_PS, args) } else { Plan::Sh(CODEX_SH, args) }
 }
-/// DeepSeek Harness from npm, after a word about a Node it does not run on (its package.json: ^24.22.3 or >=26.13.1).
-pub const DSH_SH: &str = "node -e 'const [a,b,c]=process.versions.node.split(\".\").map(Number);process.exit(a===24&&(b>22||b===22&&c>=3)||a===26&&(b>13||b===13&&c>=1)||a>26?0:1)' || { echo \"DeepSeek Harness needs Node 24.22.3 or 26.13.1 and newer, not $(node --version)\"; exit 1; }; exec npm install -g @deepseek-ai/dsh";
-pub const DSH_PAGE: &str = "https://www.npmjs.com/package/@deepseek-ai/dsh";
 /// What the Install button says before it runs: whether the install is checked against a pin, or runs the vendor's own script (named, with its address).
 #[cfg(test)]
 pub fn install_notice(tool: &str, os: &str) -> String {
@@ -354,10 +656,13 @@ pub fn install_notice(tool: &str, os: &str) -> String {
         ("claude", "windows") => Some("https://claude.ai/install.ps1"), ("claude", _) => Some(CLAUDE_SH),
         ("agy", "windows") => Some("https://antigravity.google/cli/install.ps1"), ("agy", _) => Some(AGY_SH),
         ("grok", "windows") => Some("https://x.ai/cli/install.ps1"), ("grok", _) => Some(GROK_SH),
-        ("opencode", _) => Some(OPENCODE_SH), _ => None };
+        ("muse", "windows") => Some("https://dev.meta.ai/install.ps1"), ("muse", _) => Some(MUSE_SH),
+        ("omp", "windows") => Some("https://omp.sh/install.ps1"), ("omp", _) => Some(OMP_SH),
+        ("opencode", o) if o != "windows" => Some(OPENCODE_SH), _ => None };
     match (tool, script) {
         ("codex", _) => format!("Downloads Codex's release {CODEX_TAG} from GitHub and checks its size and sha256 against Backplane's pinned values before running anything."),
-        ("dsh", _) => "Runs `npm install -g @deepseek-ai/dsh`: DeepSeek's own package from npm, a developer preview.".into(),
+        ("opencode", None) => "Downloads OpenCode's latest release from GitHub and checks the sha256 GitHub lists for it.".into(),
+        ("pi" | "dsh", _) => format!("Downloads Node.js {NODE_VERSION}, checked against Backplane's pinned sha256, and installs {} from npm with it.", NPM_AGENTS.iter().find(|a| a.0 == tool).unwrap().1),
         (_, Some(u)) => format!("Downloads and runs the vendor's own installer script from {u}. It is not checked against a pinned checksum: the vendor publishes none."),
         _ => "Downloads and runs its vendor's own installer.".into(),
     }
@@ -404,13 +709,16 @@ pub fn plan(tool: &str, os: &str, arch: &str, winget: bool, node: bool) -> Optio
         "grok" if unix => Some(Plan::Sh(VENDOR_SH, vec![GROK_SH.into()])),
         "grok" if os == "windows" => Some(Plan::Ps(GROK_PS)),
         "opencode" if unix => Some(Plan::Sh(VENDOR_SH, vec![OPENCODE_SH.into()])),
-        // npm is the only way DeepSeek ships it, and it needs a recent Node
-        "dsh" if node && unix => Some(Plan::Sh(DSH_SH, vec![])),
-        "dsh" => Some(Plan::Link(if node { DSH_PAGE } else { "https://nodejs.org/en/download" })),
+        "opencode" if os == "windows" => Some(Plan::PsScript(OPENCODE_PS, vec![if arch == "arm64" { "arm64" } else { "x64-baseline" }.into()])),
+        "muse" if unix => Some(Plan::Sh(VENDOR_SH, vec![MUSE_SH.into()])),
+        "muse" if os == "windows" => Some(Plan::Ps(MUSE_PS)),
+        "omp" if unix => Some(Plan::Sh(VENDOR_SH, vec![OMP_SH.into(), "--binary".into()])),
+        "omp" if os == "windows" => Some(Plan::Ps(OMP_PS)),
+        _ if NPM_AGENTS.iter().any(|a| a.0 == tool) => { let a = NPM_AGENTS.iter().find(|a| a.0 == tool)?; npm_plan_for(&tools_dir(), a.0, a.1, os, arch) }
         "codex" => match codex_bundle(os, arch) {
-            Some(b) => Some(codex_plan_for(&tools_dir(), CODEX_TAG, &[b.codex, b.code_mode_host])),
+            Some(b) => Some(codex_plan_for(&tools_dir(), os, CODEX_TAG, &[b.codex, b.code_mode_host])),
             // no standalone build for this system: npm only when Node is already there
-            None if node => Some(Plan::Sh("exec npm install -g @openai/codex", vec![])),
+            None if node => Some(if os == "windows" { Plan::Ps("npm install -g @openai/codex") } else { Plan::Sh("exec npm install -g @openai/codex", vec![]) }),
             None => Some(Plan::Link(CODEX_RELEASES)),
         },
         _ => None,
@@ -458,9 +766,9 @@ pub fn codex_version_matches_tag(version_output: Option<&str>, tag: &str) -> boo
 pub fn codex_repair_plan_for(tools: &Path, os: &str, tag: &str, bundle: CodexBundle, installed_version: Option<&str>) -> Option<Plan> {
     if !codex_needs_companion_repair(tools, os) { return None }
     if codex_version_matches_tag(installed_version, tag) {
-        Some(codex_plan_for(tools, tag, &[bundle.code_mode_host]))
+        Some(codex_plan_for(tools, os, tag, &[bundle.code_mode_host]))
     } else {
-        Some(codex_plan_for(tools, tag, &[bundle.codex, bundle.code_mode_host]))
+        Some(codex_plan_for(tools, os, tag, &[bundle.codex, bundle.code_mode_host]))
     }
 }
 /// Repairs a Backplane-managed Codex install in `tools` when `codex` exists without `codex-code-mode-host`.
@@ -540,13 +848,26 @@ async fn say_bar(hub: &Arc<Hub>, tool: &str, state: &str, note: &str, bar: Optio
 /// The last line a program wrote ("" for none).
 pub fn last_line(text: &str) -> String { text.lines().rev().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").chars().take(200).collect() }
 
+/// A PowerShell script block called with these arguments, each a single-quoted literal.
+/// PowerShell recognizes ASCII `'` and the four Unicode curly single quotes (`\u{2018}`..`\u{201B}`) as single-quote delimiters, so all five are doubled.
+pub fn ps_call(script: &str, args: &[String]) -> String {
+    args.iter().fold(format!("& {{ {script} }}"), |s, a| {
+        let mut q = String::with_capacity(a.len());
+        for c in a.chars() {
+            q.push(c);
+            if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') { q.push(c); }
+        }
+        format!("{s} '{q}'")
+    })
+}
 /// Program and arguments for a plan (None for a link).
 pub fn command(p: &Plan) -> Option<(String, Vec<String>)> {
     let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     match p {
         Plan::Winget(id) => Some(("winget".into(), v(&["install", "--id", id, "-e", "--silent", "--accept-package-agreements", "--accept-source-agreements"]))),
         Plan::Sh(script, args) => { let mut a = v(&["-c", script, "sh"]); a.extend(args.iter().cloned()); Some(("sh".into(), a)) }
-        Plan::Ps(c) => Some(("powershell".into(), v(&["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", c]))),
+        Plan::Ps(c) => Some(("powershell".into(), v(&["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-Command", c]))),
+        Plan::PsScript(script, args) => Some(("powershell".into(), v(&["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-Command", &ps_call(script, args)]))),
         Plan::Run(prog, args) => Some((prog.clone(), args.clone())),
         Plan::Link(_) | Plan::Direct(_) => None,
     }
@@ -596,10 +917,14 @@ pub fn update_plan(id: &str, path: &Path, tools: &Path, os: &str, arch: &str, no
     let s = super::agent_versions::of(id)?;
     if id == "codex" && codex_uses_managed_install(path, tools, os) {
         return match codex_bundle(os, arch) {
-            Some(b) => Some(codex_plan_for(tools, CODEX_TAG, &[b.codex, b.code_mode_host])),
+            Some(b) => Some(codex_plan_for(tools, os, CODEX_TAG, &[b.codex, b.code_mode_host])),
             None => plan("codex", os, arch, false, node),
         };
     }
+    // what setup installed from npm is installed anew, with its Node; OpenCode's own updater runs its Unix installer, which Windows has no bash for
+    let program = super::agent_versions::program(id);
+    let ours = NPM_AGENTS.iter().any(|a| a.0 == program) && path_in_dir(path, tools, os == "windows");
+    if ours || (id == "opencode" && os == "windows" && norm_path(path, true).contains("/.opencode/bin/")) { return plan(program, os, arch, false, node) }
     if s.update.is_empty() { return Some(Plan::Link(s.page)) }
     Some(Plan::Run(path.to_string_lossy().into_owned(), s.update.iter().map(|a| a.to_string()).collect()))
 }
@@ -629,6 +954,28 @@ async fn run_with_codex_fallback(
 /// `onboard.install {tool}`: started, or refused with the reason. How it goes is the info key `onboard.installs`; `after` runs the checks again at the end.
 pub async fn start(hub: &Arc<Hub>, tool: &str, winget: bool, node: bool, after: impl FnOnce(Arc<Hub>) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + 'static) -> Result<String, String> {
     if crate::copy::on() { return Err("a copy of the log installs nothing".into()) }
+    {
+        let state = STATE.lock().unwrap();
+        let busy = if tool == "codex" || tool == "update:codex" { codex_busy(&state) } else { state.get(tool).map_or(false, |(s, _, _)| s == "running") };
+        if busy { return Err(format!("{tool} is being installed already")) }
+    }
+    if tool == "tscircuit" {
+        use crate::update::tsci;
+        if !tsci::installable() { return Err("Managed tscircuit downloads are unavailable".into()) }
+        if !hub.setting("tscircuit.path").await.unwrap_or_default().is_empty() {
+            return Err("Clear the custom tsci path in Settings first".into())
+        }
+        let h = hub.clone();
+        say(hub, "tscircuit", "running", "Starting.").await;
+        tokio::spawn(async move {
+            match tsci::ensure_cli(&h, true, true).await {
+                Ok(()) => say(&h, "tscircuit", "done", "Installed.").await,
+                Err(why) => say(&h, "tscircuit", "failed", &why).await,
+            }
+            after(h).await;
+        });
+        return Ok("installing tscircuit".into())
+    }
     let p = match tool.strip_prefix("update:") {
         Some(id) => { let path = crate::agents::proc::Cli::from_env().resolve(super::agent_versions::program(id)).map_err(|_| format!("{id} is not installed here"))?;
             update_plan(id, &path, &tools_dir(), &hub.cfg.os, &hub.cfg.arch, node) }
@@ -637,11 +984,6 @@ pub async fn start(hub: &Arc<Hub>, tool: &str, winget: bool, node: bool, after: 
     let Some(p) = p else { return Err(format!("{tool} has no install button; follow its guide")) };
     // FreeCAD's own release goes into the hub's folder, where the hub then finds it (freecad/command)
     let p = match p { Plan::Sh(s, mut a) if tool == "freecad" => { a.push(hub.cfg.home.join("freecad").to_string_lossy().into_owned()); Plan::Sh(s, a) } p => p };
-    {
-        let state = STATE.lock().unwrap();
-        let busy = if tool == "codex" || tool == "update:codex" { codex_busy(&state) } else { state.get(tool).map_or(false, |(s, _, _)| s == "running") };
-        if busy { return Err(format!("{tool} is being installed already")) }
-    }
     if let Plan::Direct(pin) = p {
         let tool = tool.to_string(); let name = tool.clone();
         say(hub, &tool, "running", "Starting.").await;
@@ -659,12 +1001,19 @@ pub async fn start(hub: &Arc<Hub>, tool: &str, winget: bool, node: bool, after: 
     // If an external `codex update` fails with an unknown installation method, fall back to Backplane's managed bundle.
     let codex_fallback = if tool == "update:codex" && matches!(&p, Plan::Run(..)) {
         codex_bundle(&hub.cfg.os, &hub.cfg.arch)
-            .and_then(|b| command(&codex_plan_for(&tools_dir(), CODEX_TAG, &[b.codex, b.code_mode_host])))
+            .and_then(|b| command(&codex_plan_for(&tools_dir(), &hub.cfg.os, CODEX_TAG, &[b.codex, b.code_mode_host])))
             .map(|(fp, fa)| (fp, fa, None))
     } else {
         None
     };
     let Some((prog, args)) = command(&p) else { return Err("open its download page".into()) };
+    let (prog, args) = if matches!(&p, Plan::Run(..)) {
+        let (unwrapped, mut pre) = super::accounts_io::unshim_cmd_with(Path::new(&prog), cli_path.as_deref());
+        pre.extend(args);
+        (unwrapped.to_string_lossy().into_owned(), pre)
+    } else {
+        (prog, args)
+    };
     let tool = tool.to_string(); let name = tool.clone();
     say(hub, &tool, "running", "Starting.").await;
     let h = hub.clone();
@@ -790,13 +1139,18 @@ mod tests {
     use super::*;
 
     #[cfg(unix)] fn exe(p: &Path, body: &str) { crate::plat::tmp::exe(p, body) }
+    #[test] fn powershell_installer_hides_window() {
+        let (p, a) = command(&Plan::Ps(CLAUDE_PS)).unwrap();
+        assert_eq!(p, "powershell");
+        assert!(a.contains(&"-NonInteractive".to_string()) && a.windows(2).any(|w| w == ["-WindowStyle", "Hidden"]) && a.last().unwrap() == CLAUDE_PS);
+    }
     #[cfg(unix)] fn tmp(n: &str) -> crate::plat::tmp::TempDir { crate::plat::tmp::dir(&format!("tools-{n}")) }
     #[cfg(unix)] fn tar_gz_fixture(serve: &Path, archive: &str, inner_name: &str, body: &str) -> (String, u64) {
         let pkg = serve.join(format!("pkg-{inner_name}"));
         std::fs::create_dir_all(&pkg).unwrap();
         exe(&pkg.join(inner_name), body);
         assert!(std::process::Command::new("tar").arg("-czf").arg(serve.join(archive)).arg("-C").arg(&pkg).arg(inner_name).status().unwrap().success());
-        let sum = String::from_utf8(std::process::Command::new("sha256sum").arg(serve.join(archive)).output().unwrap().stdout).unwrap().split(' ').next().unwrap().to_string();
+        let sum = crate::files::kicad::install::sha256_file(&serve.join(archive)).unwrap();
         let size = std::fs::metadata(serve.join(archive)).unwrap().len();
         (sum, size)
     }
@@ -849,7 +1203,7 @@ mod tests {
         let codex_asset_name = "codex-x86_64-pc-windows-msvc.exe";
         std::fs::write(serve.join(codex_asset_name), b"MZcodex").unwrap();
         std::fs::write(serve.join(host_asset), b"MZhost").unwrap();
-        let sha_of = |p: &Path| String::from_utf8(std::process::Command::new("sha256sum").arg(p).output().unwrap().stdout).unwrap().split(' ').next().unwrap().to_string();
+        let sha_of = |p: &Path| crate::files::kicad::install::sha256_file(p).unwrap();
         let (cs, cl) = (sha_of(&serve.join(codex_asset_name)), std::fs::metadata(serve.join(codex_asset_name)).unwrap().len());
         let (hs, hl) = (sha_of(&serve.join(host_asset)), std::fs::metadata(serve.join(host_asset)).unwrap().len());
         let bin = serve_curl(&r, &serve);
@@ -960,6 +1314,283 @@ mod tests {
         assert!(install_notice("grok", "darwin").contains(GROK_SH) && install_notice("opencode", "linux").contains(OPENCODE_SH));
         assert!(install_notice("codex", "linux").contains(CODEX_TAG) && install_notice("codex", "linux").contains("sha256"));
     }
+    #[test] fn every_agent_has_a_real_installer_on_every_system() {
+        for (os, arch) in [("linux", "x64"), ("linux", "arm64"), ("darwin", "x64"), ("darwin", "arm64"), ("windows", "x64"), ("windows", "arm64")] {
+            for a in ["claude", "codex", "agy", "grok", "muse", "opencode", "pi", "dsh", "omp"] {
+                // no Node on the computer: none of them may need it
+                let p = plan(a, os, arch, false, false).unwrap_or_else(|| panic!("{a} on {os} {arch}"));
+                assert!(command(&p).is_some(), "{a} on {os} {arch} is a page, not an install");
+                if os == "windows" {
+                    assert!(!matches!(p, Plan::Sh(..)), "{a} on windows {arch} must not require sh/Git Bash: {p:?}");
+                }
+                assert!(!install_notice(a, os).ends_with("its vendor's own installer."), "{a} on {os} says where it comes from");
+            }
+        }
+        let sh = |t: &str| match plan(t, "linux", "x64", false, false).unwrap() { Plan::Sh(s, a) => (s == VENDOR_SH, a), p => panic!("{p:?}") };
+        assert_eq!(sh("muse"), (true, vec![MUSE_SH.to_string()]));
+        assert_eq!(sh("omp"), (true, vec![OMP_SH.to_string(), "--binary".into()]));
+        let win = |t: &str, arch: &str| command(&plan(t, "windows", arch, false, false).unwrap()).unwrap().1.pop().unwrap();
+        assert!(win("muse", "x64").contains("https://dev.meta.ai/install.ps1") && win("omp", "x64").ends_with("-Binary"));
+        assert!(win("opencode", "x64").ends_with(" 'x64-baseline'") && win("opencode", "arm64").ends_with(" 'arm64'"));
+    }
+    #[test] fn the_node_pins_are_whole_and_an_npm_agent_gets_the_one_for_its_system() {
+        assert_eq!(NODE_PINS.len(), 6);
+        for (os, arch, sys, ext, sha, size) in NODE_PINS {
+            assert!(sha.len() == 64 && sha.chars().all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)) && *size > 20_000_000, "{sys}");
+            assert_eq!(*ext, if *os == "windows" { "zip" } else { "tar.gz" });
+            for (cmd, pkg) in NPM_AGENTS {
+                let (Plan::Sh(_, a) | Plan::PsScript(_, a)) = npm_plan_for(Path::new("/h/tools/bin"), cmd, pkg, os, arch).unwrap() else { panic!("{cmd} on {os}") };
+                assert_eq!(a, ["/h/tools/bin", cmd, pkg, &format!("https://nodejs.org/dist/v{NODE_VERSION}/node-v{NODE_VERSION}-{sys}.{ext}"), sha, &size.to_string()]);
+            }
+        }
+        assert!(npm_plan_for(Path::new("/h"), "pi", "p", "freebsd", "x64").is_none());
+    }
+    #[test] fn a_powershell_script_takes_its_arguments_as_plain_text() {
+        assert_eq!(ps_call("param($a)", &["C:\\it's here".into(), "$env:X; exit".into()]), "& { param($a) } 'C:\\it''s here' '$env:X; exit'");
+        assert_eq!(ps_call("param($a)", &["C:\\ann\u{2019}s tools".into()]), "& { param($a) } 'C:\\ann\u{2019}\u{2019}s tools'");
+        // passed inside one command-line argument: a double quote in it would need escaping of its own
+        for s in [NPM_PS, OPENCODE_PS, CODEX_PS] { assert!(!s.contains('"')) }
+        #[cfg(windows)]
+        {
+            // Verify Windows PowerShell parses CODEX_PS with zero syntax errors.
+            let check = format!(
+                "$errs = $null; [void][System.Management.Automation.Language.Parser]::ParseInput(@'\n{}\n'@, [ref]$null, [ref]$errs); if ($errs.Count -gt 0) {{ $errs | ForEach-Object {{ [Console]::Error.WriteLine($_.Message) }}; exit 1 }}",
+                CODEX_PS
+            );
+            let o = std::process::Command::new("powershell")
+                .args(["-NoProfile", "-NonInteractive", "-Command", &check])
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "CODEX_PS parse failed: {}", String::from_utf8_lossy(&o.stderr));
+        }
+    }
+    #[cfg(windows)]
+    #[test]
+    fn codex_ps_installs_verifies_rolls_back_and_cleans_up() {
+        use sha2::{Digest, Sha256};
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let files: std::collections::HashMap<String, Vec<u8>> = [
+            ("/rust-v9.9.9/codex-x86_64-pc-windows-msvc.exe".into(), b"MZ-new-codex-v2".to_vec()),
+            ("/rust-v9.9.9/codex-code-mode-host-x86_64-pc-windows-msvc.exe".into(), b"MZ-new-host-v2".to_vec()),
+        ]
+        .into_iter()
+        .collect();
+        let codex_bytes = files["/rust-v9.9.9/codex-x86_64-pc-windows-msvc.exe"].clone();
+        let host_bytes = files["/rust-v9.9.9/codex-code-mode-host-x86_64-pc-windows-msvc.exe"].clone();
+        let codex_sha = hex::encode(Sha256::digest(&codex_bytes));
+        let host_sha = hex::encode(Sha256::digest(&host_bytes));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let srv = std::thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut sock, _)) => {
+                        // On Windows (Winsock), accepted sockets inherit non-blocking mode from the listener.
+                        if sock.set_nonblocking(false).is_err() { continue; }
+                        let _ = sock.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+                        let _ = sock.set_write_timeout(Some(std::time::Duration::from_secs(10)));
+                        let mut req_buf = Vec::with_capacity(512);
+                        let mut chunk = [0u8; 1024];
+                        while !req_buf.windows(4).any(|w| w == b"\r\n\r\n") && req_buf.len() < 8192 {
+                            match sock.read(&mut chunk) {
+                                Ok(0) => break,
+                                Ok(n) => req_buf.extend_from_slice(&chunk[..n]),
+                                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                                Err(_) => break,
+                            }
+                        }
+                        let req = String::from_utf8_lossy(&req_buf);
+                        let path = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("");
+                        if let Some(body) = files.get(path) {
+                            let hdr = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                            let _ = sock.write_all(hdr.as_bytes());
+                            let _ = sock.write_all(body);
+                        } else {
+                            let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        }
+                        let _ = sock.flush();
+                        let _ = sock.shutdown(std::net::Shutdown::Write);
+                        let _ = sock.set_read_timeout(Some(std::time::Duration::from_millis(200)));
+                        let _ = sock.read(&mut chunk);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(std::time::Duration::from_millis(10)),
+                    Err(_) => break,
+                }
+            }
+        });
+
+        // Test harness adapts only the base URL and curl --proto flag to hit the local loopback fixture server; CODEX_PS itself stays HTTPS-only.
+        let test_script = CODEX_PS
+            .replace("https://github.com/openai/codex/releases/download/", &format!("http://{addr}/"))
+            .replace("--proto '=https' --tlsv1.2", "--proto '=http'");
+        let run_ps = |dest: &Path, h_sha: &str, h_size: usize| {
+            let args = vec![
+                dest.to_string_lossy().into_owned(),
+                "rust-v9.9.9".into(),
+                "codex-x86_64-pc-windows-msvc.exe".into(), "codex.exe".into(), "raw".into(), codex_sha.clone(), codex_bytes.len().to_string(),
+                "codex-code-mode-host-x86_64-pc-windows-msvc.exe".into(), "codex-code-mode-host.exe".into(), "raw".into(), h_sha.into(), h_size.to_string(),
+            ];
+            let call = ps_call(&test_script, &args);
+            let o = std::process::Command::new("powershell")
+                .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &call])
+                .output()
+                .unwrap();
+            (o.status.success(), format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
+        };
+
+        let root = crate::plat::tmp::dir("codex-ps");
+        // 1. Checksum mismatch places nothing
+        let d_bad_sha = root.join("bad sha");
+        let (ok, out) = run_ps(&d_bad_sha, &"0".repeat(64), host_bytes.len());
+        assert!(!ok && out.contains("Codex checksum mismatch"), "{out}");
+        assert!(!d_bad_sha.join("codex.exe").exists() && !d_bad_sha.join("codex-code-mode-host.exe").exists());
+
+        // 2. Size mismatch places nothing
+        let d_bad_size = root.join("bad size");
+        let (ok, out) = run_ps(&d_bad_size, &host_sha, host_bytes.len() + 1);
+        assert!(!ok && out.contains("Codex size mismatch"), "{out}");
+        assert!(!d_bad_size.join("codex.exe").exists() && !d_bad_size.join("codex-code-mode-host.exe").exists());
+
+        // 3. Fresh install into path with space and apostrophe succeeds and leaves no stage/old files
+        let d_ok = root.join("it's my tools");
+        let (ok, out) = run_ps(&d_ok, &host_sha, host_bytes.len());
+        assert!(ok, "{out}");
+        assert_eq!(std::fs::read(d_ok.join("codex.exe")).unwrap(), codex_bytes);
+        assert_eq!(std::fs::read(d_ok.join("codex-code-mode-host.exe")).unwrap(), host_bytes);
+        let leftovers: Vec<_> = std::fs::read_dir(&d_ok).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(leftovers.len(), 2, "no stage/backup leftovers: {leftovers:?}");
+
+        // 4. Locked 2nd executable rolls back 1st executable to previous version and leaves no stage/backup files
+        let d_lock = root.join("locked");
+        std::fs::create_dir_all(&d_lock).unwrap();
+        std::fs::write(d_lock.join("codex.exe"), b"MZ-old-codex-v1").unwrap();
+        std::fs::write(d_lock.join("codex-code-mode-host.exe"), b"MZ-old-host-v1").unwrap();
+        // Hold exclusive share_mode(0) lock on the 2nd executable so Move-Item fails on it after replacing codex.exe.
+        let _lock = std::fs::OpenOptions::new().read(true).write(true).share_mode(0).open(d_lock.join("codex-code-mode-host.exe")).unwrap();
+        let (ok, out) = run_ps(&d_lock, &host_sha, host_bytes.len());
+        drop(_lock);
+        assert!(!ok && out.contains("Close every running"), "{out}");
+        assert_eq!(std::fs::read(d_lock.join("codex.exe")).unwrap(), b"MZ-old-codex-v1", "first binary rolled back");
+        assert_eq!(std::fs::read(d_lock.join("codex-code-mode-host.exe")).unwrap(), b"MZ-old-host-v1", "second binary intact");
+        let leftovers: Vec<_> = std::fs::read_dir(&d_lock).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(leftovers.len(), 2, "no stage/backup leftovers after rollback: {leftovers:?}");
+
+        // 5. Failed restoration during rollback preserves the .codex-old backup and reports its recovery path
+        let d_keep = root.join("rollback-keep");
+        std::fs::create_dir_all(&d_keep).unwrap();
+        std::fs::write(d_keep.join("codex.exe"), b"MZ-old-codex-v1").unwrap();
+        std::fs::write(d_keep.join("codex-code-mode-host.exe"), b"MZ-old-host-v1").unwrap();
+        // Hold exclusive lock on 2nd executable, AND simulate a failed rollback on 1st executable by making its Remove-Item throw in the test copy.
+        let lock2 = std::fs::OpenOptions::new().read(true).write(true).share_mode(0).open(d_keep.join("codex-code-mode-host.exe")).unwrap();
+        let rb_script = test_script.replace(
+            "if (Test-Path -LiteralPath $p.target) { Remove-Item -LiteralPath $p.target -Force }",
+            "if (Test-Path -LiteralPath $p.target) { throw 'target locked during rollback' }",
+        );
+        let rb_args = vec![
+            d_keep.to_string_lossy().into_owned(),
+            "rust-v9.9.9".into(),
+            "codex-x86_64-pc-windows-msvc.exe".into(), "codex.exe".into(), "raw".into(), codex_sha.clone(), codex_bytes.len().to_string(),
+            "codex-code-mode-host-x86_64-pc-windows-msvc.exe".into(), "codex-code-mode-host.exe".into(), "raw".into(), host_sha.clone(), host_bytes.len().to_string(),
+        ];
+        let rb_call = ps_call(&rb_script, &rb_args);
+        let rb_out = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &rb_call])
+            .output()
+            .unwrap();
+        drop(lock2);
+        let rb_text = format!("{}{}", String::from_utf8_lossy(&rb_out.stdout), String::from_utf8_lossy(&rb_out.stderr));
+        assert!(!rb_out.status.success() && rb_text.contains("rollback incomplete; previous binary preserved at"), "{rb_text}");
+        let kept_bak = std::fs::read_dir(&d_keep).unwrap().flatten()
+            .find(|e| e.file_name().to_string_lossy().starts_with(".codex-old.") && e.file_name().to_string_lossy().ends_with(".codex.exe"))
+            .expect("backup preserved when rollback fails");
+        assert_eq!(std::fs::read(kept_bak.path()).unwrap(), b"MZ-old-codex-v1");
+        assert!(rb_text.contains(&kept_bak.path().to_string_lossy().into_owned()), "{rb_text}");
+
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = srv.join();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    #[test] fn what_setup_installed_from_npm_is_updated_by_installing_it_again() {
+        let tools = Path::new("/h/tools/bin"); let up = |id: &str, p: &str, os: &str| update_plan(id, Path::new(p), tools, os, "x64", false);
+        for (id, cmd) in [("pi", "pi"), ("deepseek", "dsh")] {
+            assert!(matches!(up(id, &format!("/h/tools/bin/{cmd}"), "linux"), Some(Plan::Sh(NPM_SH, a)) if a[1] == cmd), "{id}");
+        }
+        assert!(matches!(up("pi", "/usr/bin/pi", "linux"), Some(Plan::Run(_, a)) if a == ["update", "--self"]), "the person's own Pi updates itself");
+        assert!(matches!(up("deepseek", "/usr/bin/dsh", "linux"), Some(Plan::Link(_))), "the person's own dsh is left to its page");
+        assert!(matches!(up("opencode", "C:\\Users\\a\\.opencode\\bin\\opencode.exe", "windows"), Some(Plan::PsScript(OPENCODE_PS, _))));
+        assert!(matches!(up("opencode", "/home/a/.opencode/bin/opencode", "linux"), Some(Plan::Run(..))));
+    }
+    /// The real npm script against a stand-in `curl` and a stand-in Node whose npm writes the program. `broken`: npm fails.
+    #[cfg(unix)] fn npm_run(r: &Path, digest_ok: bool, says: &str, broken: bool) -> (bool, String) {
+        let serve = r.join("serve"); let top = serve.join("pkg/node-v1"); std::fs::create_dir_all(top.join("bin")).unwrap();
+        exe(&top.join("bin/node"), &format!("#!/bin/sh\ncase \"$1\" in\n*/npm-cli.js) {} while [ $# -gt 1 ]; do [ \"$1\" = --prefix ] && p=$2; shift; done; printf '#!/bin/sh\\necho {says} \"$@\"\\n' > \"$p/bin/pi\"; chmod 755 \"$p/bin/pi\";;\n*) exec sh \"$@\";;\nesac\n", if broken { "echo E404 >&2; exit 1;" } else { "" }));
+        let gz = serve.join("node.tar.gz");
+        assert!(std::process::Command::new("tar").arg("-czf").arg(&gz).arg("-C").arg(serve.join("pkg")).arg("node-v1").status().unwrap().success());
+        let sum = crate::files::kicad::install::sha256_file(&gz).unwrap();
+        let bin = serve_curl(r, &serve);
+        let o = std::process::Command::new("sh").arg("-c").arg(NPM_SH).arg("sh").arg(r.join("it's my/tools/bin")).args(["pi", "@x/pi", "https://nodejs.org/node.tar.gz"])
+            .arg(if digest_ok { sum } else { "0".repeat(64) }).arg(std::fs::metadata(&gz).unwrap().len().to_string())
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display())).output().unwrap();
+        (o.status.success(), format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
+    }
+    #[cfg(unix)] #[test] fn the_npm_script_installs_with_its_own_node_and_a_failure_keeps_what_was_there() {
+        let r = tmp("npm"); let root = r.join("it's my/tools"); let pi = root.join("bin/pi");
+        let runs = || { let o = std::process::Command::new(&pi).args(["--mode", "a b"]).output().unwrap(); String::from_utf8_lossy(&o.stdout).trim().to_string() };
+        let left = || { let mut v: Vec<String> = std::fs::read_dir(&root).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect(); v.sort(); v };
+        let (ok, out) = npm_run(&r, false, "one", false);
+        assert!(!ok && out.trim_end().ends_with("Node.js checksum mismatch") && !pi.exists(), "{out}"); assert_eq!(left(), ["bin"]);
+        let (ok, out) = npm_run(&r, true, "one", false); assert!(ok, "{out}");
+        assert_eq!(runs(), "one --mode a b"); assert_eq!(left(), ["bin", "pi"]);
+        let (ok, out) = npm_run(&r, true, "two", true);
+        assert!(!ok && out.trim_end().ends_with("npm could not install @x/pi"), "{out}"); assert_eq!((runs(), left()), ("one --mode a b".into(), vec!["bin".into(), "pi".into()]));
+        let (ok, out) = npm_run(&r, true, "two", false); assert!(ok, "{out}"); assert_eq!((runs(), left()), ("two --mode a b".into(), vec!["bin".into(), "pi".into()]));
+        let _ = std::fs::remove_dir_all(&r);
+    }
+    #[cfg(unix)] #[test] fn mac_git_dir_picks_homebrew_when_missing_or_after_usr_bin() {
+        let r = tmp("mac-git-dir");
+        let brew = r.join("homebrew/bin");
+        let local = r.join("local/bin");
+        let custom = r.join("custom/bin");
+        for d in [&brew, &local, &custom] { std::fs::create_dir_all(d).unwrap(); }
+        let cands = [brew.as_path(), local.as_path()];
+        let finder = vec![PathBuf::from("/usr/bin"), PathBuf::from("/bin")];
+        assert_eq!(mac_git_dir_in_dirs(&finder, &cands), None, "no git installed there yet");
+        // Non-executable file is ignored
+        std::fs::write(brew.join("git"), "").unwrap();
+        assert_eq!(mac_git_dir_in_dirs(&finder, &cands), None, "non-executable git ignored");
+        exe(&brew.join("git"), "#!/bin/sh\necho git version 2.49.0\n");
+        assert_eq!(mac_git_dir_in_dirs(&finder, &cands), Some(brew.clone()), "Finder PATH picks up Homebrew git");
+        assert_eq!(promote_mac_git_in(finder.clone(), &cands), vec![brew.clone(), PathBuf::from("/usr/bin"), PathBuf::from("/bin")]);
+        // Homebrew behind /usr/bin is promoted immediately ahead of /usr/bin, preserving earlier user dirs
+        let after_usr = vec![custom.clone(), PathBuf::from("/usr/bin"), brew.clone()];
+        assert_eq!(promote_mac_git_in(after_usr, &cands), vec![custom.clone(), brew.clone(), PathBuf::from("/usr/bin")]);
+        // Custom runnable git ahead of /usr/bin is preserved untouched
+        exe(&custom.join("git"), "#!/bin/sh\necho git version 2.50.0\n");
+        let custom_first = vec![custom.clone(), PathBuf::from("/usr/bin"), brew.clone()];
+        assert_eq!(mac_git_dir_in_dirs(&custom_first, &cands), None, "user-selected git before /usr/bin wins");
+        assert_eq!(promote_mac_git_in(custom_first.clone(), &cands), custom_first);
+        let ahead = vec![brew.clone(), PathBuf::from("/usr/bin")];
+        assert_eq!(mac_git_dir_in_dirs(&ahead, &cands), None, "already ahead of /usr/bin");
+        let _ = std::fs::remove_dir_all(&r);
+    }
+    #[test] fn the_windows_launcher_of_an_npm_agent_starts_node_without_cmd_exe() {
+        // what NPM_PS writes, in the form the hub reads
+        assert!(NPM_PS.contains("'node.exe' + $q + ' ' + $q + $up + $js + $q + ' %*'") && NPM_PS.contains("$up = '%~dp0..\\' + $cmd + '\\'"));
+        let r = crate::plat::tmp::dir("tools-npm-cmd"); let bin = r.join("bin"); let pkg = r.join("pi/node_modules/@x/pi/dist");
+        std::fs::create_dir_all(&bin).unwrap(); std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(r.join("pi/node.exe"), "").unwrap(); std::fs::write(pkg.join("cli.js"), "").unwrap();
+        let text = "@echo off\r\n\"%~dp0..\\pi\\node.exe\" \"%~dp0..\\pi\\node_modules\\@x\\pi\\dist\\cli.js\" %*\r\n";
+        let (prog, args) = crate::agents::proc::cmd_target(text, &bin, &|| None).unwrap();
+        assert!(prog.is_file() && prog.ends_with("pi/node.exe") && args.len() == 1 && args[0].ends_with("cli.js"), "{prog:?} {args:?}");
+        let _ = std::fs::remove_dir_all(&r);
+    }
     #[cfg(unix)] #[tokio::test(flavor = "multi_thread")] async fn codex_repair_installs_missing_code_mode_host_alongside_existing_codex() {
         let r = tmp("repair-run");
         let home = r.join("hub"); std::fs::create_dir_all(&home).unwrap();
@@ -1023,7 +1654,7 @@ mod tests {
         let fb_path = std::ffi::OsString::from(format!("{}:/usr/bin:/bin", bin.display()));
 
         let tools_ok = r.join("tools-ok");
-        let fb_plan = codex_plan_for(&tools_ok, "rust-v0.170.0", &[
+        let fb_plan = codex_plan_for(&tools_ok, "darwin", "rust-v0.170.0", &[
             (codex_asset_name, "codex", "tar.gz", codex_sum, codex_size),
             (host_asset, "codex-code-mode-host", "tar.gz", host_sum, host_size),
         ]);
@@ -1047,7 +1678,7 @@ mod tests {
 
         // Unrelated update error does NOT trigger fallback
         let tools_no = r.join("tools-no");
-        let fb_plan_no = codex_plan_for(&tools_no, "rust-v0.170.0", &[
+        let fb_plan_no = codex_plan_for(&tools_no, "darwin", "rust-v0.170.0", &[
             (codex_asset_name, "codex", "tar.gz", codex_sum, codex_size),
             (host_asset, "codex-code-mode-host", "tar.gz", host_sum, host_size),
         ]);

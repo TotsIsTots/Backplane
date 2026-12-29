@@ -606,7 +606,7 @@ impl Session {
     /// One try of `call_on`. `ask` set: the person has unsaved edits in the way, and nothing was done.
     #[allow(clippy::too_many_arguments)]
     async fn attempt(&self, seam: &Seam, tool: &str, args: &Value, guard: &Guard, pane_file: Option<&str>, answered: bool, notes: &mut Vec<String>, ask: &mut Option<Ask>) -> (bool, Value) {
-        if tool == "run_script" && args.get("document").is_some() {
+        if h::active_design_only(tool) && args.get("document").is_some() {
             return fail(json!({"error":"Use design to target a project file instead of document."}));
         }
         let preview = tool == "run_script" && args["dry_run"] == true;
@@ -910,7 +910,15 @@ impl Session {
         if !ok { if let (Some(l), Some(want)) = (&inner.lost, h::needs_history(tool, &args)) { if l.undo || want == h::History::Checkpoint {
             bp.insert("why".into(), json!(format!("SolidCraft was closed after {} without use, and its undo steps and edit checkpoints went with it. The design itself is as it was saved. {p}checkpoint {{action:\"list\"}} shows the states Backplane kept before each change, {{action:\"restore\", id}} puts one back.", minutes(l.after), p = h::PREFIX)));
         } } }
-        if ok && !preview { match class {
+        // A failed read can leave valid edits by explicit request. Keep the
+        // error reply, but checkpointed edits still need the usual save and digest.
+        // A failed/refused rollback must never trigger this path.
+        let kept_edits = !ok && tool == "run_script" && args["rollback_on_read_error"] == false
+            && args["rollback"] != false && client::first_json(&res).is_some_and(|r| {
+                r["rolled_back"] == false && r.get("rollback_refused").is_none()
+                    && r["note"].as_str().is_some_and(|n| n.starts_with("rollback_on_read_error: false"))
+            });
+        if (ok || kept_edits) && !preview { match class {
             Class::Look => inner.edits_since_look = 0,
             Class::Edit | Class::Replace | Class::Write => {
                 let c = inner.client.as_ref().unwrap();

@@ -286,14 +286,26 @@ pub fn for_browser(mut v: Value) -> Value {
     v
 }
 
-/// Fast-path dispatch for diff/review requests (`viewer.diff`, `viewer.review`, `viewer.hunk`,
-/// `viewer.git`, `review.*`) so they never enter the large `data::call_core` or `ext::call` debug
-/// stack frames, keeping worker stack usage well under 1 MiB on Windows/macOS/Linux debug builds.
-pub async fn call_fast(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, _is_browser: bool) -> Option<Result<Value, Value>> {
+/// Fast-path dispatch for diff/review and account requests (`viewer.diff`, `viewer.review`,
+/// `viewer.hunk`, `viewer.git`, `review.*`, `accounts.*`, `account.*`) so they never enter the
+/// large `data::call_core` or `ext::call` debug stack frames, keeping worker stack usage well
+/// under 1 MiB on Windows/macOS/Linux debug builds.
+pub async fn call_fast(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser: bool) -> Option<Result<Value, Value>> {
     if matches!(m, "viewer.diff" | "viewer.review" | "viewer.hunk" | "viewer.git" | "review.page" | "review.tick" | "review.comment" | "review.code" | "review.list") {
         return review_boxed(hub, c, m, p).await;
     }
+    if matches!(m, "accounts.page" | "accounts.usage" | "account.view" | "account.act") {
+        return Some(accounts_boxed(hub, c, m, p, is_browser).await);
+    }
     None
+}
+
+#[inline(never)]
+fn accounts_boxed<'a>(hub: &'a Arc<Hub>, c: &'a mut Conn, m: &'a str, p: &'a Value, is_browser: bool) -> crate::api::Fut<'a, Result<Value, Value>> {
+    Box::pin(async move {
+        let v = accounts(hub, c, m, p).await?;
+        Ok(if is_browser { for_browser(v) } else { v })
+    })
 }
 
 #[inline(never)]
@@ -304,6 +316,13 @@ fn review_boxed<'a>(hub: &'a Arc<Hub>, c: &'a mut Conn, m: &'a str, p: &'a Value
 #[inline(never)]
 pub fn call_boxed<'a>(hub: &'a Arc<Hub>, c: &'a mut Conn, m: &'a str, p: &'a Value, is_browser: bool) -> crate::api::Fut<'a, Option<Result<Value, Value>>> {
     Box::pin(call(hub, c, m, p, is_browser))
+}
+
+// Desktop web uses data/1 instead of GPUI's view.open handshake. Continue
+// records the suggested star even if the person never picked another account.
+fn onboarding_account_pick(m: &str, p: &Value, is_browser: bool) -> bool {
+    !is_browser && m == "onboard.act" && p["web"] == true
+        && matches!(s(p, "action"), "ob-star" | "ob-next")
 }
 
 pub async fn call(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser: bool) -> Option<Result<Value, Value>> {
@@ -369,8 +388,13 @@ pub async fn call(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser: 
             Ok(r) }
         "history.list" => Box::pin(history(hub, p)).await,
         // setup on a phone (present/onboard.rs): the hub's own step list, `step` held by the app
-        "onboard.view" | "onboard.act" => rpc(hub, c, m, p.clone()).await.map(|r| r["result"].clone()),
-        "composer.complete" => Ok(super::positional::complete(hub, p).await),
+        "onboard.view" | "onboard.act" => {
+            if onboarding_account_pick(m, p, is_browser) {
+                crate::settings::accounts_hub::grant_client(&c.gen, c.client);
+            }
+            rpc(hub, c, m, p.clone()).await.map(|r| r["result"].clone())
+        }
+        "composer.complete" => Ok(super::positional::complete(hub, p).await).map(|v| if is_browser { super::webpolicy::browser_complete(v) } else { v }),
         "composer.run" => Box::pin(composer_run(hub, c, p)).await,
         // the value goes from this frame to the vault and nowhere else: no log, no message, no argv
         "secret.set" => rpc(hub, c, "secret.set", json!({"name":s(p, "name"),"value":s(p, "value"),"purpose":s(p, "purpose"),"thread":s(p, "thread")})).await.map(|_| json!({})),
@@ -458,7 +482,7 @@ pub async fn call(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser: 
         "viewer.redline" | "viewer.optimize" | "viewer.files" | "viewer.eda" | "viewer.watch" | "viewer.probe" | "viewer.resync" | "viewer.info" | "viewer.layers" | "viewer.refs" | "viewer.compare" | "viewer.rail" | "viewer.follow" | "viewer.layout" | "viewer.layout.act" | "files.entries" | "mech.list" | "browser" => Box::pin(viewers(hub, c, m, p, is_browser)).await?,
         // the side explorer and the editor (files/explore.rs): a file loaded with its hash, the guarded save, trash, duplicate, new file and
         // the other `files.op`s (`files.act {thread, op, path, to?, text?, base?}`), git's badges, and the OS's reveal / open on this machine
-        "files.load" => rpc(hub, c, "files.op", json!({"thread":s(p, "thread"),"op":"load","path":s(p, "path")})).await.map(result),
+        "files.load" => rpc(hub, c, "files.op", json!({"thread":s(p, "thread"),"op":"load","path":s(p, "path"),"have":s(p, "have")})).await.map(result),
         "files.act" => { let op = s(p, "op");
             if !matches!(op, "save" | "trash" | "duplicate" | "newfile" | "mkdir" | "rename") { return Some(Err(err("op: save, trash, duplicate, newfile, mkdir or rename"))) }
             rpc(hub, c, "files.op", json!({"thread":s(p, "thread"),"op":op,"path":s(p, "path"),"to":s(p, "to"),"text":s(p, "text"),"base":s(p, "base")})).await.map(result) }
@@ -686,6 +710,18 @@ pub async fn call(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser: 
         // coat's own), picks a look (`look`, or `shuffle: true`: Different cat, the next one) or gives it back to the name (`auto: true`); `bot` left out is the uberbot (a bot of this hub)
         "cat.rig" => { let mut a = crate::bots::catrig::answer(p);
             a["presets"] = json!(crate::bots::cat::PRESETS.iter().map(|(n, c)| json!({"name": n, "color": crate::bots::cat::color_hex(*c)})).collect::<Vec<_>>()); Ok(a) }
+        // Create Uberbot: `bot.create {name?, color?, look?}` → `{bot}`: this hub's uberbot, when it has none; a blank name is the first free default
+        "bot.create" => {
+            // asked of the bots' own fold: `hub.setting` reads SettingSet lines, and an uberbot is an UberSet
+            let bots = crate::bots::api::of(hub).map(|b| b.clone());
+            if let Some(b) = bots { let w = b.world_read().await; let u = w.setting("uber.bot", ""); if !u.is_empty() && w.live(&u) { return Some(Err(err("This hub has an uberbot already."))) } }
+            let name = match s(p, "name").trim() { "" => match crate::statehost::policies().and_then(|x| x.with_state(crate::present::onboard_uber::free_default)) { Some(n) => n, None => crate::present::onboard_uber::DEFAULT_NAME.into() }, n => n.to_string() };
+            let mut q = json!({"name": name, "color": s(p, "color")});
+            if let Some(l) = p["look"].as_u64() { q["look"] = json!(l) }
+            // made, then made the uberbot: the answer waits for both, so the lists read next have it in its place
+            let bot = match rpc(hub, c, "bots.create", q).await { Ok(r) => r["bot"].clone(), Err(e) => return Some(Err(e)) };
+            rpc(hub, c, "bots.uber", json!({"bot": bot})).await.map(|_| json!({"bot": bot}))
+        }
         "bot.cat" => {
             let bot = if s(p, "bot").is_empty() { hub.setting("uber.bot").await.unwrap_or_default() } else { s(p, "bot").to_string() };
             if bot.is_empty() || bot.contains('~') { return Some(Err(err("bot (one of this hub; none: the uberbot, and this hub has none)"))) }
@@ -716,10 +752,11 @@ pub async fn call(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser: 
         "room.delete" => { let room = s(p, "room"); if !crate::bots::api::room_deletable(hub, room).await { return Some(Err(err("room (one of this hub)"))) }
             rpc(hub, c, "bots.room_delete", json!({"room":room})).await.map(|_| json!({})) }
         // a bots' exchange (`ephemeral`) is never in bots.list; opened by a link it reads like any room, and `keep` says the page offers Keep this room (`room.keep`)
-        "room.posts" => match crate::bots::api::room_posts(hub, s(p, "room"), limit_of(p, 40, 200)).await {
-            Some(mut x) => { for q in x.iter_mut() { let c = crate::md::copy::spans(q["text"].as_str().unwrap_or("")); if !c.is_empty() { q["copy"] = json!(c) } }
+        "room.posts" => match crate::bots::api::room_posts_status(hub, s(p, "room"), limit_of(p, 40, 200)).await {
+            crate::bots::api::RoomPostsStatus::Found(mut x) => { for q in x.iter_mut() { let c = crate::md::copy::spans(q["text"].as_str().unwrap_or("")); if !c.is_empty() { q["copy"] = json!(c) } }
                 let (eph, closed) = crate::bots::api::room_life(hub, s(p, "room")).await.unwrap_or_default(); Ok(json!({"posts":x,"ephemeral":eph,"closed":closed,"keep":eph && !s(p, "room").contains('~')})) }
-            None => Err(err("unknown room")) },
+            crate::bots::api::RoomPostsStatus::Deleted => Err(json!({"message": "unknown room", "errorCode": "ROOM_DELETED"})),
+            crate::bots::api::RoomPostsStatus::Missing => Err(err("unknown room")) },
         "room.keep" => rpc(hub, c, "bots.room_keep", json!({"room":s(p, "room")})).await.map(|_| json!({})),
         "room.post" => {
             let mut q = json!({"room":s(p,"room"),"text":s(p,"text")});
@@ -1160,6 +1197,33 @@ async fn viewer_files(hub: &Hub, thread: &str, root: &str) -> Value {
         "sexcrandr":true,"boards":machines::board_rows(root, &list, default),"activeBoard":active,"hasGerbers":gerbers})
 }
 
+/// Only the rail's availability bit. Opening a system still checks its files immediately.
+/// Share an unfinished walk too. The map lock is never held while walking or waiting for another caller.
+fn rail_system(root: &str, now: std::time::Instant, look: impl FnOnce() -> bool) -> bool {
+    use std::sync::{LazyLock, OnceLock};
+    type Answer = Arc<OnceLock<(std::time::Instant, bool)>>;
+    static ROOTS: LazyLock<Mutex<HashMap<String, (std::time::Instant, Answer)>>> = LazyLock::new(Default::default);
+    let answer = {
+        let mut roots = ROOTS.lock().unwrap_or_else(|e| e.into_inner());
+        if roots.len() >= 256 && !roots.contains_key(root) {
+            // If all slots are in use, do this request as before rather than evicting a walk in progress.
+            let oldest = roots.iter().filter(|(_, (_, v))| Arc::strong_count(v) == 1)
+                .min_by_key(|(_, (_, v))| v.get().map(|(at, _)| *at)).map(|(k, _)| k.clone());
+            let Some(old) = oldest else { drop(roots); return look() };
+            roots.remove(&old);
+        }
+        let entry = roots.entry(root.to_string()).or_insert_with(|| (now, Answer::default()));
+        let expired = match entry.1.get() {
+            Some((at, _)) => now.saturating_duration_since(*at) >= Duration::from_secs(1),
+            // A dead mount can strand the first walk even after the path has recovered.
+            None => now.saturating_duration_since(entry.0) > Duration::from_secs(2),
+        };
+        if expired { *entry = (now, Answer::default()); }
+        entry.1.clone()
+    };
+    answer.get_or_init(|| { let present = look(); (std::time::Instant::now(), present) }).1
+}
+
 async fn viewers(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser: bool) -> Option<Result<Value, Value>> {
     let th = s(p, "thread");
     Some(async {
@@ -1311,7 +1375,10 @@ async fn viewers(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser: b
                     let ask = p["system"] == true;
                     let (src, findings, system) = crate::files::reach::blocking(move || {
                         let at = std::path::Path::new(&root);
-                        let system = ask && { let f = crate::files::kicad::system::found(at); !crate::files::kicad::system::systems(at, &f).is_empty() };
+                        let system = ask && rail_system(&root, std::time::Instant::now(), || {
+                            let f = crate::files::kicad::system::found(at);
+                            !crate::files::kicad::system::systems(at, &f).is_empty()
+                        });
                         let src = crate::present::viewer::rail_sources(&root);
                         let findings = if src.board || src.schematic { crate::files::kicad::checkrun::open_findings(&root) } else { (0, false) };
                         (src, findings, system)
@@ -1502,7 +1569,7 @@ async fn code_review(hub: &Arc<Hub>, c: &mut Conn, m: &str, th: &str, p: &Value)
         // `{review: {summary, scope, scopes, context, files:[{name, from, status, add, del, binary, acts, st?, lines:[{k, t, o, n, i?, g?, s?, c?, h?, a?, st?}]}], comments, held, open, undo}}`
         "viewer.review" => {
             let mut q = json!({"thread":th}); for k in ["scope", "context"] { if p.get(k).is_some() { q[k] = p[k].clone() } }
-            Box::pin(rpc(hub, c, "git.review", q)).await.map(result) // boxed: the request's future is large, and this one is held many futures deep
+            rpc(hub, c, "git.review", q).await.map(result)
         }
         // Stage, Unstage or Discard a hunk, some of its lines (`lines`: their `i`) or a file (`hunk` ""), or Undo the last Discard:
         // `{thread, scope, context, action: stage|unstage|discard|undo, file, hunk, lines?}` → `{text, review}` (the page as it is after). A refusal
@@ -1510,12 +1577,12 @@ async fn code_review(hub: &Arc<Hub>, c: &mut Conn, m: &str, th: &str, p: &Value)
         "viewer.hunk" => {
             let mut q = json!({"thread":th}); for k in ["scope", "context", "action", "file", "hunk", "lines"] { if p.get(k).is_some() { q[k] = p[k].clone() } }
             if !matches!(s(p, "action"), "stage" | "unstage" | "discard" | "undo") { return Err(err("action: stage, unstage, discard or undo")) }
-            Box::pin(rpc(hub, c, "git.hunk", q)).await.map(result) // boxed: the request's future is large, and this one is held many futures deep
+            rpc(hub, c, "git.hunk", q).await.map(result)
         }
         // A comment on lines of the diff and the review it is sent in (files/rv.rs `review.code`): `{thread, op: add|edit|resolve|reopen|drop|send, ...}` → `{id, sent?}`
         "review.code" => {
             let mut q = p.clone(); if let Some(o) = q.as_object_mut() { o.insert("thread".into(), json!(th)); }
-            Box::pin(rpc(hub, c, "review.code", q)).await.map(result) // boxed: the request's future is large, and this one is held many futures deep
+            rpc(hub, c, "review.code", q).await.map(result)
         }
         _ => Err(err("unknown method")),
     }
@@ -1527,7 +1594,7 @@ async fn review(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value) -> Option<Resu
         match m {
             "viewer.diff" => {
                 let mut q = json!({"thread":th}); for k in ["from", "to"] { if p.get(k).is_some() { q[k] = p[k].clone() } }
-                Box::pin(rpc(hub, c, "git.diff", q)).await.map(result) // boxed, as the Diff page's requests below are
+                rpc(hub, c, "git.diff", q).await.map(result)
             }
             // the Diff page (feature "codereview"): in a function of its own, and boxed, so the older requests here carry none of its frame
             "viewer.review" | "viewer.hunk" | "review.code" => Box::pin(code_review(hub, c, m, th, p)).await,
@@ -1545,17 +1612,17 @@ async fn review(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value) -> Option<Resu
             "review.page" => {
                 let (page, mut q) = (s(p, "page"), json!({"thread":th}));
                 match page {
-                    "bom" => { for k in ["a", "b"] { if !s(p, k).is_empty() { q[k] = p[k].clone() } } Box::pin(rpc(hub, c, "review.bom", q)).await.map(result) }
-                    "checks" => { if !s(p, "commit").is_empty() { q["commit"] = p["commit"].clone() } q["trigger"] = json!("manual"); Box::pin(rpc(hub, c, "review.checks", q)).await.map(result) }
+                    "bom" => { for k in ["a", "b"] { if !s(p, k).is_empty() { q[k] = p[k].clone() } } rpc(hub, c, "review.bom", q).await.map(result) }
+                    "checks" => { if !s(p, "commit").is_empty() { q["commit"] = p["commit"].clone() } q["trigger"] = json!("manual"); rpc(hub, c, "review.checks", q).await.map(result) }
                     // the newest release already made: its drawing package and files (a read; nothing is released from here)
-                    "release" => Box::pin(rpc(hub, c, "review.released", q)).await.map(result),
+                    "release" => rpc(hub, c, "review.released", q).await.map(result),
                     _ => Err(err("page: bom or checks")),
                 }
             }
-            "review.tick" => Box::pin(rpc(hub, c, "review.tick", json!({"thread":th,"index":p["index"]}))).await.map(result),
+            "review.tick" => rpc(hub, c, "review.tick", json!({"thread":th,"index":p["index"]})).await.map(result),
             "review.comment" => {
                 let mut q = p.clone(); if let Some(o) = q.as_object_mut() { o.insert("thread".into(), json!(th)); }
-                Box::pin(rpc(hub, c, "review.comment", q)).await.map(|_| json!({}))
+                rpc(hub, c, "review.comment", q).await.map(|_| json!({}))
             }
             _ => { // review.list: this thread's review acts, all of them, from the agents' world (agents/world.rs `reviews`)
                 let cs = crate::files::thread_comments(hub, th).await;
@@ -1692,7 +1759,90 @@ fn limits_set_request(key: &str, val: &str) -> Result<(&'static str, Value, Stri
 }
 
 #[cfg(test)]
+mod rail_tests {
+    use super::rail_system;
+    use std::{sync::{Barrier, atomic::{AtomicUsize, Ordering::SeqCst}}, time::{Duration, Instant}};
+
+    #[test]
+    fn one_walk_for_a_burst_then_another_after_expiry() {
+        let now = Instant::now();
+        let walks = AtomicUsize::new(0);
+        for i in 0..12 {
+            assert!(!rail_system("rail-burst", now + Duration::from_millis(i * 90), || {
+                walks.fetch_add(1, SeqCst);
+                false
+            }));
+        }
+        assert_eq!(walks.load(SeqCst), 1);
+        assert!(rail_system("rail-burst", Instant::now() + Duration::from_secs(1), || {
+            walks.fetch_add(1, SeqCst);
+            true
+        }));
+        assert_eq!(walks.load(SeqCst), 2);
+    }
+
+    #[test]
+    fn a_stuck_walk_does_not_strand_new_callers_after_two_seconds() {
+        use std::sync::mpsc::channel;
+        let (started, waiting) = channel();
+        let (release, blocked) = channel();
+        let (reply, result) = channel();
+        let now = Instant::now();
+        let started_at = now - Duration::from_millis(2001);
+        std::thread::scope(|scope| {
+            let first = scope.spawn(move || rail_system("rail-stuck", started_at, || {
+                started.send(()).unwrap();
+                blocked.recv().unwrap();
+                false
+            }));
+            waiting.recv().unwrap();
+            scope.spawn(move || {
+                let answer = rail_system("rail-stuck", now, || true);
+                reply.send(answer).unwrap();
+            });
+            // Always release the original caller, even if the second joined it by mistake.
+            let recovered = result.recv_timeout(Duration::from_secs(5));
+            release.send(()).unwrap();
+            assert!(!first.join().unwrap());
+            assert_eq!(recovered, Ok(true));
+            assert!(rail_system("rail-stuck", now, || panic!("old walk displaced the new answer")));
+        });
+    }
+
+    #[test]
+    fn simultaneous_rail_requests_share_only_their_own_root() {
+        let start = Barrier::new(12);
+        let walks = AtomicUsize::new(0);
+        let now = Instant::now();
+        std::thread::scope(|scope| {
+            for _ in 0..12 {
+                scope.spawn(|| {
+                    start.wait();
+                    assert!(rail_system("rail-same", now, || {
+                        walks.fetch_add(1, SeqCst);
+                        assert!(!rail_system("rail-other", now, || false));
+                        true
+                    }));
+                });
+            }
+        });
+        assert_eq!(walks.load(SeqCst), 1);
+    }
+}
+
+#[cfg(test)]
 mod pick_tests {
+    #[test] fn onboarding_star_and_continue_require_trusted_desktop_web() {
+        for action in ["ob-star", "ob-next"] {
+            let p = json!({"web":true, "action":action});
+            assert!(onboarding_account_pick("onboard.act", &p, false));
+            assert!(!onboarding_account_pick("onboard.act", &p, true));
+            assert!(!onboarding_account_pick("onboard.view", &p, false));
+            assert!(!onboarding_account_pick("onboard.act", &json!({"action":action}), false));
+        }
+        assert!(!onboarding_account_pick("onboard.act", &json!({"web":true,"action":"ob-back"}), false));
+    }
+
     #[test] fn only_an_account_method_is_a_google_accounts() {
         let act = |a: &str| serde_json::json!({"profile":"google:1","provider":"google","action":a});
         for a in ["remove", "add", "check", ""] { assert!(!super::googles("accounts.usage", &act(a)) && !super::googles("accounts.page", &act(a)), "{a}: a page a browser may read does nothing to an account"); }

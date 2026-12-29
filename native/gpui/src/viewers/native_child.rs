@@ -165,6 +165,34 @@ pub fn reserved_chord_index(idx: usize) -> Option<&'static str> {
 /// not a child, with a real caption (both WS_CAPTION bits: WS_BORDER|WS_DLGFRAME), and never a popup menu (#32768) or a tooltip.
 /// A popup menu is WS_POPUP|WS_BORDER (one caption bit): taking it for a dialog re-owned and re-centred KiCad's right-click menu,
 /// which moved it off the cursor or closed it at once.
+/// Style bits stripped when adopting a standalone top-level Win32 window (e.g. SolidCraft) into an embedded child container,
+/// including `WS_MAXIMIZE` and `WS_MINIMIZE` so a zoomed/minimized child cannot overflow or disappear inside the pane.
+pub const WIN_ADOPT_STRIP_STYLE: u32 =
+    0x00C0_0000 // WS_CAPTION
+    | 0x0004_0000 // WS_THICKFRAME
+    | 0x0002_0000 // WS_MINIMIZEBOX
+    | 0x0001_0000 // WS_MAXIMIZEBOX
+    | 0x0008_0000 // WS_SYSMENU
+    | 0x8000_0000 // WS_POPUP
+    | 0x0080_0000 // WS_BORDER
+    | 0x0100_0000 // WS_MAXIMIZE
+    | 0x2000_0000; // WS_MINIMIZE
+pub const WIN_CHILD_STYLE: u32 = 0x4000_0000; // WS_CHILD
+pub const WIN_CLIPSIBLINGS_STYLE: u32 = 0x0400_0000; // WS_CLIPSIBLINGS
+pub const WIN_MAXIMIZE_STYLE: u32 = 0x0100_0000; // WS_MAXIMIZE
+pub const WIN_MINIMIZE_STYLE: u32 = 0x2000_0000; // WS_MINIMIZE
+
+/// Compute the target Win32 `GWL_STYLE` for an adopted embedded child HWND.
+pub fn adopted_child_style(style: u32) -> u32 {
+    (style & !WIN_ADOPT_STRIP_STYLE) | WIN_CHILD_STYLE | WIN_CLIPSIBLINGS_STYLE
+}
+
+/// Whether an embedded Win32 child HWND needs to be restored/repositioned to fill `(0, 0, target_w, target_h)`.
+pub fn child_needs_resync(rect: R, target_w: i32, target_h: i32, style: u32) -> bool {
+    (style & (WIN_MAXIMIZE_STYLE | WIN_MINIMIZE_STYLE)) != 0
+        || (rect.x, rect.y, rect.w, rect.h) != (0, 0, target_w, target_h)
+}
+
 pub fn floating_dialog(style: u32, class: &str) -> bool {
     const WS_CHILD: u32 = 0x4000_0000;
     const WS_CAPTION: u32 = 0x00C0_0000;
@@ -1406,8 +1434,18 @@ pub mod placeq {
         /// the worker is to end once its queue is empty: its pane's container went away, or it was idle for a while (a new placement clears it)
         pub stop: bool }
     impl Q {
-        /// Queue a placement: a newer one for the same window replaces the older, which is never run.
-        pub fn push(&mut self, mut j: Job) { self.stop = false; self.seq += 1; j.seq = self.seq; if self.jobs.insert(j.hwnd, j.clone()).is_none() { self.order.push_back(j.hwnd) } }
+        /// Queue a placement: a newer one for the same window replaces the older, preserving `SWP_FRAMECHANGED` if queued.
+        pub fn push(&mut self, mut j: Job) {
+            const SWP_FRAMECHANGED: u32 = 0x0020;
+            self.stop = false; self.seq += 1; j.seq = self.seq;
+            if let Some(prev) = self.jobs.insert(j.hwnd, j.clone()) {
+                if (prev.flags & SWP_FRAMECHANGED) != 0 {
+                    if let Some(cur) = self.jobs.get_mut(&j.hwnd) { cur.flags |= SWP_FRAMECHANGED; }
+                }
+            } else {
+                self.order.push_back(j.hwnd);
+            }
+        }
         /// The window was hidden, destroyed or left the pane: what is queued for it is dropped (a placement asked before a hide loses).
         pub fn cancel(&mut self, hwnd: u64) { if self.jobs.remove(&hwnd).is_some() { self.order.retain(|&h| h != hwnd) } }
         /// Every queued placement inside `parent` (a container going away), dropped.
@@ -1779,7 +1817,16 @@ mod imp {
                     if std::env::var_os("BACKPLANE_KICAD_DEBUG").is_some() { eprintln!("GPUI_LOG {}", serde_json::json!({"kicad_place_dropped": {"window": j.hwnd, "alive": ok, "pid": pid, "want_pid": j.pid, "inside": inside}})); }
                     return
                 }
-                unsafe { super::SetWindowPos(h, super::hwnd(j.after), j.x, j.y, j.w, j.h, j.flags); }
+                unsafe {
+                    if j.parent != 0 && (j.flags & windows_sys::Win32::UI::WindowsAndMessaging::SWP_FRAMECHANGED) != 0 {
+                        let st = super::GetWindowLongPtrW(h, super::GWL_STYLE) as u32;
+                        if (st & (super::super::WIN_MAXIMIZE_STYLE | super::super::WIN_MINIMIZE_STYLE)) != 0 {
+                            let cleared = st & !(super::super::WIN_MAXIMIZE_STYLE | super::super::WIN_MINIMIZE_STYLE);
+                            super::SetWindowLongPtrW(h, super::GWL_STYLE, cleared as isize);
+                        }
+                    }
+                    super::SetWindowPos(h, super::hwnd(j.after), j.x, j.y, j.w, j.h, j.flags);
+                }
             }
         }
         /// Queue `SetWindowPos(hwnd, after, x, y, w, h, flags)` for a KiCad window (`parent`: the container it must still be in, 0 none).
@@ -2183,10 +2230,8 @@ mod imp {
     /// `frames(container)` and `place_shaped` manage it cleanly inside Backplane's pane.
     pub fn adopt_window(pid: u32, container: u64, toplevel: u64) -> Vec<u64> {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            GWL_EXSTYLE, SW_SHOWNA, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER,
-            WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_APPWINDOW, WS_EX_CLIENTEDGE,
-            WS_EX_TOOLWINDOW, WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
-            WS_THICKFRAME,
+            GWL_EXSTYLE, SW_SHOWNA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER, WS_CHILD,
+            WS_EX_APPWINDOW, WS_EX_CLIENTEDGE, WS_EX_TOOLWINDOW, WS_EX_WINDOWEDGE,
         };
         if pid == 0 || container == 0 { return vec![] }
         let c = hwnd(container);
@@ -2235,8 +2280,7 @@ mod imp {
         for w in ctx.found {
             unsafe {
                 let st = GetWindowLongPtrW(w, GWL_STYLE) as u32;
-                let strip = WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU | WS_POPUP | WS_BORDER;
-                let new_st = (st & !strip) | WS_CHILD | WS_CLIPSIBLINGS;
+                let new_st = super::adopted_child_style(st);
                 SetWindowLongPtrW(w, GWL_STYLE, new_st as isize);
                 let ex = GetWindowLongPtrW(w, GWL_EXSTYLE) as u32;
                 let new_ex = ex & !(WS_EX_APPWINDOW | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE);
@@ -2247,14 +2291,18 @@ mod imp {
                     SetWindowLongPtrW(w, GWL_EXSTYLE, ex as isize);
                     continue;
                 }
-                SetWindowPos(
-                    w,
-                    null_mut(),
+                // Route through `placer::set_pos` without `SWP_ASYNCWINDOWPOS` so the dedicated background placer thread
+                // applies `(0, 0, cw, ch)` + `SWP_FRAMECHANGED` synchronously on the child without blocking GPUI's UI thread
+                // or letting cross-process async placement be dropped/overridden by pre-reparent desktop coordinates.
+                placer::set_pos(
+                    id_of(w),
+                    0,
                     0,
                     0,
                     cw,
                     ch,
-                    SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+                    SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOACTIVATE,
+                    container,
                 );
                 ShowWindowAsync(w, SW_SHOWNA);
                 took.push(id_of(w));
@@ -2478,8 +2526,18 @@ mod imp {
             }
             if IsWindowVisible(s) != 0 {
                 if let Some((sr, _)) = geometry(show) {
-                    if (sr.x, sr.y, sr.w, sr.h) != (0, 0, w, h) {
-                        placer::set_pos(show, 0, 0, 0, w, h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS, container);
+                    let st = GetWindowLongPtrW(s, GWL_STYLE) as u32;
+                    if super::child_needs_resync(sr, w, h, st) {
+                        placer::set_pos(
+                            show,
+                            0,
+                            0,
+                            0,
+                            w,
+                            h,
+                            windows_sys::Win32::UI::WindowsAndMessaging::SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOACTIVATE,
+                            container,
+                        );
                     }
                 }
             }
@@ -3501,5 +3559,23 @@ mod tests {
         assert_eq!(q, vec![(100, Ev::Escape)]);
         assert_eq!(take_events_for(&mut q, 10, 100), vec![Ev::Escape]);
         assert!(q.is_empty());
+    }
+
+    #[test]
+    fn adopted_child_style_and_resync_handle_maximize_minimize_and_offscreen_origin() {
+        // Standalone maximized top-level window (WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_MAXIMIZE)
+        let maximized_top = 0x11CF_0000;
+        let child = adopted_child_style(maximized_top);
+        assert_ne!(child & WIN_CHILD_STYLE, 0, "must set WS_CHILD");
+        assert_ne!(child & WIN_CLIPSIBLINGS_STYLE, 0, "must set WS_CLIPSIBLINGS");
+        assert_eq!(child & WIN_ADOPT_STRIP_STYLE, 0, "must strip chrome, WS_MAXIMIZE, and WS_MINIMIZE");
+        assert_ne!(child & 0x1000_0000, 0, "preserves WS_VISIBLE");
+
+        let exact = R { x: 0, y: 0, w: 1200, h: 900 };
+        assert!(!child_needs_resync(exact, 1200, 900, child));
+        assert!(child_needs_resync(R { x: 0, y: 0, w: 800, h: 600 }, 1200, 900, child), "stuck at 800x600 init rect");
+        assert!(child_needs_resync(R { x: 1600, y: 286, w: 960, h: 600 }, 1301, 1267, child), "offscreen pre-reparent desktop offset");
+        assert!(child_needs_resync(exact, 1200, 900, child | WIN_MAXIMIZE_STYLE), "inner maximize must trigger resync");
+        assert!(child_needs_resync(exact, 1200, 900, child | WIN_MINIMIZE_STYLE), "minimized child must trigger resync");
     }
 }

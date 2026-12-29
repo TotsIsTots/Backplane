@@ -3,6 +3,7 @@
 // for B-rep `.step`/`.stp` tessellation, plus `bp-wasm-core.wasm` for `.sc` containers and `.glb`,
 // plus a built-in zero-dependency `.stl` parser — rendering directly into Backplane's WebGL2 `Solid3DViewer`.
 
+import { stageStepXml } from "./step-xml.js";
 import { crc32, type OpfsWorkspace } from "./opfs";
 import { base64ToBytes, type BpWasmCore, type RawTriangleMesh, type WasmSolidCraftDoc } from "./wasm-core";
 
@@ -14,7 +15,7 @@ export interface OcctStatus {
 
 export interface LoadedCadModel {
   path: string;
-  kind: "sc" | "step" | "stl" | "glb";
+  kind: "osd" | "sc" | "step" | "stl" | "glb";
   mesh: RawTriangleMesh | null;
   scDoc?: WasmSolidCraftDoc;
   tessellateMs: number;
@@ -122,7 +123,7 @@ async function cleanupSolidCraftBridgeFile(name: string): Promise<void> {
 }
 
 /**
- * Tessellate any real `.sc` file (JSON v15 or ZIP container) using official pinned SolidCraft Web WASM v0.67.0.
+ * Tessellate any real `.sc` file (JSON v15 or ZIP container) using official pinned SolidCraft Web WASM v0.77.0.
  * Stages the input file into BOTH OPFS root and `localStorage` BEFORE booting a clean engine iframe so
  * SolidCraft's startup `files::start` VFS scan always discovers the file deterministically on every open.
  */
@@ -130,11 +131,13 @@ export async function tessellateScWithSolidCraftWeb(
   bytes: Uint8Array,
   path: string,
   onProgress?: (msg: string) => void,
-  baseUrl = "/wasm/solidcraft-web"
+  baseUrl = "/wasm/solidcraft-web",
+  workspace?: OpfsWorkspace,
+  onWarning?: (message: string) => void
 ): Promise<RawTriangleMesh> {
   const t0 = performance.now();
-  scWebStatus = { state: "loading", message: "Checking SolidCraft Web WASM v0.67.0…" };
-  onProgress?.("Checking SolidCraft Web WASM v0.67.0…");
+  scWebStatus = { state: "loading", message: "Checking SolidCraft Web WASM v0.77.0…" };
+  onProgress?.("Checking SolidCraft Web WASM v0.77.0…");
 
   const probe = await fetch(`${baseUrl}/index.html`, { method: "HEAD" });
   if (!probe.ok) {
@@ -150,7 +153,19 @@ export async function tessellateScWithSolidCraftWeb(
 
   // Stage file BEFORE creating the iframe so SolidCraft's startup VFS import sees it immediately.
   onProgress?.(`Staging ${baseName} into OPFS…`);
-  await stageSolidCraftBridgeFile(inName, bytes);
+  const parts: string[] = [];
+  try {
+    if (workspace && /\.stpx$/i.test(path)) {
+      bytes = await stageStepXml(bytes, path, `bp-in-${nonce}-`, async (temp, file) => {
+        await stageSolidCraftBridgeFile(temp, await workspace.readFile(file));
+        parts.push(temp);
+      }, onWarning);
+    }
+    await stageSolidCraftBridgeFile(inName, bytes);
+  } catch (err) {
+    await Promise.all(parts.map(cleanupSolidCraftBridgeFile));
+    throw err;
+  }
 
   const iframe = document.createElement("iframe");
   iframe.style.cssText = "position:fixed;left:-9999px;top:-9999px;width:640px;height:480px;border:0;opacity:0;pointer-events:none;";
@@ -159,7 +174,7 @@ export async function tessellateScWithSolidCraftWeb(
   document.body.appendChild(iframe);
 
   try {
-    onProgress?.(`Booting SolidCraft Web WASM v0.67.0 for ${baseName}…`);
+    onProgress?.(`Booting SolidCraft Web WASM v0.77.0 for ${baseName}…`);
     let api: any = null;
     const apiDeadline = performance.now() + 45_000;
     while (performance.now() < apiDeadline) {
@@ -215,7 +230,7 @@ export async function tessellateScWithSolidCraftWeb(
 
     scWebStatus = {
       state: "ready",
-      message: "SolidCraft Web WASM v0.67.0 ready",
+      message: "SolidCraft Web WASM v0.77.0 ready",
       loadMs: Math.round(performance.now() - t0),
     };
     return parseStlMesh(stlBytes);
@@ -225,6 +240,7 @@ export async function tessellateScWithSolidCraftWeb(
   } finally {
     iframe.src = "about:blank";
     iframe.remove();
+    await Promise.all(parts.map(cleanupSolidCraftBridgeFile));
     await cleanupSolidCraftBridgeFile(inName);
     await cleanupSolidCraftBridgeFile(outName);
   }
@@ -535,6 +551,22 @@ export async function loadCadFromOpfs(
     return { path, kind: "stl", mesh, tessellateMs: Math.round(performance.now() - t0), engine: "stl-native" };
   }
 
+  // Sibling parts can change independently of the assembly, so the XML alone is no cache key.
+  if (lower.endsWith(".stpx")) {
+    let note: string | undefined;
+    const mesh = await tessellateScWithSolidCraftWeb(bytes, path, onProgress, undefined, workspace, message => { note = message; });
+    return { path, kind: "step", mesh, note, tessellateMs: Math.round(performance.now() - t0), engine: "solidcraft-wasm" };
+  }
+
+  if (/\.(?:osd|ste?pz|ste?p\.gz)$/.test(lower)) {
+    const kind = lower.endsWith(".osd") ? "osd" : "step";
+    const cached = meshCache.get(cacheKey);
+    if (cached) return { path, kind, mesh: cached.mesh, tessellateMs: 0, engine: cached.engine, cached: true };
+    const mesh = await tessellateScWithSolidCraftWeb(bytes, path, onProgress);
+    meshCache.set(cacheKey, { mesh, engine: "solidcraft-wasm" });
+    return { path, kind, mesh, tessellateMs: Math.round(performance.now() - t0), engine: "solidcraft-wasm" };
+  }
+
   if (lower.endsWith(".step") || lower.endsWith(".stp")) {
     const cached = meshCache.get(cacheKey);
     if (cached) return { path, kind: "step", mesh: cached.mesh, tessellateMs: 0, engine: cached.engine, cached: true };
@@ -613,7 +645,7 @@ export async function loadCadFromOpfs(
     }
   }
 
-  // 2. Real SolidCraft Web WASM v0.67.0 kernel (handles any real `.sc`: JSON v15 `pi-case.sc` & ZIP `key_switch.sc`)
+  // 2. Real SolidCraft Web WASM v0.77.0 kernel (handles any real `.sc`: JSON v15 `pi-case.sc` & ZIP `key_switch.sc`)
   let scError = "";
   if (typeof window !== "undefined") {
     try {

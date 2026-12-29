@@ -3,7 +3,7 @@
 // Panel-C header: `page · file`, Layers, Fit, Follow agent, Close. No KiCad toggle, no Split pane, no compare kinds.
 // Shared empty/loading/error states honor the hub's `retryable` flag and send `force: true` on Retry.
 
-import { folderSilent, onLocaleChange, t, trs } from "../i18n";
+import { folderSilent, onLocaleChange, refusedLine, t, trs } from "../i18n";
 import type { ViewerHostApi } from "../app";
 import type { RailEntry } from "../rail";
 import { decodeCbor, decodePlot2DFrame, isPlotFrame, type BloodFfiScenePayload, type CborValue, type Plot2DFrame, type PlotChunk } from "./cbor";
@@ -29,7 +29,7 @@ function studioBoard(selected?: string, project?: string): string {
 }
 
 import { canPopOut } from "../viewer-popout-model";
-import { isSolidCraftCad, SolidCraftWebEmbed, type SolidCraftWebStatus } from "./solidcraft-web";
+import { isImportOnlyStep, isSolidCraftCad, SolidCraftWebEmbed, type SolidCraftWebStatus } from "./solidcraft-web";
 import { newMechPickerState, renderMechPicker, renderMechStrip, type MechCatalog } from "./mech-picker";
 import {
   HistoryStripState,
@@ -888,8 +888,8 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
   });
   themeObs.observe(document.documentElement, { attributes: true, attributeFilter: ["class"] });
 
-  // bigKey: a 3D model the hub refused for its size; the card offers "Load it anyway" (kicad.big reads it past the limit)
-  function setOverlay(mode: "none" | "loading" | "empty" | "error", text = "", retryable = false, bigKey = "", retry?: () => void): void {
+  // big: a 3D model the hub refused for its size; a browser may not ask for it all the same (webpolicy.rs), so the card says where it can be opened
+  function setOverlay(mode: "none" | "loading" | "empty" | "error", text = "", retryable = false, big = false, retry?: () => void): void {
     if (mode === "none") {
       overlayEl.hidden = true;
       overlayEl.replaceChildren();
@@ -911,19 +911,12 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
       retryBtn.addEventListener("click", retry ?? (() => void startWatch(true)));
       card.append(retryBtn);
     }
-    if (bigKey) {
+    if (big) {
       const next = document.createElement("div");
       next.className = "bp-v-state-msg";
-      next.textContent = t("gpui.c.solid.big.next", "Loading it may take a while and a lot of memory.");
-      const bigBtn = document.createElement("button");
-      bigBtn.type = "button";
-      bigBtn.className = "bp-v-btn is-primary";
-      bigBtn.textContent = t("gpui.c.solid.load.big", "Load it anyway");
-      bigBtn.addEventListener("click", () => {
-        setOverlay("loading", t("gpui.c.solid.loading.big", "Loading it anyway…"));
-        void api.hub.rpc("kicad.big", { key: bigKey }).catch(() => setOverlay("error", text, false, bigKey));
-      });
-      card.append(next, bigBtn);
+      next.setAttribute("data-testid", "viewer-too-big");
+      next.textContent = refusedLine();
+      card.append(next);
     }
     overlayEl.replaceChildren(card);
   }
@@ -1115,7 +1108,7 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
     // a design that does not open has no editor and no view to fit: only the picker and the way on
     const mechBroken = page === "mech" && mechCat?.role === "broken" && mechCat.rel === selectedMech;
     if (page === "mech" && selectedMech && isSolidCraftCad(selectedMech) && scWebStatus?.installed && !mechBroken) {
-      if (scWebEmbed !== null) {
+      if (scWebEmbed !== null && !isImportOnlyStep(selectedMech)) {
         const saveBtn = document.createElement("button");
         saveBtn.type = "button";
         saveBtn.className = "bp-v-btn is-primary";
@@ -1836,7 +1829,7 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
           scInstallBarEl.hidden = true;
           setOverlay("loading", t("solidcraft.web.loading", "Loading SolidCraft Web…"));
           scReady = false;
-          scWebEmbed = new SolidCraftWebEmbed(stage, threadId, selectedMech, light, Boolean(scWebStatus.copy), {
+          scWebEmbed = new SolidCraftWebEmbed(stage, threadId, selectedMech, light, Boolean(scWebStatus.copy) || isImportOnlyStep(selectedMech), {
             onStage: (scStage, detail, done, total) => {
               if (gen !== watchGen || scReady) return;
               const name = detail || basename(selectedMech);
@@ -1868,11 +1861,11 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
               }
               setOverlay("loading", text);
             },
-            onReady: () => {
+            onReady: (_, warning) => {
               if (gen !== watchGen) return;
               scReady = true;
               setOverlay("none");
-              setBanner("", false);
+              setBanner(warning, Boolean(warning));
               renderHeader();
             },
             onSaving: () => {
@@ -2029,7 +2022,7 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
         return;
       }
     }
-    if (big) { setOverlay("error", none, false, key); return; }
+    if (big) { setOverlay("error", none, false, true); return; }
     setOverlay(retryable ? "error" : "empty", none || "Nothing to display", retryable);
   }
 
@@ -2037,7 +2030,7 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
     if (!activeKeys.has(key)) return;
     heldChunks.delete(key);
     setOverlay("error", t("gpui.c.plot.badref", "Invalid geometry reference. Retry to reload this view."),
-      true, "", () => recoverPlot(key, true));
+      true, false, () => recoverPlot(key, true));
     if (!manual && recovering.has(key)) return;
     recovering.add(key);
     const gen = watchGen;

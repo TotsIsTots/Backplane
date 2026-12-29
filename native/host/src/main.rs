@@ -135,6 +135,14 @@ fn tune_allocator() {}
 /// The signals first, then the runtime: every thread takes the mask of the thread that makes it, and `#[tokio::main]` made tokio's workers
 /// before main's first line, so a SIGCHLD the launcher had blocked (macOS's GCD thread in the desktop app, #1456) stayed blocked in all of them.
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--check-release-telemetry") {
+        use settings::telemetry_send::{cfg, package_config_ok};
+        if !cfg().is_some_and(|c| package_config_ok(c, build_version::VERSION)) {
+            std::process::exit(1);
+        }
+        println!("{}", env!("BP_TELEMETRY_MARKER"));
+        return;
+    }
     tune_allocator();
     let inherited = plat::hub::reset_inherited_signals();
     // before the runtime: what it restricts itself to must hold for every thread it makes
@@ -257,6 +265,8 @@ async fn run(a: Args) -> Result<()> {
     plat::set_hub_home(&a.home);
     guard::begin(&a.home);
     eprintln!("backplane-hub: {}", handoff_line(handoff_wanted()));
+    #[cfg(all(target_os = "linux", target_env = "gnu", target_arch = "x86_64", not(feature = "memory-bench")))]
+    { alloc::begin(); eprintln!("backplane-hub: heap {}", alloc::name()); }
     if guard::safe() { eprintln!("backplane-hub: SAFE MODE: agents, routines, bots and the policies do nothing by themselves"); }
     let _lock = take_lock(&a.home, a.port)?;
     copy::mark(&a.home);
@@ -773,6 +783,9 @@ mod wire_private_tests {
     }
 }
 
+// the memory benches count through a global allocator of their own
+#[cfg(all(target_os = "linux", target_env = "gnu", target_arch = "x86_64", not(feature = "memory-bench")))]
+mod alloc;
 #[cfg(all(feature = "memory-bench", target_os = "linux"))]
 #[path = "../../memory_meter.rs"]
 mod memory_meter;

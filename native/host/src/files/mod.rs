@@ -361,6 +361,7 @@ pub async fn note(hub: &Arc<Hub>, thread: &str, tone: &str, summary: &str) {
 }
 
 #[cfg(test)] mod git_once_tests;
+#[cfg(test)] mod git_warn_tests;
 /// PR #960 on the real handlers (8aa5a45900): every folder route, asked about a thread or project home that does not resolve, answers the one refusal and
 /// schedules nothing; the same routes still work for a thread that does. The handlers are the registered ones, the hub is a real `Hub` on a temp home.
 #[cfg(test)]
@@ -376,14 +377,15 @@ mod boundary_tests {
             (m, hub.rpc_for(m).unwrap().call(&hub, &who, &json!(7), m, &json!({"thread":"ok","path":if m == "files.video" { "a.mp4" } else { "" },"ref":"HEAD","action":"commit","message":"x"})).await.remove(0)) } };
         const ALL: [&str; 23] = ["review.bom", "review.checks", "review.tick", "review.released", "files.op", "files.read", "files.tree", "files.video", "files.reveal", "boards.list", "mech.list", "file.open", "git.status", "git.diff", "git.review", "git.act", "git.revert", "git.hunk", "history.refs", "history.resolve", "files.git", "files.list", "files.dir"];
         for m in ALL { let r = ask(m).await.1; assert_ne!(r["code"], reach::CODE, "{m}"); }
-        let _ = misc::take_recorded_opens_containing(&root);
+        let needle = proj.file_name().and_then(|n| n.to_str()).unwrap_or(&root);
+        let _ = misc::take_recorded_opens_containing(needle);
         let quiet = reach::tests::silence(&root); let words = reach::Silent(root.clone()).to_string();
         for round in 0..2 { let t = std::time::Instant::now(); let all: Vec<_> = ALL.iter().map(|m| tokio::spawn(ask(m))).collect();
             for a in all { let (m, r) = a.await.unwrap(); let text = r.to_string();
                 assert!(r["ok"] == false && r["code"] == reach::CODE && r["errorCode"] == reach::CODE && r["error"] == words.as_str() && r["result"]["text"] == words.as_str() && r["result"]["thread"] == "ok", "{m}: {text}");
                 assert!(!["not a git", "nogit", "\"files\"", "\"refs\"", "badges"].iter().any(|w| text.contains(w)), "{m}: {text}"); }
             if round == 1 { assert!(t.elapsed() < reach::tests::WAIT, "at once: {:?}", t.elapsed()) } }
-        assert!(misc::take_recorded_opens_containing(&root).is_empty(), "a silent folder never dispatches file.open / files.reveal");
+        assert!(misc::take_recorded_opens_containing(needle).is_empty(), "a silent folder never dispatches file.open / files.reveal");
         let phone = crate::data::ext::design_of(&hub, "ok").await.unwrap_err(); assert_eq!((phone["message"].as_str(), phone["errorCode"].as_str()), (Some(words.as_str()), Some(reach::CODE)), "the phone's and the web's line");
         drop(quiet); while reach::ask(&root).await.is_err() { tokio::time::sleep(std::time::Duration::from_millis(5)).await }
         assert_eq!(ask("git.status").await.1["ok"], true, "and again once it is back");
@@ -391,15 +393,17 @@ mod boundary_tests {
     #[tokio::test] async fn reveal_and_open_record_dispatches_without_spawning_os_openers() {
         let (hub, proj) = world().await;
         let root = proj.to_string_lossy().into_owned();
+        // Match on the unique temp folder leaf name so Windows 8.3 short paths (RUNNER~1) and canonicalized long paths (runneradmin) both match.
+        let needle = proj.file_name().and_then(|n| n.to_str()).unwrap_or(&root);
         let who = Caller { gen: "g".into(), client: 1 };
         let call = |m: &'static str, p: Value| {
             let (hub, who) = (hub.clone(), Caller { gen: who.gen.clone(), client: 1 });
             async move { hub.rpc_for(m).unwrap().call(&hub, &who, &json!(7), m, &p).await.remove(0) }
         };
-        let _ = misc::take_recorded_opens_containing(&root);
+        let _ = misc::take_recorded_opens_containing(needle);
         let r_reveal = call("files.reveal", json!({"thread":"ok","path":"a.txt","how":"reveal"})).await;
         let r_open = call("file.open", json!({"thread":"ok","path":"a.txt:12:3","how":"open"})).await;
-        let recorded = misc::take_recorded_opens_containing(&root);
+        let recorded = misc::take_recorded_opens_containing(needle);
         #[cfg(all(unix, not(target_os = "macos")))]
         let expect_dispatch = !std::env::var("DISPLAY").unwrap_or_default().is_empty()
             || !std::env::var("WAYLAND_DISPLAY").unwrap_or_default().is_empty();
@@ -419,7 +423,7 @@ mod boundary_tests {
         // Missing file always fails validation without recording an open.
         let r_missing = call("file.open", json!({"thread":"ok","path":"missing.txt","how":"open"})).await;
         assert_eq!(r_missing["ok"], false, "{r_missing}");
-        assert!(misc::take_recorded_opens_containing(&root).is_empty());
+        assert!(misc::take_recorded_opens_containing(needle).is_empty());
         // Cross-crate proc guard is active inside backplane-hub's test binary too.
         for p in ["xdg-open", "dbus-send", "open", "explorer.exe", "tailscale"] {
             assert!(crate::proc::std_cmd(crate::proc::Kind::Local, p).arg("--version").output().is_err(), "std_cmd ran real {p}");
@@ -651,7 +655,7 @@ async fn files_git_now(hub: &Arc<Hub>, id: &Value, p: &Value) -> Value {
         match git::run_stdout_bytes(&cwd, &["show", &format!("HEAD:./{rel}")]).await { Ok(b) if !explore::is_binary(&b) && b.len() <= explore::MAX_EDIT => json!(String::from_utf8_lossy(&b)), _ => Value::Null }
     } else { Value::Null };
     let b = git::run_ro(&cwd, &["rev-parse", "--abbrev-ref", "HEAD"]).await;
-    json!({"t":"reply","id":id,"ok":true,"result":{"badges":explore::badges(&r.out),"repo":true,"branch":b.out.trim(),"head":head,"path":rel,"root":cwd,"thread":thread,"scope":scope}})
+    json!({"t":"reply","id":id,"ok":true,"result":{"badges":explore::badges(&r.out),"repo":true,"branch":b.answer(),"head":head,"path":rel,"root":cwd,"thread":thread,"scope":scope}})
 }
 
 /// `files.tree {thread, path}` -> `{path, rows}`: a folder's rows exactly as the Files listing has them (present/viewer.rs `rows_of`: kind,

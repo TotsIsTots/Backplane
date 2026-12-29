@@ -640,6 +640,118 @@ impl RpcHandler for Refuses {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn crew_recovers_turns_missed_offline_without_opening_chats() {
+    let (hub, port) = up_with("crew-reconnect", r#"{"$":"ThreadCreated","id":"ta","project":"","title":"A","env":"local","branch":"","worktree":"","provider":"claude","model":"","at":1700000040}
+{"$":"ThreadCreated","id":"tb","project":"","title":"B","env":"local","branch":"","worktree":"","provider":"claude","model":"","at":1700000041}
+{"$":"BotSet","id":"a","name":"A","thread":"ta","persona":"Reviewer","at":1700000042}
+{"$":"BotSet","id":"b","name":"B","thread":"tb","persona":"Reviewer","at":1700000043}
+"#).await;
+    let _bots = crate::bots::start_recording(hub.hub.clone()).await;
+    let pol = crate::statehost::start_unshared(hub.hub.clone());
+    for _ in 0..500 { if pol.booted() { break } tokio::time::sleep(Duration::from_millis(10)).await }
+    assert!(pol.booted());
+    async fn directory(ws: &mut Ws) {
+        let directory = ask(ws, 2, "bots.list", json!({})).await;
+        assert_eq!(directory["ok"], true, "{directory}");
+    }
+    async fn crew(ws: &mut Ws, sub: &Value) -> HashMap<String, Value> {
+        let mut rows = HashMap::new();
+        while rows.len() < 2 {
+            let frame = next(ws).await;
+            if frame["k"] != "thread" { continue }
+            assert_eq!(&frame["sub"], sub);
+            assert!(frame.get("seq").is_none());
+            let row = &frame["thread"];
+            assert!(rows.insert(s(row, "id").to_owned(), row.clone()).is_none());
+        }
+        rows
+    }
+    for id in ["ta", "tb"] {
+        hub.commit(&json!({"$":"TurnChanged","thread":id,"state":"running","at":1700000044})).await.unwrap();
+    }
+    let mut ws = open(port, "&enc=json").await;
+    next(&mut ws).await;
+    let shell = ask(&mut ws, 1, "shell.sync", json!({"open":[]})).await;
+    directory(&mut ws).await;
+    let rows = crew(&mut ws, &shell["result"]["sub"]).await;
+    assert_eq!(rows["ta"]["state"], "working");
+    assert_eq!(rows["tb"]["state"], "working");
+    drop(ws);
+
+    hub.commit(&json!({"$":"MessagePosted","thread":"ta","msg":"ma1","role":"assistant","text":"Done checking.","at":1700000045})).await.unwrap();
+    hub.commit(&json!({"$":"TurnChanged","thread":"ta","state":"completed","at":1700000045})).await.unwrap();
+    for _ in 0..200 {
+        if crate::statehost::with_state_of(&hub.hub, |st| st.pebble.is_autosettle_unread("ta")).unwrap_or(false) { break }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(crate::statehost::with_state_of(&hub.hub, |st| st.pebble.is_autosettle_unread("ta")).unwrap_or(false), "unread assistant reply before reconnect");
+    let mut ws = open(port, "&enc=json").await;
+    next(&mut ws).await;
+    let shell = ask(&mut ws, 1, "shell.sync", json!({"open":[],"have":shell["result"]["h"]})).await;
+    directory(&mut ws).await;
+    let rows = crew(&mut ws, &shell["result"]["sub"]).await;
+    assert_eq!(rows["ta"]["state"], "idle");
+    assert_eq!(rows["tb"]["state"], "working");
+    assert!(crate::statehost::with_state_of(&hub.hub, |st| st.pebble.is_autosettle_unread("ta")).unwrap_or(false), "crew refresh must not mark unread bot chat read");
+    assert!(hub.hub.setting("autosettle.read.ta").await.is_none());
+    drop(ws);
+
+    hub.commit(&json!({"$":"TurnChanged","thread":"tb","state":"completed","at":1700000046})).await.unwrap();
+    let mut ws = open(port, "&enc=json").await;
+    next(&mut ws).await;
+    let cold = ask(&mut ws, 1, "shell.sync", json!({"open":[]})).await;
+    let held = &cold["result"];
+    drop(ws);
+    let mut ws = open(port, "&enc=json").await;
+    next(&mut ws).await;
+    directory(&mut ws).await; // the web client asks in the other order
+    let warm = ask(&mut ws, 1, "shell.sync", json!({"open":[],"have":held["h"],"sinceSeq":held["seq"],"epoch":held["epoch"]})).await;
+    assert_eq!(warm["result"]["unchanged"], true, "{warm}");
+    let rows = crew(&mut ws, &warm["result"]["sub"]).await;
+    assert_eq!(rows["ta"]["state"], "idle");
+    assert_eq!(rows["tb"]["state"], "idle");
+    drop(ws);
+
+    // Multiple lists subscriptions + unsubscribe: only surviving lists sub receives crew rows.
+    let mut ws = open(port, "&enc=json").await;
+    next(&mut ws).await;
+    let sub1 = ask(&mut ws, 3, "subscribe", json!({"topic":"lists"})).await;
+    let sub2 = ask(&mut ws, 4, "subscribe", json!({"topic":"lists"})).await;
+    assert_eq!(sub1["ok"], true, "{sub1}");
+    assert_eq!(sub2["ok"], true, "{sub2}");
+    let unsub = ask(&mut ws, 5, "unsubscribe", json!({"sub":sub1["result"]["sub"]})).await;
+    assert_eq!(unsub["ok"], true, "{unsub}");
+    directory(&mut ws).await;
+    let rows = crew(&mut ws, &sub2["result"]["sub"]).await;
+    assert_eq!(rows["ta"]["state"], "idle");
+    assert_eq!(rows["tb"]["state"], "idle");
+    drop(ws);
+
+    // Deleted bot thread offline: reconnect delivers thread.removed so stale Working rows clear.
+    hub.commit(&json!({"$":"ThreadDeleted","id":"tb","at":1700000047})).await.unwrap();
+    let mut ws = open(port, "&enc=json").await;
+    next(&mut ws).await;
+    let shell = ask(&mut ws, 6, "shell.sync", json!({"open":[]})).await;
+    directory(&mut ws).await;
+    let mut got_ta = false;
+    let mut removed_tb = false;
+    while !(got_ta && removed_tb) {
+        let frame = next(&mut ws).await;
+        if frame["k"] == "thread" && frame["thread"]["id"] == "ta" {
+            assert_eq!(frame["sub"], shell["result"]["sub"]);
+            assert!(frame.get("seq").is_none());
+            got_ta = true;
+        } else if frame["k"] == "thread.removed" && frame["id"] == "tb" {
+            assert_eq!(frame["sub"], shell["result"]["sub"]);
+            assert!(frame.get("seq").is_none());
+            removed_tb = true;
+        }
+    }
+    assert!(crate::statehost::with_state_of(&hub.hub, |st| st.pebble.is_autosettle_unread("ta")).unwrap_or(false));
+    assert!(hub.hub.setting("autosettle.read.ta").await.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn far_pushes_bot_history_reads() {
     use crate::model::{Page, Row};
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -688,10 +800,29 @@ async fn far_pushes_bot_history_reads() {
     for _ in 0..10 { assert!(far_pushes(&h.hub, &mut subs).await.is_empty()); }
     let unchanged = reads();
     h.mirrors().fold("peer", &[json!({"$":"TurnChanged","thread":TH,"state":"running","at":4})]);
+    let (rows, deleted) = crew_rows(&h.hub, &[TH.into()]).await;
+    assert_eq!(rows.len(), 1);
+    assert!(deleted.is_empty());
+    assert_eq!(rows[0]["id"], TH);
+    assert_eq!(rows[0]["state"], "working");
+    // Far-bot race: crew_pushes must seed far_seen before emitting working so a turn
+    // finishing before the first far_beat is pushed as idle rather than silently baselined.
+    let mut list_subs = Subs::default();
+    list_subs.subs.push((9, Topic::Lists));
+    let initial = crew_pushes(&h.hub, &mut list_subs, &[TH.into()]).await;
+    assert_eq!(initial.len(), 1);
+    assert_eq!(initial[0]["k"], "thread");
+    assert_eq!(initial[0]["sub"], 9);
+    assert_eq!(initial[0]["thread"]["id"], TH);
+    assert_eq!(initial[0]["thread"]["state"], "working");
+    assert!(list_subs.far_seen.is_some());
     assert_eq!(far_pushes(&h.hub, &mut subs).await, vec![d(1, "turn", json!({"thread":TH,"state":"working"}))]);
     let turn = reads();
     // the next prompt its agent predicted comes after the turn and goes with the next message: its row, once each
     h.mirrors().fold("peer", &[json!({"$":"TurnChanged","thread":TH,"state":"completed","at":5}), json!({"$":"SettingSet","key":format!("suggest.{TH}"),"value":"run the tests","at":6})]);
+    let after_finish = far_pushes(&h.hub, &mut list_subs).await;
+    assert!(after_finish.iter().any(|p| p["k"] == "thread" && p["sub"] == 9 && p["thread"]["id"] == TH && p["thread"]["state"] == "idle"),
+        "first far_pushes after crew_pushes must emit idle transition: {after_finish:?}");
     let said = far_pushes(&h.hub, &mut subs).await;
     assert_eq!(said.iter().map(|p| s(p, "k")).collect::<Vec<_>>(), ["turn", "thread"]);
     assert_eq!(said[1]["thread"]["suggest"], "run the tests");
@@ -721,6 +852,10 @@ async fn far_pushes_bot_history_reads() {
     let counts = [unchanged, turn, noise, reads()];
     println!("historical pages (10 unchanged, turn, noise, two replies): {counts:?}");
     assert_eq!(counts, [0, 0, 0, 1]);
+    // Deleted far bot thread emits thread.removed on crew refresh (machines::holder excludes deleted threads).
+    h.mirrors().fold("peer", &[json!({"$":"ThreadDeleted","id":TH,"at":10})]);
+    let removed = crew_pushes(&h.hub, &mut list_subs, &[TH.into()]).await;
+    assert_eq!(removed, vec![d(9, "thread.removed", json!({"id":TH}))]);
 }
 
 /// A phone's message to a thread on a linked machine goes through the far router (held there while that machine is away, cutting into its turn when it arrives),
@@ -1440,6 +1575,15 @@ async fn room_images_data_post_replay_and_snapshot() {
         json!([{"data":img["data"],"mime":"image/jpeg"}]),json!(vec![img;9])] {
         assert_eq!(ask(&mut ws,4,"room.post",json!({"room":"r1","text":"","attachments":list})).await["ok"],false);
     }
+    let missing=ask(&mut ws,5,"room.posts",json!({"room":"never-seen"})).await;
+    assert_eq!(missing["ok"],false,"{missing}");
+    assert_eq!(missing["error"],"unknown room","{missing}");
+    assert!(missing.get("errorCode").is_none(),"missing/unavailable room must not report ROOM_DELETED: {missing}");
+    assert_eq!(ask(&mut ws,6,"room.delete",json!({"room":"r1"})).await["ok"],true);
+    let deleted=ask(&mut ws,7,"room.posts",json!({"room":"r1"})).await;
+    assert_eq!(deleted["ok"],false,"{deleted}");
+    assert_eq!(deleted["error"],"unknown room","{deleted}");
+    assert_eq!(deleted["errorCode"],"ROOM_DELETED","deleted room must report ROOM_DELETED: {deleted}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads=2)]
@@ -3220,4 +3364,87 @@ async fn bench_data_projects_list_and_far_pushes_live_scale() {
         old_far_merge_ms / new_far_merge_ms.max(0.0001),
         old_digest_ms / new_digest_ms.max(0.0001),
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn accounts_fast_path_handles_signin_and_enforces_browser_policy() {
+    let (h, port) = up_with("accounts-fast", "{\"$\":\"SettingSet\",\"key\":\"web.enabled\",\"value\":\"1\",\"at\":1700000040}\n").await;
+    let bin = crate::plat::tmp::dir("accounts-fast-bin");
+    let mgr = crate::settings::accounts_hub::start_cli(&h.hub, None, crate::agents::proc::Cli::standin(&bin));
+    let al = json!({"provider":"claude","state":"ok","phase":"complete","at":now_ms()/1000,"windows":[{"scope":"five_hour","used_percent":20.0}]});
+    let w = mgr.plant("claude", "Work", "w@x.com", al.clone()).await;
+    let w2 = mgr.plant("claude", "Personal", "p@x.com", al).await;
+
+    // 1. Native data/1 socket over wire::serve_with: all four accounts methods (including signin)
+    // stay well within the 2 MiB Windows tokio-rt-worker debug stack.
+    let mut ws = open(port, "&enc=json").await;
+    let _hello = next(&mut ws).await;
+    let page = ask(&mut ws, 1, "accounts.page", json!({})).await;
+    assert_eq!(page["ok"], true, "{page}");
+    assert!(page["result"]["web"].is_null(), "native socket is not tagged web: {page}");
+    let usage = ask(&mut ws, 2, "accounts.usage", json!({"frame":"7d","profile":w.0,"action":"remove"})).await;
+    assert_eq!(usage["ok"], true, "{usage}");
+    let view = ask(&mut ws, 3, "account.view", json!({"profile":w.0})).await;
+    assert_eq!(view["ok"], true, "{view}");
+    let signin = ask(&mut ws, 4, "account.act", json!({"profile":w.0,"action":"signin"})).await;
+    assert_eq!(signin["ok"], true, "{signin}");
+    drop(ws);
+
+    // 2. Paired browser socket: webpolicy still refuses denied account actions and for_browser
+    // still strips browser-disallowed controls on the fast path.
+    let (reg, _routes) = crate::net::start::open(&h.hub.cfg.home, "127.0.0.1", 0).unwrap();
+    let (req_json, poll_cookie) = reg.browser_request("person@example.com", "Test Browser").unwrap();
+    assert!(reg.browser_decide(req_json["id"].as_str().unwrap(), true));
+    let session_cookie = reg.browser_wait("person@example.com", &poll_cookie).await.unwrap().unwrap();
+    let device_id = reg.browser_verify("person@example.com", &session_cookie, None, false).unwrap();
+
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let (h2, r2, dev2) = (h.hub.clone(), reg.clone(), device_id.clone());
+    let srv = tokio::spawn(async move { socket_with_reg(h2, server_io, true, Principal::Browser { device_id: dev2 }, "bp.ts.net".into(), Some(r2), None).await });
+    let (mut bws, _) = tokio_tungstenite::client_async("ws://bp.ts.net/ws?data=1&enc=json", client_io).await.unwrap();
+    let hello: Value = serde_json::from_str(&bws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+    assert_eq!(hello["t"], "hello");
+
+    let bpage = {
+        bws.send(Message::Text(json!({"id":10,"m":"accounts.page","p":{}}).to_string().into())).await.unwrap();
+        loop {
+            let m: Value = serde_json::from_str(&bws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+            if m["t"] == "reply" && m["id"] == 10 { break m }
+        }
+    };
+    assert_eq!(bpage["ok"], true, "{bpage}");
+    assert_eq!(bpage["result"]["web"], true, "for_browser must run on fast path: {bpage}");
+    for pv in bpage["result"]["providers"].as_array().unwrap() {
+        if pv["provider"] == "claude-sync" {
+            assert_eq!(pv["add"], "", "browser must not receive claude-sync add control: {pv}");
+        }
+    }
+
+    for (i, params) in [
+        json!({"profile": w.0, "action": "remove"}),
+        json!({"profile": w.0, "action": "default"}),
+        json!({"provider": "claude-sync", "action": "add"}),
+    ].into_iter().enumerate() {
+        let id = 20 + i as u64;
+        bws.send(Message::Text(json!({"id":id,"m":"account.act","p":params}).to_string().into())).await.unwrap();
+        let rep = loop {
+            let m: Value = serde_json::from_str(&bws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+            if m["t"] == "reply" && m["id"] == id { break m }
+        };
+        assert_eq!(rep["ok"], false, "browser action {params} must be denied: {rep}");
+        assert_eq!(rep["error"], "not allowed for browser", "browser action {params}: {rep}");
+    }
+
+    let bsignin = {
+        bws.send(Message::Text(json!({"id":30,"m":"account.act","p":{"profile":w2.0,"action":"signin"}}).to_string().into())).await.unwrap();
+        loop {
+            let m: Value = serde_json::from_str(&bws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+            if m["t"] == "reply" && m["id"] == 30 { break m }
+        }
+    };
+    assert_eq!(bsignin["ok"], true, "browser signin must remain allowed: {bsignin}");
+    assert_eq!(bsignin["result"]["account"]["web"], true, "for_browser must run on account.act: {bsignin}");
+    assert_eq!(bsignin["result"]["account"]["remove"], "", "browser must not receive remove control: {bsignin}");
+    drop(bws);
+    let _ = srv.await;
 }

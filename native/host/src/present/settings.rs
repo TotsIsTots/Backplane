@@ -29,7 +29,7 @@ const AKA: &[(&str, &[&str])] = &[
     ("general", &["Appearance", "Theme", "Dark", "Light", "Font", "Font size", "Scale", "Text size", "Sidebar", "Thread list", "Tray", "System tray", "Menu bar", "Menu bar icon", "Threads", "Threads and git", "Git", "Worktrees", "Attachments", "Mouse", "Trackpad", "Zoom", "Pan", "Scroll", "Browser", "Start page", "Keyboard", "Shortcuts"]),
     ("accounts", &["AI providers", "Providers", "API keys", "API key", "Token", "Secret", "Secrets", "Credentials", "Usage", "Budget", "Limits", "Spend limit", "Cost cap", "Quota", "Usage reserve", "Ordering", "Buy it", "Order", "Prices", "Failover", "Fallback"]),
     ("enterprise", &["Cloud", "SSO", "Hubs", "Remote hub", "Sync", "Autolink", "Sign in"]),
-    ("notifications", &["Time zone", "Webhook", "Quiet hours", "Do not disturb", "DND", "Sleep", "Mute", "Alerts", "Sound"]),
+    ("notifications", &["Time zone", "Webhook", "Quiet hours", "Do not disturb", "DND", "Sleep", "Mute", "Alerts", "Sound", "Volume", "Ding"]),
     ("agents", &["Writing", "Model", "Provider", "Thinking", "Titles and commit messages", "Permissions", "Approvals", "Grants", "MCP", "MCP servers", "Skills", "Custom skills", "SKILL.md", "Rules", "Task board", "Assistant", "Bots", "Executive Focus", "Chief of Staff", "Morning Brief", "End-of-Day Sweep", "Focus"]),
     ("voice", &["Ring", "Ring & recordings", "Pebble", "Dictation", "Microphone", "Mic", "Audio", "Speech", "Transcribe"]),
     ("machines", &["Devices", "Web UI", "Phone", "Pair a phone", "QR code", "Browser access", "Paired devices", "Shared files", "Web address", "Proxy", "LAN", "Network", "Tailscale", "Home"]),
@@ -372,6 +372,22 @@ pub fn notifications(st: &State, session: &Value, info: &Value) -> Vec<Value> {
     let mut sound_btns = chips(&["on", "off"], onoff(sound), crate::push::SOUND);
     sound_btns.push(btn("Test sound", "notify-sound-test", "", false));
     v.push(row("Notification sounds", "", sound_btns));
+    let vol = crate::push::sound_volume(st.settings.get(crate::push::SOUND_VOLUME).map(String::as_str));
+    let mut vol_row = row(
+        "Notification volume",
+        if vol == 0 { "Muted." } else { "Adjust alert chime loudness." },
+        vec![],
+    );
+    vol_row["slider"] = json!({
+        "name": crate::push::SOUND_VOLUME,
+        "action": "setting",
+        "min": 0,
+        "max": 100,
+        "step": 5,
+        "value": vol,
+        "unit": "%",
+    });
+    v.push(vol_row);
     v.push(row("Phones", "Push alerts pause while the thread is open.", vec![]));
     let ends = quiet_ends(st);
     v.push(row("Quiet hours", "",
@@ -2133,6 +2149,15 @@ pub fn mark_changed(rows: &mut [Value], fresh: &[Value]) {
         let r = &all[i];
         if r["fields"].as_array().map_or(false, |f| !f.is_empty()) { return None }
         let d = fresh.iter().filter(|f| f["label"] == r["label"]).nth(nth(all, i))?;
+        if let (Some(rs), Some(ds)) = (r["slider"].as_object(), d["slider"].as_object()) {
+            let (rv, dv) = (rs.get("value").and_then(Value::as_u64), ds.get("value").and_then(Value::as_u64));
+            if rv == dv { return None }
+            let reset = match (ds.get("action").and_then(Value::as_str), ds.get("name").and_then(Value::as_str), dv) {
+                (Some("setting"), Some(name), Some(val)) => json!({"action": "setting", "value": format!("{name}={val}")}),
+                _ => Value::Null,
+            };
+            return Some(reset);
+        }
         let (now, was) = (lit(r), lit(d));
         if now.is_empty() || was.is_empty() || names(&now) == names(&was) { return None }
         Some(if was.len() == 1 && presses(r) == presses(d) { json!({"action": was[0]["action"], "value": was[0]["value"]}) } else { Value::Null })
@@ -2664,31 +2689,31 @@ mod tests {
         let ask_blood = blood_try_row(&s0, &json!({"drafts": {"@kblood": "ask"}}), &info17, Some(&crate::files::kicad::install::LINUX_BLOOD), Some("10.99.0-bp.17.3"), None, true).unwrap();
         assert_eq!(ask_blood["label"], "Install KiCad Blood (Experimental)?");
         assert!(ask_blood["note"].as_str().unwrap().contains(crate::files::kicad::install::BLOOD_FROM));
-        assert_eq!(ask_blood["buttons"][0]["value"], "10.99.0-bp.18.1");
-        let o = act("h", &json!({"rid": 4, "drafts": {"@kblood": "ask"}}), "kicad-blood-install", "10.99.0-bp.18.1").unwrap();
-        assert_eq!(o.cmds[0]["text"].as_str().unwrap(), r#"{"id":4,"m":"kicad.install","p":{"consent":true,"version":"10.99.0-bp.18.1"}}"#);
+        assert_eq!(ask_blood["buttons"][0]["value"], "10.99.0-bp.18.2");
+        let o = act("h", &json!({"rid": 4, "drafts": {"@kblood": "ask"}}), "kicad-blood-install", "10.99.0-bp.18.2").unwrap();
+        assert_eq!(o.cmds[0]["text"].as_str().unwrap(), r#"{"id":4,"m":"kicad.install","p":{"consent":true,"version":"10.99.0-bp.18.2"}}"#);
         // On 17.3: Editors does NOT duplicate the Blood install row; Labs shows it when OFFER_BLOOD=true (or when 18.0 is on disk).
         let labs_rows = view(&s0, &json!({"drafts": {"@settings.page": "labs"}}), &info17)["rows"].as_array().unwrap().clone();
         assert_eq!(labs_rows.iter().any(|r| r["label"] == "KiCad Blood (Experimental)"), crate::files::kicad::install::OFFER_BLOOD);
         let editors_rows = view(&s0, &json!({"drafts": {"@settings.page": "editors"}}), &info17)["rows"].as_array().unwrap().clone();
         assert!(!editors_rows.iter().any(|r| r["label"] == "KiCad Blood (Experimental)"), "Editors must not duplicate Blood install row on 17.x");
         // Blood-to-Blood update in install_row also cites BLOOD_FROM
-        let b18_1 = crate::files::kicad::install::Package { version: "10.99.0-bp.18.1", release: "backplane-kicad-v10.99.0-bp.18.1", asset: "backplane-kicad-linux-x86_64-10.99.0-bp.18.1.tar.gz", ..crate::files::kicad::install::LINUX_BLOOD };
-        let info18 = json!({"kicad.status": "ok", "kicad.cli": "/h/kicad/10.99.0-bp.18.0/bin/blood-kicad-cli", "kicad.version": "10.99.0-bp.17.4", "kicad.package_version": "10.99.0-bp.18.0"});
-        let upd18 = install_row(&json!({"drafts": {"@kinstall": "ask"}}), &info18, Some(&b18_1)).expect("18.0 -> 18.1 update");
+        let b18_2 = crate::files::kicad::install::LINUX_BLOOD;
+        let info18 = json!({"kicad.status": "ok", "kicad.cli": "/h/kicad/10.99.0-bp.18.1/bin/blood-kicad-cli", "kicad.version": "10.99.0-bp.17.4", "kicad.package_version": "10.99.0-bp.18.1"});
+        let upd18 = install_row(&json!({"drafts": {"@kinstall": "ask"}}), &info18, Some(&b18_2)).expect("18.1 -> 18.2 update");
         assert!(upd18["note"].as_str().unwrap().contains(crate::files::kicad::install::BLOOD_FROM));
-        assert!(install_row(&json!({}), &info18, Some(&crate::files::kicad::install::LINUX_BLOOD)).is_some(), "18.0 installed is offered the pinned 18.1");
-        let mut info18_1 = info18.clone();
-        info18_1["kicad.cli"] = json!("/h/kicad/10.99.0-bp.18.1/bin/blood-kicad-cli");
-        info18_1["kicad.package_version"] = json!("10.99.0-bp.18.1");
-        assert!(install_row(&json!({}), &info18_1, Some(&crate::files::kicad::install::LINUX_BLOOD)).is_none(), "18.1 installed must not say 18.1 is out");
-        // On 18.0: Editors cleanly reports active KiCad Blood version as Experimental.
+        assert!(install_row(&json!({}), &info18, Some(&crate::files::kicad::install::LINUX_BLOOD)).is_some(), "18.1 installed is offered the pinned 18.2");
+        let mut info18_2 = info18.clone();
+        info18_2["kicad.cli"] = json!("/h/kicad/10.99.0-bp.18.2/bin/blood-kicad-cli");
+        info18_2["kicad.package_version"] = json!("10.99.0-bp.18.2");
+        assert!(install_row(&json!({}), &info18_2, Some(&crate::files::kicad::install::LINUX_BLOOD)).is_none(), "18.2 installed must not say 18.2 is out");
+        // On 18.1: Editors cleanly reports active KiCad Blood version as Experimental.
         let editors18 = view(&s0, &json!({"drafts": {"@settings.page": "editors"}}), &info18)["rows"].as_array().unwrap().clone();
-        assert!(editors18.iter().find(|r| r["label"] == "KiCad").unwrap()["note"].as_str().unwrap().contains("KiCad Blood 10.99.0-bp.18.0 (Experimental)"));
-        let solo_blood = blood_try_row(&s0, &json!({}), &info18, Some(&crate::files::kicad::install::LINUX_BLOOD), None, Some("10.99.0-bp.18.0"), false).expect("Labs still names active KiCad Blood even with no regular KiCad on disk");
+        assert!(editors18.iter().find(|r| r["label"] == "KiCad").unwrap()["note"].as_str().unwrap().contains("KiCad Blood 10.99.0-bp.18.1 (Experimental)"));
+        let solo_blood = blood_try_row(&s0, &json!({}), &info18, Some(&crate::files::kicad::install::LINUX_BLOOD), None, Some("10.99.0-bp.18.1"), false).expect("Labs still names active KiCad Blood even with no regular KiCad on disk");
         assert_eq!(solo_blood["label"], "KiCad Blood (Experimental)");
         assert!(solo_blood["buttons"].as_array().unwrap().is_empty());
-        let back_row = blood_try_row(&s0, &json!({}), &info18, Some(&crate::files::kicad::install::LINUX_BLOOD), Some("10.99.0-bp.17.4"), Some("10.99.0-bp.18.0"), false).expect("go-back row on Blood even with OFFER_BLOOD=false");
+        let back_row = blood_try_row(&s0, &json!({}), &info18, Some(&crate::files::kicad::install::LINUX_BLOOD), Some("10.99.0-bp.17.4"), Some("10.99.0-bp.18.1"), false).expect("go-back row on Blood even with OFFER_BLOOD=false");
         assert_eq!(back_row["label"], "KiCad Blood (Experimental)");
         assert_eq!(back_row["buttons"][0]["label"], "Go back to 10.99.0-bp.17.4");
         assert_eq!(back_row["buttons"][0]["action"], "setting");

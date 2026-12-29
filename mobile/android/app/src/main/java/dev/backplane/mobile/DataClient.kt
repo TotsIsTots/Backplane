@@ -347,6 +347,7 @@ object DataClient {
         chips = emptyList(); machine = ""; machinesJson = null // another hub's machines
         homeJson = null; presenceJson = null; fleetJson = null; features = emptySet(); bots = emptyList(); rooms = emptyList()
         needsSoundTracker.reset()
+        sheetHierarchy = SheetHierarchyState()
         home = null; presence = null; fleet = null
         if (clearDisk) link?.let { Pairing.key(it) }?.let { cacheFile(it).delete(); if (this::snapCache.isInitialized) snapCache.deleteHub(it) }
     }
@@ -536,7 +537,7 @@ object DataClient {
                 notice = HubRescue.notice(o.optJSONObject("notice"))
                 heardMigrating(o.optJSONObject("migrating"))
                 commands = o.optJSONArray("commands")?.let { a -> (0 until a.length()).map { val w = a.getJSONObject(it); Word(w.optString("word"), w.optString("label"), w.optString("desc")) } } ?: emptyList()
-                conn = Conn.ONLINE; hubLine.back(); uploads.wake(); olderFailed = emptySet(); failure = ""; backoff = 250; plots.reset(); DataVoice.connected()
+                conn = Conn.ONLINE; hubLine.back(); uploads.wake(); olderFailed = emptySet(); failure = ""; backoff = 250; plots.reset(); sheetHierarchy = SheetHierarchyState(); DataVoice.connected()
                 restarting = null; heardBack(o.optString("hubBack"))
                 if (!onHome) downSince = 0L
                 val wsMs = if (wakeStartMs > 0L) android.os.SystemClock.elapsedRealtime() - wakeStartMs else 0L
@@ -547,6 +548,7 @@ object DataClient {
                 noProvider = DNoProvider.of(o.opt("noProvider"))
                 heardStreamer(o.opt("streamer") as? Boolean)
                 if (o.has("notifySound")) notifySoundEnabled = o.optBoolean("notifySound", true)
+                if (o.has("notifySoundVolume")) notifySoundVolume = o.optInt("notifySoundVolume", 100).coerceIn(0, 100)
                 needsSoundTracker.reset()
             }
             "reply" -> {
@@ -558,8 +560,18 @@ object DataClient {
             "d" -> push(o)
             "voice" -> DataVoice.frame(o)
             "plot" -> scope.launch(Dispatchers.Main) { plots.receiveJSON(o) } // why a view has nothing to show (plots themselves are binary)
-            // a schematic's sheets (kicad/watch.rs `sheets`): the newest tree only (`gen` only grows)
-            "sheets" -> { val g2 = o.optString("gen").toLongOrNull() ?: 0L; scope.launch(Dispatchers.Main) { if (g2 >= sheetsGen) { sheetsGen = g2; sheets = parseSheets(o.optString("rows")) } } }
+            // a schematic's sheets (kicad/watch.rs `sheets`): the newest tree only (`gen` only grows per hub boot, scoped by root and empty slot)
+            "sheets" -> {
+                val slot = o.optString("slot")
+                val root = o.optString("root")
+                val genStr = o.optString("gen")
+                val rows = o.optString("rows")
+                val boxes = o.optString("boxes")
+                val refs = o.optString("refs")
+                scope.launch(Dispatchers.Main) {
+                    sheetHierarchy = sheetHierarchy.receive(slot, root, genStr, rows, boxes, refs)
+                }
+            }
             "star" -> { star = DStarOffer.of(o.optJSONObject("offer")) }
             "hub.restarting" -> { o.optString("text").takeIf { it.isNotEmpty() }?.let { restarting = RestartNote(it, System.currentTimeMillis()); strip() } }
             "telemetry.notice" -> { telemetryNotice = DTelemetryNotice.of(o.optJSONObject("notice")) }
@@ -907,12 +919,13 @@ object DataClient {
     }
 
     var notifySoundEnabled = true
-    fun playTestSound() { NotifySound.play(app, force = true) }
+    var notifySoundVolume by mutableStateOf(100)
+    fun playTestSound() { NotifySound.play(app, force = true, volume = notifySoundVolume) }
     private val needsSoundTracker = NeedsSoundTracker()
     private fun observeNeedsSound(list: List<DSection>) {
         val ids = list.filter { it.id == "needs" }.flatMap { s -> s.rows.map { it.id } }
-        if (needsSoundTracker.observe(ids, notifySoundEnabled)) {
-            NotifySound.play(app)
+        if (needsSoundTracker.observe(ids, notifySoundEnabled && notifySoundVolume > 0)) {
+            NotifySound.play(app, volume = notifySoundVolume)
         }
     }
     var groupsTo by mutableStateOf<List<Pair<String, String>>>(emptyList()); private set
@@ -936,15 +949,16 @@ object DataClient {
     fun toggleSection(t: String) { sectionsOpen = if (t in sectionsOpen) sectionsOpen - t else sectionsOpen + t; prefs().edit().putStringSet("sections.open", sectionsOpen).apply(); scope.launch { loadSections() } }
     fun sidebarAct(action: String, value: String) { scope.launch { runCatching { call("sidebar.act", JSONObject().put("action", action).put("value", value)) }; loadSections() } }
     /** Why a press did nothing, as the note over the screen (`say`): `failure` is drawn only while offline, so a refusal put there was never seen. */
-    private fun refused(e: Exception) { if (e is kotlinx.coroutines.CancellationException) throw e; say(if (conn == Conn.ONLINE) e.message ?: "" else Msg.android_link_offline) }
-    /** A thread to a project, to a machine, into a folder, out of it, or into a new one; a folder open or shut. A refusal is shown. */
+    private fun refused(e: Exception) { if (e is kotlinx.coroutines.CancellationException) throw e; say(why(e)) }
+    private fun why(e: Exception) = if (conn == Conn.ONLINE) e.message ?: "" else Msg.android_link_offline
+    /** [sidebarAct] for a press in a row's menu, on its buttons or by a swipe: a refusal is shown. */
     fun rowAct(action: String, value: String) { scope.launch {
         try { call("sidebar.act", JSONObject().put("action", action).put("value", value)) }
         catch (e: Exception) { refused(e) }
         loadSections()
     } }
     /** Snooze or wake a thread row using the hub's own `snooze[].value` (`<id>|1h|tomorrow|1w`) or `wake` (`<id>|off`). */
-    fun snoozeRow(value: String) { if (value.isNotEmpty()) sidebarAct("row-snooze", value) }
+    fun snoozeRow(value: String) { if (value.isNotEmpty()) rowAct("row-snooze", value) }
     /** Record a project visit on the hub so the Recent bench order follows this phone too. */
     fun visitProject(key: String) { if (key.isNotEmpty()) sidebarAct("project-page", key) }
     /** A section row's menu item for a thread of this hub (the hub's `menu`: pin, unpin, settle, unsettle, archive): `thread.act`, then the sections as the hub has them now. */
@@ -1427,7 +1441,7 @@ object DataClient {
             if (pushTid.isNotEmpty() && pushSub != 0 && pushSub == threadSub && pSeq > (threadSeqs[pushTid] ?: 0L)) threadSeqs[pushTid] = pSeq
         }
         when (o.optString("k")) {
-            "thread" -> o.optJSONObject("thread")?.let { val t = parseThread(it); upsert(t); if (t.history) historyMoved(); sectionsMoved() }
+            "thread" -> o.optJSONObject("thread")?.let { val t = parseThread(it); val changed = upsert(t); if ((changed || pSeq > 0L) && t.history) historyMoved(); if (changed || pSeq > 0L) sectionsMoved() }
             "btw" -> { val tid = o.optString("thread"); if (btw[tid]?.q == o.optString("q")) btw = btw + (tid to Btw(o.optString("q"), o.optString("a"))) }
             "secret" -> scope.launch { refreshSecretAsks(o.optString("thread")) }
             "bots" -> scope.launch { runCatching { loadBots() } } // the bots or the home moved: read them again (an open uberbot chat follows it)
@@ -1468,7 +1482,7 @@ object DataClient {
             "clone", "clone.repos", "clone.signin" -> Clones.pushed(o) // Clone from git (DataClone.kt): a job moved, the repository list was read again, GitHub's sign-in moved
             "locks" -> locks = parseLocks(o.optJSONArray("locks"))
             "home" -> { homeJson = o.optJSONObject("home"); home = parseHome(homeJson); save() }
-            "fleet" -> { fleetJson = o.optJSONObject("fleet"); fleet = parseFleet(fleetJson); save() }
+            "fleet" -> { fleetJson = o.optJSONObject("fleet"); fleet = parseFleet(fleetJson); sheetHierarchy = sheetHierarchy.resetGenerations(); save() }
             "secondMachinePrompt" -> secondMachinePrompt = parseSecondMachinePrompt(o.optJSONObject("secondMachinePrompt"))
             "memoryConflicts" -> acceptMemoryConflicts(o)
             "presence" -> { val was = presence?.revision; presenceJson = o.optJSONObject("presence"); presence = parsePresence(presenceJson); if (presence?.revision != was) presenceStale = false; save() }
@@ -1477,14 +1491,21 @@ object DataClient {
                 val tid = o.optString("thread"); val eid = o.optString("entry"); val add = o.optString("append")
                 if (entries[tid] != null) queueTextDelta(tid, eid, add)
             }
+            "notifySound" -> {
+                if (o.has("notifySound")) notifySoundEnabled = o.optBoolean("notifySound", true)
+                if (o.has("notifySoundVolume")) notifySoundVolume = o.optInt("notifySoundVolume", 100).coerceIn(0, 100)
+            }
             "notify" -> notify(o)
             "clear" -> cleared(o.optJSONArray("keys")?.let { a -> (0 until a.length()).map { a.getString(it) } } ?: emptyList())
             "turn" -> { flushTextDeltas(); val tid = o.optString("thread"); val s = o.optString("state"); threads = threads.map { if (it.id == tid) it.copy(state = s) else it } }
         }
     }
-    private fun upsert(t: DThread) {
+    private fun upsert(t: DThread): Boolean {
         deletedThreads.remove(t.id) // it is back: a linked machine's threads go and come with the link
-        threads = (threads.filter { it.id != t.id } + t).sortedByDescending { it.updatedAt }; save()
+        val (next, changed) = SnapshotCache.mergePushedThread(threads, t)
+        if (!changed) return false
+        threads = next; save()
+        return true
     }
     private fun put(e: DEntry, tid: String) {
         val existing = entries[tid] ?: emptyList()
@@ -1976,11 +1997,12 @@ object DataClient {
         try { call("thread.act", JSONObject().put("thread", tid).put("action", "back")); done() } catch (e: Exception) { failure = e.message ?: "" }
     }
     suspend fun badgeList(): JSONObject = call("badge.list", JSONObject())
-    fun projectAct(id: String, action: String, title: String = "", value: String = "") = scope.launch {
+    /** [shown]: where a refusal is shown instead of the note, for a sheet that would cover it. */
+    fun projectAct(id: String, action: String, title: String = "", value: String = "", shown: ((String) -> Unit)? = null) = scope.launch {
         try {
             call("project.act", JSONObject().put("project", id).put("action", action).apply { if (title.isNotEmpty()) put("title", title); if (value.isNotEmpty()) put("value", value) })
             if (action == "remove") { projects = projects.filter { it.id != id }; threads = threads.filter { it.project != id }; loadSections() } else refresh()
-        } catch (e: Exception) { failure = e.message ?: "" }
+        } catch (e: Exception) { if (shown != null && e !is kotlinx.coroutines.CancellationException) shown(why(e)) else refused(e) }
     }
     // `search`: threads and projects by title, and what was said (`messages`, newest first, at most 3 a thread; an older hub sends none)
     data class MsgHit(val thread: String, val title: String, val project: String, val msg: String, val role: String, val text: String, val at: Long)
@@ -2213,7 +2235,9 @@ object DataClient {
     suspend fun loadBots() {
         val r = call("bots.list")
         open?.let { o -> bots.firstOrNull { it.thread == o }?.let { b -> openBot = b } }
-        bots = r.optJSONArray("bots")?.let { a -> (0 until a.length()).mapNotNull { a.optJSONObject(it) }.map { Bot(it.optString("id"), it.optString("name"), it.optString("thread"), it.optBoolean("uber"), it.optJSONObject("mark")?.optString("short") ?: "", it.optString("note"), it.optBoolean("delete"), it.optInt("look"), it.optString("color"), it.optJSONObject("ask")?.let { a -> Ask(a.optString("title"), a.optString("body"), a.optString("yes")) } ?: Ask()) } } ?: emptyList()
+        val nextBots = r.optJSONArray("bots")?.let { a -> (0 until a.length()).mapNotNull { a.optJSONObject(it) }.map { Bot(it.optString("id"), it.optString("name"), it.optString("thread"), it.optBoolean("uber"), it.optJSONObject("mark")?.optString("short") ?: "", it.optString("note"), it.optBoolean("delete"), it.optInt("look"), it.optString("color"), it.optJSONObject("ask")?.let { a -> Ask(a.optString("title"), a.optString("body"), a.optString("yes")) } ?: Ask()) } } ?: emptyList()
+        var changed = false
+        if (nextBots != bots) { bots = nextBots; changed = true }
         // the uberbot's chat follows a home move: the same row, the same thread, now drawn from the machine that holds it
         val o = open
         if (o != null) {
@@ -2221,9 +2245,10 @@ object DataClient {
             if (here != null) openBot = here
             else followed(o, openBot, bots)?.let { openBot = null; linkTarget = LinkTarget(LinkTarget.Kind.THREAD, it) }
         }
-        rooms = r.optJSONArray("rooms")?.let { a -> (0 until a.length()).mapNotNull { a.optJSONObject(it) }.map { Room(it.optString("id"), it.optString("name"), it.optJSONObject("mark")?.optString("short") ?: "", it.optBoolean("delete")) } } ?: emptyList()
+        val nextRooms = r.optJSONArray("rooms")?.let { a -> (0 until a.length()).mapNotNull { a.optJSONObject(it) }.map { Room(it.optString("id"), it.optString("name"), it.optJSONObject("mark")?.optString("short") ?: "", it.optBoolean("delete")) } } ?: emptyList()
+        if (nextRooms != rooms) { rooms = nextRooms; changed = true }
         if (uberAfterPair) bots.firstOrNull { it.uber && it.thread.isNotEmpty() }?.let { uberAfterPair = false; linkTarget = LinkTarget(LinkTarget.Kind.THREAD, it.thread) }
-        save()
+        if (changed) save()
     }
     data class Post(val from: String, val text: String, val at: Long, val copy: List<CopyPiece>? = null, val id: String = "", val images: List<String> = emptyList())
     suspend fun roomPosts(room: String): List<Post> = call("room.posts", JSONObject().put("room", room).put("limit", 60)).optJSONArray("posts")?.let { a -> (0 until a.length()).mapNotNull { a.optJSONObject(it) }.map { Post(it.optString("from"), it.optString("text"), it.optLong("at"), parseCopy(it.optJSONArray("copy")), it.optString("id"), SwarmParse.images(it)) } } ?: emptyList()
@@ -2250,9 +2275,10 @@ object DataClient {
     fun channels() = PhonePush.channels(app)
     private fun notify(o: JSONObject) {
         if (streamer) return
-        val soundOn = notifySoundEnabled && o.optBoolean("sound", true)
+        if (o.has("soundVolume")) notifySoundVolume = o.optInt("soundVolume", notifySoundVolume).coerceIn(0, 100)
+        val soundOn = notifySoundEnabled && notifySoundVolume > 0 && o.optBoolean("sound", true)
         if (foreground) {
-            if (needsSoundTracker.takeSlot(soundOn)) NotifySound.play(app)
+            if (needsSoundTracker.takeSlot(soundOn)) NotifySound.play(app, volume = notifySoundVolume)
             PhonePush.mark(app, usingKey, o.optString("key"))
             return
         }
@@ -2446,24 +2472,42 @@ object DataClient {
         return ViewerRail.parseReply(call("viewer.rail", p))
     }
     fun stopWatch(tid: String) { scope.launch { stopWatchAwait(tid) } }
-    suspend fun stopWatchAwait(tid: String) { withContext(Dispatchers.Main.immediate) { plots.stop() }; runCatching { call("viewer.watch", JSONObject().put("thread", tid).put("kind", "")) } }
+    suspend fun stopWatchAwait(tid: String) {
+        withContext(Dispatchers.Main.immediate) {
+            plots.stop()
+            sheetHierarchy = sheetHierarchy.resetGenerations()
+        }
+        runCatching { call("viewer.watch", JSONObject().put("thread", tid).put("kind", "")) }
+    }
     /** A viewer (tab, file, thread) opens: the last one's plots go at once and late ones for it are dropped (PlotStore.begin/shown);
      *  a 3D view shows its own cached model once the hub names that model's file among the view's. */
-    /** One sheet of the schematic on show: its depth in the hierarchy, whether it has no sheets of its own, its name, file, and pre-order ordinal for multi-instance sheets. */
-    data class Sheet(val depth: Int, val leaf: Boolean, val name: String, val file: String, val ordinal: Int = 0) {
+    /** One sheet of the schematic on show: its depth in the hierarchy, whether it flags a cycle, its name, file, pre-order ordinal, box (mm), and refs. */
+    data class Sheet(
+        val depth: Int,
+        val cycle: Boolean,
+        val name: String,
+        val file: String,
+        val ordinal: Int = 0,
+        val box: String = "",
+        val refs: Set<String> = emptySet(),
+    ) {
         val id: String get() = "$file|$ordinal"
     }
-    /** The rows of a `sheets` message: `depth TAB leaf TAB name TAB file` a line (the desktop's plot.rs `sheet_rows`). */
-    fun parseSheets(rows: String): List<Sheet> = parseSheetRows(rows)
-    var sheets by mutableStateOf<List<Sheet>>(emptyList())
-    private var sheetsGen = 0L
-    suspend fun watch(tid: String, kind: String, path: String = "", board: String = "", tree: String = "") {
+    /** The rows of a `sheets` message: `depth TAB cycle TAB name TAB file` a line (the desktop's plot.rs `sheet_rows`). */
+    fun parseSheets(rows: String, boxes: String = "", refs: String = ""): List<Sheet> = parseSheetRows(rows, boxes, refs)
+    internal var sheetHierarchy: SheetHierarchyState by mutableStateOf(SheetHierarchyState())
+    val sheets: List<Sheet> get() = sheetHierarchy.latestRows
+    suspend fun watch(tid: String, kind: String, path: String = "", board: String = "", tree: String = "", root: String = "") {
         val slot = if (kind.startsWith("3d")) listOf(hubAddr, tid, kind, path).joinToString("|") else ""
-        val begun = withContext(Dispatchers.Main.immediate) { plots.begin(slot) }
+        val wantsSheets = kind == "schematic" || kind == "split"
+        val begun = withContext(Dispatchers.Main.immediate) {
+            if (wantsSheets && root.isNotEmpty()) sheetHierarchy = sheetHierarchy.onWatchStarted(root)
+            plots.begin(slot)
+        }
         val kept = begun.kept; val serial = begun.serial
         val pages = PlotStore.pages(kind, threads.firstOrNull { it.id == tid }?.project ?: tid, path, board)
         val params = JSONObject().put("thread", tid).put("kind", kind).apply {
-            if (kind == "schematic") put("sheets", true)
+            if (wantsSheets) put("sheets", true)
             if (path.isNotEmpty()) put("path", path)
             if (board.isNotEmpty()) put("board", board)
             if (tree.isNotEmpty()) put("tree", tree)
@@ -2476,7 +2520,10 @@ object DataClient {
                         if (plots.needsRecovery(key, serial)) {
                             val reply = runCatching { call("viewer.resync", JSONObject().put("key", key)) }.getOrNull()
                             if (reply?.optBoolean("subscribed") != true && plots.needsRecovery(key, serial)) {
-                                runCatching { call("viewer.watch", full) }
+                                if (wantsSheets && root.isNotEmpty()) withContext(Dispatchers.Main.immediate) { sheetHierarchy = sheetHierarchy.onWatchStarted(root) }
+                                if (runCatching { call("viewer.watch", full) }.isFailure && wantsSheets && root.isNotEmpty()) {
+                                    withContext(Dispatchers.Main.immediate) { sheetHierarchy = sheetHierarchy.onWatchFailed(root) }
+                                }
                             }
                         }
                     }
@@ -2486,7 +2533,13 @@ object DataClient {
         }
         if (kept.isNotEmpty()) params.put("kept", kept)
         val r = try { call("viewer.watch", params) }
-            catch (e: Exception) { if (kind.isNotEmpty()) withContext(Dispatchers.Main) { plots.failed(serial) }; throw e }
+            catch (e: Exception) {
+                if (kind.isNotEmpty()) withContext(Dispatchers.Main) {
+                    if (wantsSheets && root.isNotEmpty()) sheetHierarchy = sheetHierarchy.onWatchFailed(root)
+                    plots.failed(serial)
+                }
+                throw e
+            }
         if (kind.isEmpty()) return
         val keys = r.optJSONArray("keys")?.let { a -> (0 until a.length()).map { a.getString(it) } }.orEmpty()
         withContext(Dispatchers.Main) {

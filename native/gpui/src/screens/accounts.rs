@@ -275,9 +275,9 @@ pub fn link_to_open(snap: &Value, opening: &str, opened: &std::collections::Hash
 pub fn got(this: &mut Backplane, v: Value, cx: &mut Context<Backplane>) {
     if !v.is_object() { return }
     this.screens.acct.notice = v["error"].as_str().unwrap_or("").to_string();
-    // setup's Connect answered: signed in already (the CLI's own login), so setup moves on; or the account whose link is to open
+    // setup's Connect answered: signed in already (the CLI's own login), so setup looks again; or the account whose link is to open
     if v["onboard"].is_object() {
-        if v["onboard"]["connected"] == true { this.screens.acct.opening.clear(); if this.data["tour"]["id"] == "agents" { let _ = this.tx.try_send(Command::Action("ob-next".into(), String::new())); } }
+        if v["onboard"]["connected"] == true { this.screens.acct.opening.clear(); if this.data["tour"].is_object() { let _ = this.tx.try_send(Command::Action("ob-check".into(), String::new())); } }
         else { let pid = string(&v["onboard"], "profile"); for a in attempts_of(&v, &pid) { this.screens.acct.opened.remove(&string(&a, "id")); } this.screens.acct.opening = pid; }
     }
     if let Some((aid, url)) = link_to_open(&v, &this.screens.acct.opening, &this.screens.acct.opened) { cx.open_url(&url); this.screens.acct.opened.insert(aid); this.screens.acct.opening.clear(); }

@@ -1,6 +1,6 @@
 # Setting up Backplane
 
-This guide follows the setup Backplane runs the first time you open it on a computer, on Linux, macOS and Windows. It has three short steps (Welcome, Agents and tools, and Start building). Every step can be skipped, and setup resumes where you left it. Phones have no setup: they pair with a computer's hub and open your uberbot.
+This guide follows the setup Backplane runs the first time you open it on a computer, on Linux, macOS and Windows. It has three steps: Tools and agents, Create a project, and Meet your bots. Setup resumes where you left it. Phones have no setup: they pair with a computer's hub and open your assistant.
 
 ## Install
 
@@ -32,7 +32,7 @@ The first window asks where Backplane keeps your data. That is one folder on thi
 
 Press Use this folder to take the default, or Choose a folder for another. A folder that already has a hub's data opens as it is. The hub takes the first free port from 3800 to 3899 and keeps running when you close the window, so agents finish their work. Later launches go straight to the same home.
 
-To change it, open Settings, Setup, go to Welcome and press Choose another. The old home stays as it is.
+To change it, open Settings, About, Setup & migration, go to step 1 and press Choose another. The old home stays as it is.
 
 Connect to a hub on another computer connects this window to a hub that is already running. On that machine, open Settings, Devices, Add a device. Paste the pairing link here, or type the address and the short code.
 
@@ -48,37 +48,57 @@ The destination must be empty or missing, so run this before the first launch.
 
 ## What setup does
 
-Setup opens after the hub starts. The list on the left shows the three steps (`1 of 3` to `3 of 3`; `2 of 2` for Bot-Only Enterprise seats). A filled square is done, a dash is skipped and an empty square is still to do.
+Setup opens after the hub starts. A top bar tracks the three steps (`1 of 3` to `3 of 3`).
 
 | Control | What it does |
 | --- | --- |
-| Next or Skip step | Moves on. Skip step marks an unfinished step as skipped. Enter does the same. |
+| Continue / Next | Moves to the next step. On step 1, Continue stays disabled until at least one agent or account is set up. |
 | Back | Returns to the step before. |
-| A step in the list | Goes straight to it. |
-| Finish later | Closes setup and keeps your place. Esc does the same (on Done, Esc is Done). Setup returns at the next launch, and Finish setup in the sidebar brings it back sooner. |
-| End setup | Stops setup for good. Settings, Setup still runs it. Done has neither this nor Finish later: its Done button ends setup. |
+| Finish later | Closes setup and keeps your place. Esc does the same. Setup returns at the next launch, and Finish setup in the sidebar brings it back sooner. |
+| End setup | Stops setup for good. Settings, About, Setup & migration still runs it. |
 
-Setup checks this machine each time you reach a step, so anything you install in another window shows as done when you press Check again. It only reads: it runs `--version`, `claude auth status` and `codex login status`, and it never installs or signs in unless you press a button.
+Setup checks this machine each time you reach a step, so anything you install in another window shows as ready when you press Check again. It only reads: it runs `--version`, `claude auth status` and `codex login status`, and it never installs or signs in unless you press a button.
 
-Setup does not open by itself on a home that already has projects and never ran it. Settings, Setup runs it there. A home that finished the setup of an earlier version stays finished. One that stopped halfway opens at the first step of this setup that is not done.
+Setup does not open by itself on a home that already has projects and never ran it. Settings, About, Setup & migration runs it there. A home that finished the setup of an earlier version stays finished. One that stopped halfway opens at the mapped step of this setup.
 
-## 1. Welcome
+## 1. Tools and agents
 
-Choose **Backplane Enterprise** (your organization's providers, policy and settings, already set up; Sign in opens your browser and the screen updates when you finish there) or **Local** (your own provider logins, no account needed). With Enterprise, org-managed agents and Bot-Only steps are skipped automatically; signing out restores them.
+Step 1 scans your computer for hardware toolchains and coding agents in one view.
 
-Under the cards are the anonymous-usage toggle, Change data folder (on desktop), and the read-only Backplane 0.14 importer when 0.14 data exists on this computer.
+**Hardware toolchains** are grouped side by side:
+- **Electronics:** **KiCad**, **tscircuit**, and **KiCad Blood** (under KiCad).
+- **Mechanical CAD:** **SolidCraft** (first) and **FreeCAD**.
 
-## 2. Agents and tools
+Each tool has its own logo and shows whether it is installed (with its detected version or path) or missing, with a **Download / Install** action wired to Backplane's managed installer or official download flow.
 
-Backplane proactively checks this computer on startup and combines coding agents and CAD tools on one screen. Agents already on the computer are picked up with nothing typed: they are looked for where a terminal finds them (the hub's `PATH`, the login shell's, and each agent's usual install folder), and every one found has a row of its own, with a tick when it is ready for tasks. Ready means installed and signed in: Claude Code, Codex and Antigravity are asked with their own status command, and Grok Build, Muse Code, OpenCode and Pi are read from the sign-in file each keeps (only whether it holds a sign-in; no name or key is read out). Ready agents come first, then the ones that still need a sign-in or an update, each with the press or the command that does it. The agents not installed sit behind **Install another**; when none is found they are offered at once (Claude Code, Codex, Antigravity, Grok Build, plus More agents) with one-click Install or Connect. A test hub on stand-in agents (`BACKPLANE_AGENTS`) or a temporary home sees only what is in that folder and that home, never the person's own agents.
+**Agents** sit in a grid below, each with its provider logo, installed/working/set-up status, supported models, and the accounts it has. Click the **star** beside any set-up agent or account to make it the default. More accounts of one provider are added later, in Settings, Accounts.
 
-Design tools sit right below: **KiCad** (auto-downloads Backplane KiCad when missing), **Git**, **SolidCraft**, and **FreeCAD**. Missing mechanical tools never block setup.
+Every agent that is missing has an **Install** button. It works on Linux, macOS and Windows, needs no Node.js on the computer, and shows its progress in the agent's row. When it ends, setup looks for the agent again.
 
-## 3. Start building
+| Agent | What Install runs |
+| --- | --- |
+| Claude Code, Antigravity, Grok Build | The vendor's own install script. |
+| Codex | A pinned release from GitHub, checked by size and sha256. |
+| Muse Code | Meta's install script (`https://dev.meta.ai/install.sh`, `install.ps1` on Windows). |
+| OpenCode | Its install script. On Windows, its latest GitHub release, checked against the sha256 GitHub lists. |
+| Oh My Pi | Its install script (`https://omp.sh/install`, `install.ps1` on Windows), asked for the prebuilt program. |
+| Pi, DeepSeek Harness | The npm package `@earendil-works/pi-coding-agent` or `@deepseek-ai/dsh`, in Backplane's tools folder with its own pinned Node.js. |
 
-Pick an existing folder or accept the default (`~/Backplane/first-board`), optionally type or click a starter prompt, and press **Create project and open** (or **Create and start**). In one click Backplane creates your project, starts your first thread if you entered a task, creates your assistant, and lands you directly in your workspace.
+**Continue gate:** You must set up at least one agent or account before continuing past step 1. Both the Continue button and the hub enforce this gate; once an agent or account is ready, Continue unlocks immediately.
 
-The **Your assistant** row says what the assistant is: often the main way to use Backplane, the one you talk to directly to create and coordinate threads across projects, with a persistent memory of your projects, preferences and context. The **Name** row under it starts empty: you name your own assistant there, and one left blank (or a skipped setup) is named `Assistant`. An assistant made before keeps the name it has. Click **Customize** to pick its cat and colour, or to move it to an always-on Cloud VM or another machine. **Pair a phone** sits below as an optional QR code row. A four-card quick guide summarizes Projects, Threads, Assistant, and Viewers/Shortcuts (`?`).
+Quiet rows at the bottom keep the anonymous-usage toggle, data folder choice (on desktop), Backplane Cloud / Enterprise sign-in, Git check (when missing), and the read-only Backplane 0.14 importer (when 0.14 data exists on this computer).
+
+## 2. Create a project
+
+Say what you want to build, or leave the box blank. Under it are three examples: an air quality sensor, a brushless motor driver and a LoRa GPS tracker. Each asks for the electronics, their simulation and the mechanical parts. Pressing one puts its prompt in the box, to use as it is or to edit, and names the project unless you already have.
+
+Then confirm the name and the folder (default `~/Backplane/first-board`). Create project makes the project on disk and in the hub before moving to step 3. Its first thread starts with your prompt, on the default agent. With a blank box the project is empty and its thread waits for you.
+
+## 3. Meet your bots
+
+Four cards say what bots do: prepare orders, watch your email, follow up on work and coordinate agents. Under them you make the first one, your uberbot. Type a name, or leave the box blank for the default. The cat beside it is the bot's own: press a colour, or Custom for any other, and the cat takes it at once. Its own gives back the coat that comes with the name.
+
+Create bot makes the bot with that name and colour and opens your new project. Skip for now opens the project without a bot. You can make one later with Create Uberbot, in the top bar and in the sidebar's Crew: it asks for the same name and colour, and goes away once the hub has an uberbot.
 
 ## Keyboard shortcuts
 
@@ -94,12 +114,12 @@ A hub installed from a release checks for a new build every hour on its channel 
 
 ## Run setup again
 
-Open Settings, Setup. It lists each step as done, skipped or not done, with Go beside each, and Run setup again starts over. It detects what is done each time. On a phone, Settings, Setup only says that setup runs on a computer.
+Open Settings, About, Setup & migration. It lists each step as done, skipped or not done, with Go beside each, and Run setup again starts over. It detects what is done each time. On a phone, Settings, About, Setup & migration only says that setup runs on a computer.
 
 ## For developers
 
-The steps are in `native/host/src/present/onboard.rs`; the Sign in step is `present/onboard_cloud.rs`, Your assistant is `present/onboard_uber.rs`, and Always-on's rows and presses are in `present/onboard_alwayson.rs`. To add a system, add an entry to `PLATFORMS` and a default home in `native/gpui/src/launch.rs`, then add its install commands to each `Agent`. The tests check the words of every entry. Windows is not in the list yet because there is no Windows machine to test on. `settings/onboard.rs` runs the checks and keeps them in the setting `onboard.checks`. The GPUI client draws setup in `native/gpui/src/screens/onboard.rs`, and the first window is `screens/first.rs`. Phones draw no setup: `onboard.view` answers no step, and `onboard.act` only carries out the 0.14 import card's buttons. The keys sheet is `native/gpui/src/screens/keysheet.rs`, from `keys::TABLE`.
+The steps are in `native/host/src/present/onboard.rs`; the organization sign-in is `present/onboard_cloud.rs`, the first bot and its cat are `present/onboard_uber.rs`, and Always-on's rows and presses are in `present/onboard_alwayson.rs`. To add a system, add an entry to `PLATFORMS` and a default home in `native/gpui/src/launch.rs`, and its install plans to `settings/tools_install.rs` `plan`. The tests check the words of every entry. `settings/onboard.rs` runs the checks and keeps them in the setting `onboard.checks`. The GPUI client draws setup in `native/gpui/src/screens/onboard.rs`, and the first window is `screens/first.rs`. Phones draw no setup: `onboard.view` answers no step, and `onboard.act` only carries out the 0.14 import card's buttons. The keys sheet is `native/gpui/src/screens/keysheet.rs`, from `keys::TABLE`.
 
 All text follows the [unslop skill](https://github.com/cursor/plugins/blob/main/pstack/skills/unslop/SKILL.md).
 
-`test/onboarding/run.sh` runs the first launch from a blank home in a private X server, with stand-in agents and real keys, and walks the seven steps and Done.
+`test/onboarding/run.sh` runs the first launch from a blank home in a private X server, with stand-in agents and real keys, verifies the step 1 gate (0 agents blocked, configured unlocked), star default persistence, an example prompt, project creation with that prompt, and walks all three steps (`setup`, `project`, `bots`): it picks a colour for the cat, skips the bot, then makes one with Create Uberbot. `bun web/test/onboard-live.mjs HUB_BIN OUT_DIR` does the same in the Web app, and also makes a bot from step 3.

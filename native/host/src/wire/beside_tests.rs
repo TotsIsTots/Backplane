@@ -7,13 +7,17 @@ struct Fake { log: Mutex<Vec<String>>, open: Mutex<HashSet<u64>> }
 impl Fake {
     fn note(&self, s: String) { self.log.lock().unwrap().push(s) }
     fn log(&self) -> String { self.log.lock().unwrap().join(" ") }
-    fn at(&self, s: &str) -> usize { self.log.lock().unwrap().iter().position(|l| l == s).unwrap_or_else(|| panic!("no {s} in {}", self.log())) }
+    fn at(&self, s: &str) -> usize {
+        let pos = self.log.lock().unwrap().iter().position(|l| l == s);
+        pos.unwrap_or_else(|| panic!("no {s} in {}", self.log()))
+    }
     fn open(&self, id: u64) { self.open.lock().unwrap().insert(id); }
     async fn gate(&self, id: u64) { while !self.open.lock().unwrap().contains(&id) { tokio::time::sleep(Duration::from_millis(2)).await } }
 }
 struct Rpc(Arc<Fake>);
 impl crate::api::RpcHandler for Rpc {
-    fn methods(&self) -> &'static [&'static str] { &["git.act", "git.revert", "git.status", "git.diff", "review.checks", "pdf.page", "thread.new", "files.save", "turn.start"] }
+    fn hears<'a>(&'a self, room: &'a str, thread: &'a str) -> crate::api::Fut<'a, bool> { Box::pin(async move { (room, thread) == ("r1", "member") }) }
+    fn methods(&self) -> &'static [&'static str] { &["git.act", "git.revert", "git.status", "git.diff", "review.checks", "pdf.page", "thread.new", "files.save", "turn.start", "turn.interrupt", "queue.steer", "bots.post", "bots.voice", "swarm.act"] }
     fn call<'a>(&'a self, _: &'a Arc<Hub>, _: &'a crate::api::Caller, id: &'a Value, _: &'a str, p: &'a Value) -> crate::api::Fut<'a, Vec<Value>> {
         Box::pin(async move {
             let (f, n) = (&self.0, id.as_u64().unwrap()); f.note(format!("{n}+"));
@@ -58,6 +62,7 @@ impl T {
     assert_eq!(of(Side), "review.checks onboard.connect");
     assert_eq!(of(Repo), "git.status git.diff git.review history.refs history.resolve history.steps files.git files.list");
     assert_eq!(of(Read), "files.video pdf.page fab.look mgmt.bom.alts mgmt.bom.recheck project.home thread.btw");
+    assert_eq!(of(Post), "bots.post");
     assert!(!LIST.iter().any(|l| always(l.0)));
 }
 #[test] fn only_a_window_that_says_so_and_a_hub_that_may() {
@@ -121,25 +126,78 @@ impl T {
     t.f.open(1); t.answers(1).await; t.f.open(2); assert_eq!(t.answers(2).await, [1, 2]);
     let log = t.f.log(); assert!(!log.contains("index.lock") && !log.contains("error"), "{log}"); assert!(t.f.at("1-") < t.f.at("2+"), "{log}");
 }
+/// Every member of a room is woken before its post is answered. Only what is about rooms and bots waits for that.
+#[tokio::test] async fn behind_a_post_the_window_goes_on_and_the_next_post_and_a_pause_wait() {
+    let mut t = t("beside-post").await;
+    t.ask(1, "bots.post", json!({"room":"r1","gate":true})).await; t.ask(2, "bots.post", json!({"room":"r2","gate":true})).await; assert!(t.got.is_empty());
+    t.ask(3, "turn.start", json!({"thread":"t1"})).await; t.ask(4, "files.save", json!({})).await; t.ask(5, "bots.voice", json!({})).await; t.ask(6, "git.act", json!({"thread":"t1"})).await;
+    let mut done = t.answers(4).await; done.sort(); assert_eq!(done, [3, 4, 5, 6]); assert!(!t.f.log().contains("2+"), "two posts at once: {}", t.f.log());
+    t.f.open(1); t.held_by(2, 7, "swarm.act", json!({"room":"r1","action":"pause"})).await;
+    let got = t.answers(7).await; assert_eq!(got[4..], [1, 2, 7]); assert!(t.f.at("1-") < t.f.at("2+"), "{}", t.f.log());
+}
+/// A member hears the post before what was sent to it after the post. Other threads do not wait for that, nor does a stop of the member.
+#[tokio::test] async fn words_to_a_member_come_after_the_post_and_a_stop_goes_at_once() {
+    let mut t = t("beside-post-words").await; let to = |th: &str| json!({"thread":th});
+    t.ask(1, "bots.post", json!({"room":"r1","gate":true})).await;
+    t.ask(2, "turn.start", to("other")).await; t.ask(3, "turn.interrupt", to("member")).await; assert_eq!(t.answers(2).await, [2, 3]);
+    t.held_by(1, 4, "turn.start", to("member")).await; t.answers(4).await;
+    t.ask(5, "bots.post", json!({"room":"r1","gate":true})).await; t.ask(7, "bots.post", json!({"room":"r2","gate":true})).await;
+    t.held_by(5, 6, "queue.steer", to("member")).await; t.answers(6).await; // not behind the post to the other room, which is held still
+    t.ask(8, "turn.start", to("member")).await; assert_eq!(*t.answers(7).await.last().unwrap(), 8);
+    t.f.open(7); t.answers(8).await;
+}
+/// As in the loop, which ran a request to its end whatever became of the window.
+#[tokio::test] async fn a_window_that_closes_does_not_end_the_waking() {
+    let mut t = t("beside-post-closed").await;
+    t.ask(1, "bots.post", json!({"room":"r1","gate":true})).await; t.ask(2, "bots.post", json!({"room":"r1"})).await;
+    t.hub.detach(t.c.client); drop(t.b); t.f.open(1);
+    for _ in 0..3000 { if t.f.log().contains("2-") { break } tokio::time::sleep(Duration::from_millis(10)).await }
+    assert_eq!(t.f.log(), "1+ 1- 2+ 2-");
+}
+/// Over a real connection: what is there for the window comes while the members of the room it posted to are still being woken.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)] async fn news_comes_while_a_rooms_members_are_woken() {
+    let t = t("beside-post-news").await; let known = t.hub.clients();
+    let (ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{}/ws?view=1&mobile=1&enc=cbor&token=tok&late=1", t.port)).await.unwrap(); let (mut tx, mut rx) = ws.split();
+    let me = loop { if let Some(c) = t.hub.clients().into_iter().find(|c| !known.contains(c)) { break c } tokio::time::sleep(Duration::from_millis(5)).await };
+    tx.send(Message::Binary(cbor::encode(&json!({"id":1,"m":"bots.post","p":{"room":"r1","gate":true}})).into())).await.unwrap();
+    for _ in 0..3000 { if t.f.log().contains("1+") { break } tokio::time::sleep(Duration::from_millis(10)).await } t.f.at("1+");
+    assert!(t.hub.push(me, json!({"t":"chat","n":1})));
+    for want in ["chat", "reply"] {
+        loop {
+            let m = tokio::time::timeout(Duration::from_secs(30), rx.next()).await.unwrap_or_else(|_| panic!("no {want}")).expect("the hub ended the connection").unwrap();
+            let Message::Binary(b) = m else { continue }; let v = cbor::decode(&b).unwrap();
+            if v["t"] == want { break } assert!(v["t"] != "reply", "answered before every member was woken: {v}");
+        }
+        t.f.open(1);
+    }
+}
 /// A window on a slow line: 20 late answers of 1 MB and chat meanwhile. It is never dropped, and gets every answer once, in the order asked.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)] async fn a_window_that_reads_slowly_keeps_its_connection_and_its_answers() {
     let t = t("beside-slow").await; let known = t.hub.clients();
     let (ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{}/ws?view=1&mobile=1&enc=cbor&token=tok&late=1", t.port)).await.unwrap(); let (mut tx, mut rx) = ws.split();
-    let me = loop { if let Some(c) = t.hub.clients().into_iter().find(|c| !known.contains(c)) { break c } tokio::time::sleep(Duration::from_millis(5)).await };
+    let me = tokio::time::timeout(Duration::from_secs(30), async {
+        loop { if let Some(c) = t.hub.clients().into_iter().find(|c| !known.contains(c)) { break c } tokio::time::sleep(Duration::from_millis(5)).await }
+    }).await.expect("client never attached");
     for id in 1..=20u64 { tx.send(Message::Binary(cbor::encode(&json!({"id":id,"m":"pdf.page","p":{"thread":"t1","gate":true,"big":1 << 20}})).into())).await.unwrap() }
-    for _ in 0..3000 { if t.f.log().contains("1+") { break } tokio::time::sleep(Duration::from_millis(10)).await }
-    tokio::time::sleep(Duration::from_millis(200)).await; for id in 1..=20 { t.f.open(id) }
+    // Sentinel on another thread: since WS frames are read in order, `21-` proves the loop already read and spawned all 20 gated requests before we open them.
+    tx.send(Message::Binary(cbor::encode(&json!({"id":21,"m":"pdf.page","p":{"thread":"t2"}})).into())).await.unwrap();
+    for _ in 0..3000 { if t.f.log().contains("21-") { break } tokio::time::sleep(Duration::from_millis(10)).await } t.f.at("21-");
+    for id in 1..=20 { t.f.open(id) }
     for _ in 0..3000 { if t.f.log().contains("20-") { break } tokio::time::sleep(Duration::from_millis(10)).await } t.f.at("20-");
     // nothing is read yet; chat goes on
     let mut most = 0; for n in 0..50 { assert!(t.hub.push(me, json!({"t":"chat","n":n})), "dropped before it read anything"); most = most.max(t.hub.outbox_pending(me)); tokio::time::sleep(Duration::from_millis(5)).await }
     assert!(most < 1 << 20, "{most} bytes wait in the outbox");
     let (mut got, mut chat) = (vec![], vec![]);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     while got.len() < 20 || chat.len() < 50 {
-        let m = tokio::time::timeout(Duration::from_secs(60), rx.next()).await.expect("nothing came").expect("the hub ended the connection").unwrap(); let Message::Binary(b) = m else { continue };
+        let m = tokio::time::timeout_at(deadline, rx.next()).await
+            .unwrap_or_else(|_| panic!("timed out waiting for frames: got={} chat={} attached={} outbox={} log={}", got.len(), chat.len(), t.hub.is_attached(me), t.hub.outbox_pending(me), t.f.log()))
+            .expect("the hub ended the connection").unwrap();
+        let Message::Binary(b) = m else { continue };
         // the decoder takes 512 KiB (a request's most): the filler is taken out first, whole
         let filler = b.windows(5).position(|w| w == [0x7a, 0, 0x10, 0, 0]); let thin = filler.map_or(b.to_vec(), |k| { let end = k + 5 + (1 << 20); assert!(b[k + 5..end].iter().all(|x| *x == b'x')); [&b[..k], &[0x60], &b[end..]].concat() });
         let v = cbor::decode(&thin).unwrap(); if v["t"] == "chat" { chat.push(v["n"].as_u64().unwrap()) }
-        if v["t"] == "reply" { assert!(filler.is_some()); got.push(v["id"].as_u64().unwrap()); tokio::time::sleep(Duration::from_millis(20)).await }
+        if v["t"] == "reply" && v["id"] != 21 { assert!(filler.is_some()); got.push(v["id"].as_u64().unwrap()); tokio::time::sleep(Duration::from_millis(20)).await }
     }
     assert_eq!((got, chat), ((1..=20).collect::<Vec<_>>(), (0..50).collect::<Vec<_>>())); assert!(t.hub.is_attached(me));
 }

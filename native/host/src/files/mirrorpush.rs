@@ -14,7 +14,7 @@ use std::{collections::{HashMap, HashSet, VecDeque}, path::Path, sync::Arc};
 
 /// What one request may hold, well below the 256 KB it is refused at.
 const REQUEST: usize = 180 << 10;
-/// And how many files, but for the documents of a save. The owner writes and flushes them one by one, and a request without an answer for 20 s is sent again.
+/// And how many files, but for the documents of a save. The owner flushes them all before it answers, and a request without an answer for 20 s is sent again.
 const FILES: usize = 64;
 /// The largest file whose bytes go in the request. (Of a larger one that was sent before, `farblob::upload` sends only what changed.)
 const SMALL: u64 = 32 << 10;
@@ -166,7 +166,7 @@ pub(crate) mod tests {
 
     /// What is tried, each in a project of its own.
     #[derive(Clone, Copy, PartialEq)]
-    pub enum Case { Many, Fails, Killed }
+    pub enum Case { Many, Fails, Killed, Edited }
     /// Pushes of many files, for both editors: `doc` and `part` are the endings of a design document and of a library's file.
     pub async fn many_files<P, S>(case: Case, own: &Path, here: &Path, kind: &Kind, doc: &str, part: &str, busy: Value, pull: impl Fn() -> P, push: impl Fn() -> S)
     where P: Future<Output = Result<Value, String>>, S: Future<Output = Result<Value, String>> {
@@ -224,6 +224,21 @@ pub(crate) mod tests {
             for (rel, n) in [("s1", 9), ("s2", 9), ("m1", 100 << 10), ("m2", 100 << 10), ("big", 300 << 10)] { put(here, &format!("old/{rel}.{part}"), &"o".repeat(n)) }
             let why = push().await.unwrap_err(); let mut sent = seen(here); sent.sort(); assert_eq!(sent, [1, 1, 2], "{why}"); assert!(why.starts_with("1 of 5") && why.contains("old/big"), "{why}");
             OLD.lock().unwrap().retain(|d| d != here); push().await.unwrap(); seen(here); assert!(tree(own) == tree(here));
+        }
+
+        if case == Case::Edited {
+            // a file is saved on the owner while a push that found it unchanged is being written: it is kept and is the conflict, and the others go
+            for i in 0..20 { put(here, &lib(i), &format!("before {i}")) } put(here, &d1, "before"); put(here, &d2, "before"); push().await.unwrap(); seen(here);
+            for i in 0..20 { put(here, &lib(i), &format!("mine {i}")) }
+            syncsafe::tests::EDITS.lock().unwrap().push((own.to_path_buf(), own.join(lib(6)), "theirs")); let v = push().await.unwrap(); seen(here);
+            assert_eq!((n(&v, "pushed"), v["conflict"] == true, v["conflicts"].as_array().unwrap().len(), v["conflicts"][0]["rel"].as_str()), (19, true, 1, Some(lib(6).as_str())), "{v}");
+            assert_eq!((std::fs::read_to_string(own.join(lib(6))).unwrap(), std::fs::read_to_string(own.join(lib(13))).unwrap()), ("theirs".into(), "mine 13".into()));
+            put(here, &lib(6), "theirs"); pull().await.unwrap();
+            // one of a save's two documents: neither is written
+            put(here, &d1, "mine"); put(here, &d2, "mine");
+            syncsafe::tests::EDITS.lock().unwrap().push((own.to_path_buf(), own.join(&d1), "theirs")); let v = push().await.unwrap(); seen(here);
+            assert_eq!((n(&v, "pushed"), v["conflicts"][0]["rel"].as_str()), (0, Some(d1.as_str())), "{v}");
+            assert_eq!((std::fs::read_to_string(own.join(&d1)).unwrap(), std::fs::read_to_string(own.join(&d2)).unwrap()), ("theirs".into(), "before".into()));
         }
 
         if case == Case::Killed {

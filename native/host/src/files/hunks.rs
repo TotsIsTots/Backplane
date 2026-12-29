@@ -275,6 +275,7 @@ fn seq(r: git::Ran) -> Result<String, String> { if r.code == 0 { Ok(r.out.trim()
 /// The private index a scope's diff is read through (never the thread's snapshot index: a snapshot may be running), held until the diff is read.
 async fn scope_index(cwd: &str, thread: &str) -> Result<git::OwnIndex, String> {
     let gd = seq(git::run(cwd, &["rev-parse", "--absolute-git-dir"]).await)?;
+    super::syncsafe::keep_out_of_git(&gd);
     let own = git::free_index(format!("{gd}/backplane-{}.rv.index", git::b64url(thread))).await; // a killed hub's lock would fail the add
     git::seed_in(cwd, &gd, &own.idx).await?;
     // files git does not know yet are shown as added: intent-to-add, in the private index only
@@ -633,5 +634,11 @@ mod tests {
         assert!(get(&d, "f.txt").contains("line 3 again") && get(&d, "f.txt").contains("27b"), "nothing was half applied");
         // and by id: the hunk as it was shown is no longer there
         assert!(act(&d, thread, Scope::Unstaged, "discard", 3, &t("f.txt", &ids[0], None)).await.is_err());
+    }
+
+    #[tokio::test] async fn a_temp_file_of_a_write_under_way_is_no_change_to_look_at() {
+        let d = crate::files::syncsafe::tests::a_write_under_way("hunks-temps"); let at = d.to_string_lossy().into_owned();
+        let text = scope_text(&at, "t1", Scope::Unstaged, 3).await;
+        assert!(text.contains("+++ b/a.txt") && text.contains("+++ b/lib.pretty/notes.bp-tmp-x"), "{text}"); assert!(!text.contains("bp-tmp-12-3\n"), "{text}");
     }
 }

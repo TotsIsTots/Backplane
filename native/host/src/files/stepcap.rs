@@ -1,7 +1,7 @@
 //! Git.step.capture in the hub (#2310), for a folder inside a git repository: what scripts/step.sh does there, with git started directly
 //! and only where a git is needed. Through sh a step was bp-sh, sh and some 75 more processes (18 of them git), 1.2 s after every tool call
 //! on a Windows machine with Defender on; here it is three reads at once, then `add`, `write-tree` and, when the files changed, the commit,
-//! its ref and its file list. A folder outside git (its steps in `.backplane/history.git`, the trust registry) is still the script's: `capture`
+//! its ref and its file list. In a repository without a design file even those reads are not started again until its index changes (`bare`). A folder outside git (its steps in `.backplane/history.git`, the trust registry) is still the script's: `capture`
 //! answers None for it.
 //!
 //! The answer is the script's, line for line: the step's commit, the one before (or nothing), the git dir and the top, then
@@ -69,6 +69,38 @@ type Stamp = (u64, Option<std::time::SystemTime>);
 fn stamp(p: &str) -> Option<Stamp> { let m = std::fs::metadata(p).ok()?; Some((m.len(), m.modified().ok())) }
 fn list_hash(v: &[String]) -> u64 { use std::hash::{Hash, Hasher}; let mut h = std::collections::hash_map::DefaultHasher::new(); v.hash(&mut h); h.finish() }
 
+/// A file as it was when looked at: its length, times, number on the disk and last bytes (an index ends in the sum of its content).
+#[derive(Clone, PartialEq)]
+struct Seen { len: u64, at: std::time::SystemTime, id: [i128; 3], tail: Vec<u8> }
+/// `p` now; `Some(None)`: there is none. None is doubt: it cannot be read, or was written under `QUIET` ago (or ahead of the clock), when a
+/// second write could leave the same time.
+fn seen(p: &Path) -> Option<Option<Seen>> {
+    use std::io::{ErrorKind, Read, Seek, SeekFrom};
+    const QUIET: std::time::Duration = std::time::Duration::from_secs(3); // (longer than the coarsest file time, FAT's two seconds)
+    let mut f = match std::fs::File::open(p) { Ok(f) => f, Err(e) if e.kind() == ErrorKind::NotFound => return Some(None), Err(_) => return None };
+    let m = f.metadata().ok()?; let at = m.modified().ok()?;
+    if at.elapsed().ok()? < QUIET { return None }
+    #[cfg(unix)] let id = { use std::os::unix::fs::MetadataExt; [m.ino() as i128, m.ctime() as i128, m.ctime_nsec() as i128] };
+    #[cfg(not(unix))] let id = [m.created().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos() as i128), 0, 0];
+    let mut tail = vec![]; f.seek(SeekFrom::Start(m.len().saturating_sub(32))).ok()?; f.take(32).read_to_end(&mut tail).ok()?;
+    Some(Some(Seen { len: m.len(), at, id, tail }))
+}
+/// What says that git tracks no design file and the thread has no step, read without git: the index, and `packed-refs` (the ref has no file of its
+/// own). Whoever writes them, a second hub too, they are other files then. None is doubt, and git is asked: no index, one being written, a
+/// step ref, refs kept another way (reftable), an index named in the hub's own environment.
+#[derive(Clone, PartialEq)]
+struct Bare { index: Seen, packed: Option<Seen> }
+fn bare(git_dir: &str, common: &str, reference: &str) -> Option<Bare> {
+    if git::git_env_set() || std::env::var_os("GIT_INDEX_FILE").is_some() { return None }
+    let none = |p: String| matches!(std::fs::symlink_metadata(p), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+    if !(none(format!("{git_dir}/index.lock")) && none(format!("{common}/reftable")) && none(format!("{common}/{reference}"))) { return None }
+    Some(Bare { index: seen(Path::new(&format!("{git_dir}/index")))??, packed: seen(Path::new(&format!("{common}/packed-refs")))? })
+}
+/// The threads' folders where git said both, by private index and folder. While `bare` is the same, only `design_file_near` is asked: the three
+/// git starts after every tool call in a repository of code alone told nothing new.
+static BARE: std::sync::Mutex<Option<HashMap<(String, String), Bare>>> = std::sync::Mutex::new(None);
+const BARE_MAX: usize = 1024;
+
 /// One step at a time for each private index in this hub; step.sh's lock beside it keeps out a script running there too.
 fn local_lock(idx: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
     static L: std::sync::Mutex<Option<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>> = std::sync::Mutex::new(None);
@@ -104,6 +136,12 @@ pub async fn capture(cwd: &str, name: &str) -> Option<String> {
     let pd = d.git_dir.clone();
     let reference = format!("refs/backplane/checkpoints/{name}/steps");
     let idx = format!("{pd}/backplane-{name}.steps.index");
+    // the state is read before git is asked: written meanwhile, it is another one at the next call
+    let key = (idx.clone(), cwd.to_string());
+    let was = BARE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&key).cloned());
+    let (own, common, at, dir) = (pd.clone(), d.common.clone(), reference.clone(), PathBuf::from(cwd));
+    let (now, nothing) = tokio::task::spawn_blocking(move || { let now = bare(&own, &common, &at); let same = now.is_some() && now == was; (now, same && !design_file_near(&dir)) }).await.unwrap_or((None, false));
+    if nothing { return Some(String::new()) }
     let mut pathspecs: Vec<&str> = vec![SPEC]; pathspecs.extend(ALTIUM.iter().map(|x| x.0));
     let mut ls: Vec<&str> = vec!["ls-files", "-z", "-t", "--cached", "--others", "--exclude-standard", "--"]; ls.extend(&pathspecs);
     // three reads at once: the repository's own filters (blanked for `add`), the step ref with its tree, and the design files
@@ -121,7 +159,10 @@ pub async fn capture(cwd: &str, name: &str) -> Option<String> {
         if tag == b'?' { others.push(path) } else if seen.insert(path.clone()) { cached.push(path) } // an unmerged file is listed once a stage
     }
     // nothing to step: no steps yet, no design file git tracks and none on disk near (step.sh's gate)
-    if prev.is_empty() && cached.is_empty() { let dir = PathBuf::from(cwd); if !tokio::task::spawn_blocking(move || design_file_near(&dir)).await.unwrap_or(false) { return Some(String::new()) } }
+    if prev.is_empty() && cached.is_empty() {
+        if let Some(now) = now { let mut g = BARE.lock().unwrap_or_else(|e| e.into_inner()); let m = g.get_or_insert_with(Default::default); if m.len() >= BARE_MAX { m.clear() } m.insert(key, now); }
+        let dir = PathBuf::from(cwd); if !tokio::task::spawn_blocking(move || design_file_near(&dir)).await.unwrap_or(false) { return Some(String::new()) }
+    }
     let specs = specs_of(cached.iter().chain(others.iter()).map(String::as_str));
     if specs.is_empty() { return Some(String::new()) }
     let held = local_lock(&idx); let _held = held.lock().await;
@@ -181,6 +222,52 @@ mod tests {
         let (_d, top) = crate::files::snapshot::tests::a_repo_git_warns_in("warn-step", &["b.kicad_pcb"]).await;
         let out = capture(&top, "th").await.expect("taken here"); assert_eq!(out.lines().next().map(str::len), Some(40), "{out}"); assert!(out.contains("b.kicad_pcb"), "{out}");
         assert_eq!(capture(&top, "th").await.as_deref(), Some(""), "nothing changed: no second step");
+    }
+    /// A repository with code alone, its index last written a minute ago; and git beside the hub, which `starts` does not count.
+    async fn code_only(name: &str) -> crate::plat::tmp::TempStr {
+        let d = crate::plat::tmp::dir_str(&format!("step-{name}")); std::fs::create_dir_all(format!("{d}/src")).unwrap(); std::fs::write(format!("{d}/src/main.c"), "int main(){}").unwrap();
+        for a in [&["init", "-q", "-b", "main"][..], &["config", "user.name", "t"], &["config", "user.email", "t@t"], &["add", "-A"], &["commit", "-qm", "1"]] { by_hand(&d, a); }
+        let _ = git::dirs_of(&d).await; d
+    }
+    fn by_hand(d: &str, a: &[&str]) -> String { let o = std::process::Command::new("git").args(a).current_dir(d).output().unwrap(); assert!(o.status.success(), "{a:?}: {}", String::from_utf8_lossy(&o.stderr)); String::from_utf8_lossy(&o.stdout).trim().to_string() }
+    /// Every git the hub started in `d`, those read as bytes too.
+    fn starts(d: &str) -> usize { git::STARTED.lock().unwrap().iter().filter(|x| x.0 == d && x.1.starts_with("git")).count() }
+    fn age(p: &str) { std::fs::OpenOptions::new().write(true).open(p).unwrap().set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(60)).unwrap() }
+    #[tokio::test] async fn thirty_tool_calls_in_a_repository_without_design_files_look_with_git_once() {
+        let d = code_only("thirty").await; age(&format!("{d}/.git/index")); let n = starts(&d);
+        for _ in 0..30 { assert_eq!(capture(&d, "th").await.as_deref(), Some("")); }
+        assert_eq!(starts(&d) - n, 3, "the first call's three reads");
+        // an index written this moment, or one being written, is looked at with git each time
+        std::fs::write(format!("{d}/new.c"), "").unwrap(); by_hand(&d, &["add", "new.c"]); let n = starts(&d);
+        for _ in 0..2 { assert_eq!(capture(&d, "th").await.as_deref(), Some("")); } assert_eq!(starts(&d) - n, 6);
+        age(&format!("{d}/.git/index")); capture(&d, "th").await; std::fs::write(format!("{d}/.git/index.lock"), "").unwrap(); let n = starts(&d);
+        assert_eq!(capture(&d, "th").await.as_deref(), Some("")); assert_eq!(starts(&d) - n, 3);
+    }
+    /// Whichever way it comes, the next call has it. Deeper than `design_file_near` looks, only git knows of it.
+    #[tokio::test] async fn a_design_file_that_appears_is_stepped_at_the_next_call() {
+        const DEEP: &str = "a/b/c/d/e/deep.kicad_pcb";
+        let put = |d: &str, f: &str| { let p = PathBuf::from(d).join(f); std::fs::create_dir_all(p.parent().unwrap()).unwrap(); std::fs::write(p, "(kicad_pcb)").unwrap() };
+        let mut looked = vec![];
+        for way in ["untracked", "add", "add, not on disk", "checkout", "merge", "worktree", "another hub's step", "another hub's step, packed"] {
+            let d = code_only("appears").await;
+            by_hand(&d, &["checkout", "-qb", "hw"]); put(&d, DEEP); by_hand(&d, &["add", "-A"]); by_hand(&d, &["commit", "-qm", "board"]); by_hand(&d, &["checkout", "-q", "main"]);
+            let wt = format!("{d}/.wt"); if way == "worktree" { by_hand(&d, &["worktree", "add", "-q", "-b", "side", &wt]); let _ = git::dirs_of(&wt).await; }
+            let (at, index) = if way == "worktree" { (wt.as_str(), by_hand(&wt, &["rev-parse", "--path-format=absolute", "--git-path", "index"])) } else { (&*d, format!("{d}/.git/index")) };
+            if way.starts_with("another") { put(&d, DEEP) } // too deep to begin a thread's steps, not to go on with them
+            age(&index); for _ in 0..2 { assert_eq!(capture(at, "th").await.as_deref(), Some(""), "{way}: nothing yet"); }
+            let n = starts(at); assert_eq!(capture(at, "th").await.as_deref(), Some("")); looked.push(starts(at) - n);
+            let file = match way {
+                "untracked" => { put(at, "b.kicad_pcb"); "b.kicad_pcb" }
+                "add" => { put(at, DEEP); by_hand(at, &["add", DEEP]); DEEP }
+                "add, not on disk" => { by_hand(at, &["update-index", "--add", "--cacheinfo", &format!("100644,{},{DEEP}", by_hand(at, &["rev-parse", "HEAD:src/main.c"]))]); "" }
+                "checkout" => { by_hand(at, &["checkout", "-q", "hw"]); DEEP }
+                "merge" | "worktree" => { by_hand(at, &["merge", "-q", "--no-edit", "hw"]); DEEP }
+                _ => { by_hand(at, &["update-ref", "refs/backplane/checkpoints/th/steps", "HEAD"]); if way.ends_with("packed") { by_hand(at, &["pack-refs", "--all"]); assert!(!Path::new(&format!("{d}/.git/refs/backplane/checkpoints/th/steps")).exists()); } DEEP }
+            };
+            let n = starts(at); let out = capture(at, "th").await.unwrap();
+            assert!(if file.is_empty() { starts(at) - n >= 3 } else { out.contains(file) }, "{way}: {out:?}");
+        }
+        assert_eq!(looked, [0; 8], "each was known to have nothing just before, or this proves nothing");
     }
     #[test] fn the_patterns_a_step_adds_are_the_ones_that_match() {
         assert_eq!(specs_of(["b.kicad_pcb", "s.kicad_sch", "p.kicad_pro"].into_iter()), vec![SPEC]);

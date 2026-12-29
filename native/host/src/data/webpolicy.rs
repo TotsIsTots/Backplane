@@ -67,6 +67,8 @@ fn classify(method: &str, params: &Value) -> Option<Policy> {
         | "thread.quota"
         | "thread.context.mcp"
         | "thread.create"
+        // the uberbot of a hub that has none (Create Uberbot): what it is then told goes as `bot.say` does
+        | "bot.create"
         | "thread.model"
         | "thread.move_project"
         | "thread.move_machine"
@@ -320,6 +322,26 @@ fn classify(method: &str, params: &Value) -> Option<Policy> {
 
 pub fn policy(method: &str, params: &Value) -> Policy {
     classify(method, params).unwrap_or(Policy::Denied)
+}
+
+/// Whether a paired browser may run this composer word (`/settle`); true for what is no word of the composer.
+fn may_run(word: &str) -> bool {
+    crate::session::slash_args::lookup(word).is_none() || policy("composer.run", &serde_json::json!({"text": word})) != Policy::Denied
+}
+
+/// `hello.commands` for a paired browser: a word it may not run is marked `refused`. The page offers none of those, and still knows each for a
+/// command: typed by hand it is refused in words, never taken for a message.
+pub fn browser_words(mut words: Value) -> Value {
+    for w in words.as_array_mut().into_iter().flatten() {
+        if !may_run(w["word"].as_str().unwrap_or("")) { w["refused"] = Value::Bool(true) }
+    }
+    words
+}
+
+/// `composer.complete` for a paired browser: without the words it may not run.
+pub fn browser_complete(mut reply: Value) -> Value {
+    if let Some(items) = reply["items"].as_array_mut() { items.retain(|i| may_run(i["word"].as_str().unwrap_or(""))) }
+    reply
 }
 
 /// Authorize a data/1 client request (browser or native) against both the browser
