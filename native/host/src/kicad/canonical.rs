@@ -286,6 +286,9 @@ pub fn windows_key(p: &str) -> String {
     k
 }
 
+/// What two spellings of one path share where only the text can tell (KiCad's answer against a caller's path): `/` for the separators, and on Windows any letter case.
+pub fn text_key(p: &str, windows: bool) -> String { if windows { windows_key(p).to_lowercase() } else { p.replace('\\', "/") } }
+
 /// Windows: one spelling for a path a project's results are kept under, whoever gave it: git and KiCad say `C:/p/a.kicad_pro`, a folder picker `C:\p\a.kicad_pro`.
 /// Unlike `windows_key` it is the way the hub's own paths are written there (`\`), so what is kept already is still found. Elsewhere the path as it is.
 pub fn one_spelling(p: &str) -> String { one_spelling_in(p, cfg!(windows)) }

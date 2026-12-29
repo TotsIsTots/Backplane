@@ -2586,6 +2586,17 @@ enum Msg {
     CheckAlive { pro: String },
     Tick,
 }
+impl Msg {
+    /// The project as somebody outside this actor names it; its own messages carry the session's.
+    fn asked(&mut self) -> Option<&mut String> {
+        match self {
+            Msg::Attach { pro, .. } | Msg::Show { pro, .. } | Msg::Detach { pro, .. } | Msg::Leave { pro, .. } | Msg::Warm { pro, .. } | Msg::Close { pro, .. }
+            | Msg::Restart { pro, .. } | Msg::ClientFrames { pro, .. } | Msg::LockAnswer { pro, .. } | Msg::PersonChose { pro, .. } | Msg::NoticeDismiss { pro, .. }
+            | Msg::ClientDialogs { pro, .. } | Msg::ForkSyncNow { pro } | Msg::CheckAlive { pro } | Msg::RepublishRemote { pro } => Some(pro),
+            _ => None,
+        }
+    }
+}
 
 struct Actor {
     hub: Arc<Hub>,
@@ -2820,7 +2831,7 @@ impl Actor {
             // is a hang, ended (Msg::CloseBound); every other close is the close-wait PR's
             let bound = Some((me.clone(), vs_snap.pro.clone(), vs_snap.gen, vs_snap.pid, std::time::Instant::now()));
             tokio::spawn(async move {
-                let o = raw_on(&me, &vs_snap.sock, &vs_snap.desc, "kiapi.backplane.embed.Close", json!({"mode":"CM_FAIL_IF_MODIFIED"}), CLOSE_ANSWER_WAIT_MS).await;
+                let o = close_asked(&me, &vs_snap, "CM_FAIL_IF_MODIFIED").await;
                 // refused by KiCad (a status: it became modified since it was chosen, or its task holds it): it keeps running, and is not
                 // closing any more, or every later Edit would wait on a close that never comes (closing_not_reused). No answer at all (a
                 // KiCad already going, or hung) is no refusal: the bound below takes it
@@ -3391,7 +3402,7 @@ impl Actor {
                     tokio::time::sleep(Duration::from_millis(CLOSE_REPLY_MS)).await;
                     if let Some(r) = r.lock().unwrap().take() { let _ = me.send(Msg::ClosePending { pro: p, gen: g, reply: r }); }
                 }); }
-                let o = raw_on(&me, &s.sock, &s.desc, "kiapi.backplane.embed.Close", json!({"mode": cm}), CLOSE_ANSWER_WAIT_MS).await;
+                let o = close_asked(&me, &s, cm).await;
                 let reply = reply.lock().unwrap().take();
                 // answered `exiting`: closing, and its real exit is waited for and recorded (Msg::CloseAnswered; the exit bound ends a hang).
                 // Before: a made-up exit 0 at once and a kill 800 ms later, which hid every abort and hang at exit and could cut a save
@@ -3488,7 +3499,9 @@ impl Actor {
         self.attach(client, pro, root, files, frame, container, toplevel, display, true, env, reply);
     }
 
-    fn handle(&mut self, m: Msg) {
+    fn handle(&mut self, mut m: Msg) {
+        // one project is one KiCad however its path is spelled (Windows): never a second editor beside the open one
+        if let Some(p) = m.asked() { *p = ipc::spelled_as(self.sessions.keys().map(String::as_str), p, cfg!(windows)) }
         match m {
             Msg::Attach { client, pro, root, files, frame, container, toplevel, display, wait, env, reply } => {
                 self.note_user(client);
@@ -4235,6 +4248,13 @@ pub(super) async fn ask_socket(sock: &str, desc: &str, ty: &str, msg: Value, tim
 }
 async fn raw_on(me: &mpsc::UnboundedSender<Msg>, sock: &str, desc: &str, ty: &str, msg: Value, timeout: u64) -> Value {
     raw_gated(me, sock, desc, ty, msg, timeout, "", None).await
+}
+/// The Close, every one the hub sends: KiCad's Properties panels hidden first (proppanel.rs: it crashed on them), and back when it does not close.
+async fn close_asked(me: &mpsc::UnboundedSender<Msg>, s: &Session, mode: &str) -> Value {
+    let panels = super::proppanel::hide(s.pid).await;
+    let o = raw_on(me, &s.sock, &s.desc, "kiapi.backplane.embed.Close", json!({"mode": mode}), CLOSE_ANSWER_WAIT_MS).await;
+    if o["ok"] != true { super::proppanel::show(&panels); }
+    o
 }
 async fn raw_once(me: &mpsc::UnboundedSender<Msg>, sock: &str, desc: &str, ty: &str, msg: Value, timeout: u64, client: &str) -> Value {
     let (t, r) = oneshot::channel();
@@ -6014,6 +6034,18 @@ mod tests {
         assert_ne!(runtime_session(&s.state, &s.reason, &s.stop_reason), "closedByPerson", "never the person's quit: {}", s.stop_reason);
         assert_eq!(runtime_session(&s.state, &s.reason, &s.stop_reason), "idleStopped");
         assert!(s.reopen && s.info_json()["reopen"] == json!(true), "the pane on show opens KiCad again");
+        child.stop();
+    }
+    #[cfg(windows)]
+    #[tokio::test] async fn a_pane_gets_the_open_kicad_however_its_project_is_spelled() {
+        let mut child = sleep_child(); let (mut a, _h) = test_actor().await;
+        let mut s = seq_session(child.id()); s.pro = "C:\\Work\\Amp\\amp.kicad_pro".into(); a.sessions.insert(s.pro.clone(), s);
+        for (i, p) in ["C:/Work/Amp/amp.kicad_pro", "c:\\work\\AMP\\amp.kicad_pro"].into_iter().enumerate() {
+            let (tx, _rx) = oneshot::channel();
+            a.handle(Msg::Attach { client: 0, pro: p.into(), root: "C:/Work/Amp".into(), files: Files::default(), frame: "PCB".into(), container: 9001 + i as u64, toplevel: 8001, display: String::new(), wait: false, env: Env::default(), reply: tx });
+            assert_eq!(a.sessions.len(), 1, "no second KiCad for {p}");
+            assert_eq!(a.sessions["C:\\Work\\Amp\\amp.kicad_pro"].container, 9001 + i as u64);
+        }
         child.stop();
     }
     #[tokio::test] async fn close_unanswered_after_child_exited_still_answers_closed() {

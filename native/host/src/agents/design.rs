@@ -957,7 +957,9 @@ fn open_commits() -> &'static std::sync::Mutex<std::collections::HashSet<String>
 /// matching `project.path` when present) so two `.kicad_pcb` files inside one `.kicad_pro`
 /// never silently target the wrong board. For schematics (`DOCTYPE_SCHEMATIC`), preserves
 /// hierarchical sheet selection by returning the open project schematic document.
-pub fn match_open_document(docs: &[Value], path: &str, kind: &str) -> Option<Value> {
+/// On Windows a path is one file in any letter case.
+pub fn match_open_document(docs: &[Value], path: &str, kind: &str) -> Option<Value> { match_open_document_in(docs, path, kind, cfg!(windows)) }
+fn match_open_document_in(docs: &[Value], path: &str, kind: &str, windows: bool) -> Option<Value> {
     if docs.is_empty() {
         return None;
     }
@@ -989,16 +991,15 @@ pub fn match_open_document(docs: &[Value], path: &str, kind: &str) -> Option<Val
     if !any_named {
         return (docs.len() == 1).then(|| docs[0].clone());
     }
-    let norm_dir = |p: &str| -> String {
-        p.replace('\\', "/").trim_end_matches('/').to_string()
-    };
+    let key = |p: &str| crate::files::kicad::canonical::text_key(p, windows);
+    let norm_dir = |p: &str| -> String { key(p).trim_end_matches('/').to_string() };
     let want_dir = norm_dir(dir_of(path));
     let mut name_match: Option<&Value> = None;
     for d in docs {
         let Some(bf) = d["board_filename"].as_str().filter(|s| !s.is_empty()) else {
             continue;
         };
-        if base_of(bf) != want_file {
+        if key(base_of(bf)) != key(want_file) {
             continue;
         }
         let proj_dir = norm_dir(d["project"]["path"].as_str().unwrap_or(""));
@@ -1050,6 +1051,16 @@ mod match_doc_tests {
             match_open_document(&both, "/proj/dual/main.kicad_pcb", "DOCTYPE_PCB"),
             Some(main_doc.clone())
         );
+    }
+
+    #[test]
+    fn on_windows_an_open_board_is_found_in_any_letter_case() {
+        let d = json!({"type": "DOCTYPE_PCB", "board_filename": "amp.kicad_pcb", "project": {"name": "amp", "path": "C:\\Work\\Amp\\"}});
+        for p in ["c:/work/amp/amp.kicad_pcb", "C:\\WORK\\Amp\\Amp.kicad_pcb"] {
+            assert_eq!(match_open_document_in(&[d.clone()], p, "DOCTYPE_PCB", true), Some(d.clone()), "{p}");
+            assert_eq!(match_open_document_in(&[d.clone()], p, "DOCTYPE_PCB", false), None, "{p}");
+        }
+        assert_eq!(match_open_document_in(&[d], "c:/work/amp2/amp.kicad_pcb", "DOCTYPE_PCB", true), None);
     }
 
     #[test]

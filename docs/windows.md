@@ -64,8 +64,10 @@ A debug client compiles its shaders at run time from the path of gpui's sources 
 
 - KiCad on Windows was run against real ones (Dec 29): stock 9.0.7 and 10.0.6 (picks and checks) and Backplane's own (in the pane,
   and its `project downgrade`). The export button and the release scripts were not. Known there:
-  - A Backplane KiCad attached to a second start of the client crashes about 15 s after that client closes (`wxmsw34u_core_vc_x64_custom.dll`,
-    0xc0000005). Seen with nothing unsaved only; the hub logs it as an abort at exit.
+  - Backplane's KiCad (bp.17.3) crashes as it ends (0xc0000005 in `wxmsw34u_core_vc_x64_custom.dll`, SetToolTip) when any of its editors still has its
+    Properties panel shown, also one made ready and never seen. The panel's `onShow` runs once more while it is destroyed, after its button is gone; the
+    cure is in KiCad (`properties_panel.cpp`: that handler off in the destructor). The hub hides the panels before every Close it sends
+    (`kicad/proppanel.rs`). KiCad's own Quit, and KiCad ending because it lost its window, are not covered.
   - The question whether to open a board that is open elsewhere also comes when a board of the same name from another folder is open in stock KiCad and an
     old lock file was left: stock KiCad holds no lock on Windows, so its window title is what tells (`locks.rs` `window_with`).
   - A second stock KiCad gets no API pipe, so picks for its board go nowhere, and nothing says so.

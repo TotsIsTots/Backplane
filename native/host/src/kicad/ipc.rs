@@ -225,11 +225,16 @@ fn ensure_private_sock_dir(dir: &Path) -> Result<(), String> {
 
 /// `project` as one of `known` has it. On Windows one project's path comes with `/` and with `\` and in any letter case (its board from the client, its
 /// sheets from KiCad): taken for two projects it got two KiCads, which filled both places and left "busy" for everyone.
-fn spelled_as<'a>(mut known: impl Iterator<Item = &'a str>, project: &str, windows: bool) -> String {
+pub(super) fn spelled_as<'a>(mut known: impl Iterator<Item = &'a str>, project: &str, windows: bool) -> String {
     if !windows { return project.to_string() }
-    let key = |p: &str| super::canonical::windows_key(p).to_lowercase();
+    let key = |p: &str| super::canonical::text_key(p, true);
     let k = key(project);
     known.find(|x| key(x) == k).unwrap_or(project).to_string()
+}
+/// The document `path` as the KiCad of `project` spells it: KiCad refuses to open one whose project is not its own letter for letter ("already open").
+fn doc_spelled_as(project: &str, path: &str, windows: bool) -> String {
+    let (own, ext) = (Path::new(path).with_extension("kicad_pro"), Path::new(path).extension());
+    match ext { Some(x) if own.to_str().is_some_and(|o| spelled_as([project].into_iter(), o, windows) == project) => Path::new(project).with_extension(x).to_string_lossy().into_owned(), _ => path.to_string() }
 }
 impl Actor {
     fn srv(&self, project: &str) -> Srv { self.srvs.iter().find(|s| s.project == project).cloned().unwrap_or_else(|| Srv::none(project)) } // KServe.get
@@ -688,7 +693,11 @@ impl Actor {
     fn known(&self, project: String) -> String { spelled_as(self.srvs.iter().map(|s| s.project.as_str()), &project, cfg!(windows)) }
     fn handle(&mut self, m: Msg) {
         match m {
-            Msg::Ask { client, project, env, ty, msg, deadline, reply } => { let project = self.known(project); self.env = env.clone(); self.reap_dead(); self.ask(Wt { client, project, ty, msg, env, deadline, reply }) }
+            Msg::Ask { client, project, env, ty, mut msg, deadline, reply } => {
+                let project = self.known(project);
+                if let Some(p) = msg["path"].as_str().filter(|_| ty.ends_with(".OpenDocument")).map(|p| doc_spelled_as(&project, p, cfg!(windows))) { msg["path"] = json!(p) }
+                self.env = env.clone(); self.reap_dead(); self.ask(Wt { client, project, ty, msg, env, deadline, reply })
+            }
             Msg::Raw { sock, env, ty, msg, timeout_ms, fence, reply } => {
                 if reply.is_closed() { return }
                 if let Some((proj, expected_gen)) = fence {
@@ -2328,6 +2337,12 @@ mod tests {
         for p in ["C:/Work/amp/amp.kicad_pro", "c:\\work\\AMP\\amp.kicad_pro", "\\\\?\\C:\\Work\\amp\\amp.kicad_pro", "C:\\Work/amp\\amp.kicad_pro"] { assert_eq!(spelled_as(known(), p, true), known().next().unwrap(), "{p}"); }
         assert_eq!(spelled_as(known(), "C:/Work/amp2/amp.kicad_pro", true), "C:/Work/amp2/amp.kicad_pro", "another project");
         assert_eq!(spelled_as(["/w/Amp.kicad_pro"].into_iter(), "/w/amp.kicad_pro", false), "/w/amp.kicad_pro", "two files elsewhere");
+    }
+    #[test] fn a_document_goes_to_its_kicad_as_that_kicad_spells_the_project() {
+        let pro = "C:/Work/Amp/amp.kicad_pro";
+        for (p, want) in [("c:\\work\\amp\\amp.kicad_pcb", "C:/Work/Amp/amp.kicad_pcb"), ("C:\\Work\\Amp\\AMP.kicad_sch", "C:/Work/Amp/amp.kicad_sch"), ("C:/Work/Amp/amp.kicad_pcb", "C:/Work/Amp/amp.kicad_pcb")] { assert_eq!(doc_spelled_as(pro, p, true), want) }
+        for p in ["c:\\work\\amp\\other.kicad_pcb", "C:\\Work\\Amp2\\amp.kicad_pcb"] { assert_eq!(doc_spelled_as(pro, p, true), p, "another project's: KiCad says so itself") }
+        assert_eq!(doc_spelled_as("/w/Amp.kicad_pro", "/w/amp.kicad_pcb", false), "/w/amp.kicad_pcb");
     }
     #[test] fn a_copy_runs_only_the_listed_kicad_reads() {
         for t in ["kiapi.board.commands.GetItems", "kiapi.common.commands.Ping", "kiapi.backplane.GetCapabilities"] { assert_eq!(copy_ipc_refused(true, t), None, "{t}") }

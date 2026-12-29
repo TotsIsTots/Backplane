@@ -14,6 +14,7 @@ pub mod solid;
 pub mod bom;
 pub mod canonical;
 pub mod embed;
+mod proppanel;
 pub mod remote;
 pub mod remote_embed;
 pub mod ipc;
