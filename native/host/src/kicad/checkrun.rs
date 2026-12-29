@@ -1536,7 +1536,7 @@ async fn named(hub: &Arc<Hub>, p: &Value) -> Result<String, String> {
         let mut tmp = Proj::default();
         load(hub, &pro, &mut tmp);
         let mut m = state().lock().unwrap();
-        if let Some(e) = m.get_mut(&pro) { for s in SOURCES { let (a, b) = (e.src(s), tmp.src(s)); if !a.had && b.had { std::mem::swap(a, b) } } for (k, x) in tmp.ext { e.ext.entry(k).or_insert(x); } }
+        if let Some(e) = m.get_mut(&pro) { for s in SOURCES { let (a, b) = (e.src(s), tmp.src(s)); if !a.had && b.had { std::mem::swap(a, b) } } if e.board.done.is_empty() && !e.board.busy() { e.board.done = tmp.board.done; e.board.held = tmp.board.held } for (k, x) in tmp.ext { e.ext.entry(k).or_insert(x); } }
         drop(m);
         wake();
     }
@@ -1970,6 +1970,8 @@ mod tests {
             let hold = Hold::of(&pcb);
             formal_after_drc(&hub, &pro).await; assert_eq!(rules(), [derive::UNREADABLE]);
             let mut kept = Proj::default(); load(&hub, &pro, &mut kept); assert!(kept.board.done.is_empty() && kept.board.held, "a hub started again looks again, and asks a DRC that failed of it again");
+            let was = state().lock().unwrap().remove(&pro).unwrap(); named(&hub, &json!({"project": pcb.to_string_lossy()})).await.unwrap();
+            assert!(with(&pro, |x| x.board.held && x.board.done.is_empty()).unwrap(), "as it opens the project"); state().lock().unwrap().insert(pro.clone(), was);
             if failed { state().lock().unwrap().get_mut(&pro).unwrap().drc.state = "failed".into() }
             tick(&hub).await; assert!(with(&pro, |x| x.board.held && !x.board.busy() && !x.drc.sched.demand).unwrap(), "nothing is tried while it is held");
             drop(hold); drc_ran(); // (a file's rights are part of its revision; a lock on Windows is not)
@@ -1979,6 +1981,7 @@ mod tests {
         }
         // kept with the project: a hub started again has nothing to do, another Backplane looks again
         let done = with(&pro, |x| x.board.done.clone()).unwrap(); let mut kept = Proj::default(); load(&hub, &pro, &mut kept); assert!(!done.is_empty() && kept.board.done == done && done.ends_with("0.0.0-c"));
+        state().lock().unwrap().remove(&pro); named(&hub, &json!({"project": pcb.to_string_lossy()})).await.unwrap(); assert_eq!(with(&pro, |x| x.board.done.clone()).unwrap(), done);
     }
 
     /// The board's stackup is held against the project's fab, and again when another one is chosen, without a new DRC.

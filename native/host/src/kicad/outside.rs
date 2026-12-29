@@ -60,21 +60,21 @@ fn is_board(doc: &Value, pcb: &str) -> bool {
     !dir.is_empty() && !name.is_empty() && canonical::same_file(&std::path::Path::new(dir).join(name).to_string_lossy()) == canonical::same_file(pcb)
 }
 
-/// The KiCad with this board open and the document as it names it; and whether any KiCad's API answered at all.
+/// The KiCad with this board open and the document as it names it; and whether any KiCad's API is on (one that takes the connection and then
+/// says nothing has a message open: there is nothing to turn on).
 async fn find(places: &[String], pcb: &str) -> (Option<(nng::Req, Value)>, bool) {
-    let mut answered = false;
+    let mut on = false;
     for place in places {
         let mut socks: Vec<String> = kipc::sockets_at(place).into_keys().collect(); socks.sort();
         for sock in socks {
             let Ok(Ok(mut req)) = tokio::time::timeout(WAIT, nng::Req::dial(&sock)).await else { continue };
+            on = true;
             let docs = ask(&mut req, "GetOpenDocuments", json!({"type": "DOCTYPE_PCB"})).await;
-            // (a KiCad with no board open refuses the question: its API is on all the same)
-            answered |= !matches!(&docs, Err(e) if e == "KiCad did not answer");
             let doc = docs.ok().and_then(|d| d["documents"].as_array()?.iter().find(|d| is_board(d, pcb)).cloned());
             if let Some(d) = doc { return (Some((req, d)), true) }
         }
     }
-    (None, answered)
+    (None, on)
 }
 
 /// Whether a KiCad on this machine that Backplane did not start has the board open.
@@ -89,10 +89,10 @@ pub async fn select(pcb: &str, want: Want) -> Value {
     select_at(&places(), pcb, want).await
 }
 async fn select_at(places: &[String], pcb: &str, want: Want) -> Value {
-    let (open, answered) = find(places, pcb).await;
+    let (open, on) = find(places, pcb).await;
     let Some((mut req, doc)) = open else {
         let file = pcb.to_string();
-        let off = !answered && tokio::task::spawn_blocking(move || held_elsewhere(&file)).await.unwrap_or(false);
+        let off = !on && tokio::task::spawn_blocking(move || held_elsewhere(&file)).await.unwrap_or(false);
         return if off { json!({"kicad": false, "note": "api_off"}) } else { json!({"kicad": false}) }
     };
     let said = |found: &Names, missing: &Names| json!({"kicad": true, "via": "outside", "found": found.to_json(), "not_found": missing.to_json()});
@@ -105,8 +105,11 @@ async fn select_at(places: &[String], pcb: &str, want: Want) -> Value {
 async fn show(req: &mut nng::Req, doc: &Value, pcb: &str, want: &Want) -> Result<(Names, Names), String> {
     let (file, w) = (pcb.to_string(), want.clone());
     let (ids, found, missing) = tokio::task::spawn_blocking(move || {
-        if !w.ids.is_empty() { return Ok((w.ids, w.names, Names::default())) }
-        std::fs::read(&file).map(|b| items(&b, &w.names, w.at))
+        let b = std::fs::read(&file);
+        // (ids need no file: one that cannot be read costs only what goes with a lone one)
+        let mut got = if !w.ids.is_empty() { (w.ids, w.names, Names::default()) } else { items(b.as_ref().map_err(|e| std::io::Error::new(e.kind(), e.to_string()))?, &w.names, w.at) };
+        if let (Ok(b), [one]) = (&b, &got.0[..]) { if let Some(i) = beside(b, one) { got.0.push(i) } }
+        Ok::<_, std::io::Error>(got)
     }).await.map_err(|e| e.to_string())?.map_err(|e| format!("the board could not be read: {e}"))?;
     if ids.is_empty() { return Ok((found, missing)) }
     let header = json!({"document": doc});
@@ -191,6 +194,27 @@ fn items(board: &[u8], n: &Names, at: Option<[f64; 2]>) -> (Vec<String>, Names, 
     (ids, Names { references: r, pins: p, nets: w }, Names { references: r0, pins: p0, nets: w0 })
 }
 
+/// What to select along with the pad or zone `id` on a KiCad 9 board: the reference text of the pad's part, a track, via or pad on the zone's net.
+/// KiCad 9 starts its point editor on a pad or zone selected alone, and its API then refuses everything ("KiCad is busy") until Esc is pressed.
+fn beside(board: &[u8], id: &str) -> Option<String> {
+    let whole = sexpr::mended(board);
+    let forms = sexpr::forms(&whole).unwrap_or_default();
+    let head = |f: &[u8], h: &str| f[1..].starts_with(h.as_bytes()) && f.get(1 + h.len()).is_some_and(|c| c.is_ascii_whitespace());
+    // (KiCad 10 writes 2025 and later, and does not do this)
+    if forms.iter().find(|f| head(f, "version")).and_then(|f| sexpr::parse(f).arg(0).parse::<u32>().ok())? > 20241229 { return None }
+    let has = |f: &[u8]| f.windows(id.len()).any(|w| w == id.as_bytes());
+    let f = forms.iter().find(|f| (head(f, "footprint") || head(f, "zone")) && has(f))?;
+    let x = sexpr::parse(f);
+    if head(f, "footprint") {
+        if !x.all("pad").any(|p| id_of(p).as_deref() == Some(id)) { return None }
+        return x.all("property").find(|p| p.arg(0) == "Reference").and_then(id_of);
+    }
+    if id_of(&x).as_deref() != Some(id) { return None }
+    let net = x.get("net").arg(0).to_string();
+    let track = forms.iter().filter(|f| head(f, "segment") || head(f, "arc") || head(f, "via")).map(|f| sexpr::parse(f)).find(|t| t.get("net").arg(0) == net).and_then(|t| id_of(&t));
+    track.or_else(|| forms.iter().filter(|f| head(f, "footprint")).find_map(|f| { let x = sexpr::parse(f); let p = x.all("pad").find(|p| p.get("net").arg(0) == net).and_then(id_of); p }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{super::nng::tests as stand_in, *};
@@ -223,6 +247,17 @@ mod tests {
         let (none, found, missing) = items(TEN.as_bytes(), &names(&["R9"], &["R1.7"], &["VCC"]), None);
         assert!(none.is_empty() && found.is_empty()); assert_eq!(missing, names(&["R9"], &["R1.7"], &["VCC"]));
         assert!(items(b"(kicad_pcb (footprint", &names(&["R1"], &[], &[]), None).0.is_empty(), "a board half written");
+    }
+
+    #[test] fn a_lone_pad_or_zone_on_a_kicad_9_board_gets_company() {
+        const B: &str = r#"(kicad_pcb (version 20241229) (net 1 "GND") (net 2 "SDA") (net 3 "LONE")
+          (footprint "R" (uuid "f-r1") (property "Reference" "R1" (uuid "x-r1")) (pad "1" smd rect (net 3 "LONE") (uuid "p-r1-1")))
+          (segment (start 0 0) (end 1 0) (net 2) (uuid "t-a")) (via (at 1 1) (net 1) (uuid "v-a"))
+          (zone (net 1) (net_name "GND") (uuid "z-a")) (zone (net 3) (net_name "LONE") (uuid "z-b")) (zone (net 0) (net_name "") (uuid "z-c")))"#;
+        let of = |id| beside(B.as_bytes(), id);
+        assert_eq!((of("p-r1-1").as_deref(), of("z-a").as_deref(), of("z-b").as_deref()), (Some("x-r1"), Some("v-a"), Some("p-r1-1")));
+        for id in ["f-r1", "x-r1", "t-a", "v-a", "z-c", "gone"] { assert_eq!(of(id), None, "{id}"); }
+        assert_eq!(beside(B.replace("20241229", "20260206").as_bytes(), "p-r1-1"), None, "KiCad 10 needs none");
     }
 
     #[derive(Clone, PartialEq, prost::Message)] struct Any { #[prost(string, tag = "1")] type_url: String, #[prost(bytes = "vec", tag = "2")] value: Vec<u8> }
@@ -299,5 +334,12 @@ mod tests {
         let v = select_at(&[place], &mine.to_string_lossy(), Want { ids: vec!["f-r1".into()], ..Default::default() }).await;
         assert_eq!(v, json!({"kicad": false}), "its API answers, so there is nothing to turn on"); assert_eq!(srv.await.unwrap().len(), 1);
         assert_eq!(select_at(&[], &mine.to_string_lossy(), Want::default()).await, json!({"kicad": false}), "no KiCad at all");
+    }
+    #[tokio::test] async fn a_silent_kicad_has_its_api_on() {
+        let (place, l, _dir) = stand_in::sock("silent");
+        let srv = tokio::spawn(async move { let (mut s, _) = stand_in::accept(&l).await; stand_in::read_req(&mut s).await; std::future::pending::<()>().await });
+        let (open, on) = find(&[place], "a.kicad_pcb").await; srv.abort();
+        assert!(open.is_none() && on);
+        assert!(!find(&[], "a.kicad_pcb").await.1);
     }
 }

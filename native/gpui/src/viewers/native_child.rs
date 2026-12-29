@@ -2185,6 +2185,9 @@ mod imp {
                     placer::cancel(id_of(k));
                     ShowWindowAsync(k, SW_HIDE);
                     SetParent(k, null_mut());
+                    // (once more: SetParent hides a window it moves and shows it again, and the hiding above may come in between. It would
+                    // then lie on the desktop as large as the screen, without a frame)
+                    ShowWindowAsync(k, SW_HIDE);
                 }
                 if std::env::var_os("BACKPLANE_KICAD_DEBUG").is_some() {
                     eprintln!("GPUI_LOG {}", serde_json::json!({"kicad_holder_released": {"container": c, "holder": id_of(k), "parent_now": id_of(unsafe { GetAncestor(k, GA_PARENT) })}}));

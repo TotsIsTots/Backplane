@@ -242,10 +242,11 @@ pub fn sockets_at(requested: &str) -> HashMap<String, String> {
 #[cfg(windows)]
 pub fn sockets_at(requested: &str) -> HashMap<String, String> {
     let mut out = HashMap::new();
-    let at = Path::new(requested); let (Some(dir), Some(base)) = (at.parent(), at.file_name()) else { return out };
+    // (pipe names have no letter case, and KiCad writes its temp folder as its own TEMP has it)
+    let low = requested.to_lowercase(); let at = Path::new(&low); let (Some(dir), Some(base)) = (at.parent(), at.file_name()) else { return out };
     let Ok(rd) = std::fs::read_dir(r"\\.\pipe\") else { return out };
     for e in rd.flatten() {
-        let full = e.file_name().to_string_lossy().into_owned(); let p = Path::new(&full);
+        let full = e.file_name().to_string_lossy().into_owned(); let low = full.to_lowercase(); let p = Path::new(&low);
         if p.parent() != Some(dir) { continue }
         let Some(n) = p.file_name().map(|n| n.to_string_lossy().into_owned()) else { continue };
         let fallback = n.strip_prefix("api-").and_then(|r| r.strip_suffix(".sock")).is_some_and(|d| !d.is_empty() && d.bytes().all(|c| c.is_ascii_digit()));

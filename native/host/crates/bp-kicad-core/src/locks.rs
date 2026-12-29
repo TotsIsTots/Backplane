@@ -251,7 +251,8 @@ fn held(path: &Path) -> Option<bool> {
 }
 /// Windows (bp.13, 48440e2996): KiCad holds an exclusive byte-range lock on 1 byte at 0x40000000 of the .lck for its life (the file is
 /// opened share read/write/delete, so the share mode says nothing); the test is KiCad's own FILE_LOCK::OpenForInspect (Carbon, Nov 16).
-/// An older runtime takes no such lock: its lock reads as not held (stale), as KiCad itself would take it.
+/// An older runtime takes no such lock: its lock reads as not held (stale), as KiCad itself would take it. Nor does KiCad's own 9 or 10, which
+/// does not even keep the file open: there a window of theirs with this file in its title says it is held.
 #[cfg(windows)]
 fn held(path: &Path) -> Option<bool> {
     use std::os::windows::io::AsRawHandle;
@@ -262,7 +263,7 @@ fn held(path: &Path) -> Option<bool> {
     let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
     ov.Anonymous.Anonymous.Offset = 0x4000_0000;
     let ok = unsafe { LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &mut ov) };
-    if ok != 0 { unsafe { UnlockFileEx(h, 0, 1, 0, &mut ov); } return Some(false) }
+    if ok != 0 { unsafe { UnlockFileEx(h, 0, 1, 0, &mut ov); } return Some(window_with(path).is_some()) }
     match std::io::Error::last_os_error().raw_os_error().map(|e| e as u32) { Some(ERROR_LOCK_VIOLATION) | Some(ERROR_IO_PENDING) => Some(true), _ => None }
 }
 #[cfg(not(any(unix, windows)))]
@@ -299,11 +300,41 @@ fn holder_pid(path: &Path) -> Option<u32> {
     {
         let me = std::process::id();
         let pids: Vec<u32> = rm_pids(path).into_iter().filter(|p| *p != me).collect();
-        if pids.len() <= 1 { return pids.first().copied() }
+        if pids.len() <= 1 { return pids.first().copied().or_else(|| window_with(path)) }
         return pids.iter().copied().find(|p| parent_pid_arg(&cmdline_of(*p)) != Some(me)).or_else(|| pids.first().copied());
     }
     #[allow(unreachable_code)]
     { let _ = path; None }
+}
+
+/// Whether a window title of KiCad's names the file this lock (`~NAME.kicad_pcb.lck`) is for: `NAME — PCB Editor`, `*NAME — Schematic
+/// Editor`, a sheet below as `SHEET [NAME/SHEET] — Schematic Editor`. The project window (`NAME — KiCad 10.0`) says nothing of a board or schematic.
+#[cfg(any(windows, test))]
+fn titled(title: &str, lock: &str) -> bool {
+    let Some((name, ext)) = lock.strip_prefix('~').and_then(|l| l.strip_suffix(".lck")).and_then(|l| l.rsplit_once('.')) else { return false };
+    if ext != "kicad_pcb" && title.contains(&format!(" [{name}/")) && title.ends_with(" \u{2014} Schematic Editor") { return true }
+    let Some(rest) = title.trim_start_matches('*').strip_prefix(name) else { return false };
+    rest.starts_with(" \u{2014} ") && (ext == "kicad_pro" || !rest.starts_with(" \u{2014} KiCad ")) || rest.starts_with(" [")
+}
+/// The process of a KiCad that is not Backplane's and shows the file `lock` is for.
+#[cfg(windows)]
+fn window_with(lock: &Path) -> Option<u32> {
+    use windows_sys::Win32::{Foundation::{CloseHandle, HWND, LPARAM}, System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION}, UI::WindowsAndMessaging::{EnumWindows, GetWindowTextW, GetWindowThreadProcessId}};
+    unsafe extern "system" fn each(h: HWND, out: LPARAM) -> i32 {
+        let mut t = [0u16; 1024]; let n = GetWindowTextW(h, t.as_mut_ptr(), t.len() as i32);
+        let mut pid = 0u32; if n > 0 { GetWindowThreadProcessId(h, &mut pid); (*(out as *mut Vec<(u32, String)>)).push((pid, String::from_utf16_lossy(&t[..n as usize]))); }
+        1
+    }
+    let program = |pid: u32| -> String { unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid); if h.is_null() { return String::new() }
+        let mut b = [0u16; 1024]; let mut n = b.len() as u32; let ok = QueryFullProcessImageNameW(h, 0, b.as_mut_ptr(), &mut n); CloseHandle(h);
+        if ok == 0 { String::new() } else { String::from_utf16_lossy(&b[..n as usize]).rsplit('\\').next().unwrap_or("").to_lowercase() }
+    } };
+    let name = lock.file_name()?.to_string_lossy().into_owned();
+    let mut all: Vec<(u32, String)> = vec![];
+    unsafe { EnumWindows(Some(each), &mut all as *mut Vec<(u32, String)> as LPARAM) };
+    all.into_iter().filter(|(_, t)| titled(t, &name)).map(|(p, _)| p)
+        .find(|p| matches!(program(*p).as_str(), "kicad.exe" | "pcbnew.exe" | "eeschema.exe") && parent_pid_arg(&cmdline_of(*p)).is_none())
 }
 
 /// The pids with `path` open (Restart Manager: RmStartSession, RmRegisterResources, RmGetList), [] when it cannot tell.
@@ -392,6 +423,13 @@ pub fn override_lock(doc: &str, holder: &str) {
 #[cfg(test)]
 mod tests {
     fn seen_at(host: &str, held: Option<bool>) -> Seen { Seen { user: "h".into(), host: host.into(), held, ..Default::default() } }
+    #[test] fn a_kicad_window_names_the_file_its_lock_is_for() {
+        let pcb = "~a-b.kicad_pcb.lck";
+        for t in ["a-b \u{2014} PCB Editor", "*a-b \u{2014} PCB Editor", "a-b [Read Only] \u{2014} PCB Editor"] { assert!(titled(t, pcb), "{t}"); }
+        for t in ["a-b2 \u{2014} PCB Editor", "a \u{2014} PCB Editor", "a-b \u{2014} KiCad 10.0", "a-b", ""] { assert!(!titled(t, pcb), "{t}"); }
+        let sheet = "*power [a-b/supply/power] \u{2014} Schematic Editor"; assert!(titled(sheet, "~a-b.kicad_sch.lck") && titled(sheet, "~a-b.kicad_pro.lck") && !titled(sheet, pcb) && !titled(sheet, "~b.kicad_sch.lck"));
+        assert!(titled("a-b \u{2014} Schematic Editor", "~a-b.kicad_sch.lck") && titled("a-b \u{2014} KiCad 10.0", "~a-b.kicad_pro.lck") && !titled("a-b \u{2014} PCB Editor", "a-b.kicad_pcb"));
+    }
     /// Only a lock this computer wrote and nobody holds is stale; another computer's, or one naming none, is foreign (asked, never removed).
     #[test] fn a_lock_from_another_computer_or_none_is_never_stale() {
         assert_eq!(classify(Some(&seen_at("desk", Some(false))), 1, "h", "desk"), Verdict::Stale);

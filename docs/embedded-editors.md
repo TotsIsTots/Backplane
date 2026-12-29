@@ -170,6 +170,8 @@ person started themselves, when it has the project's board open (`native/host/sr
 - KiCad's own API selects items by id, so the hub finds them in the board's file. A finding that names its items goes by those; a net's finding shows
   the net's piece nearest to it. Changes not yet saved in KiCad are not in the file: an item only there is answered as not found. A KiCad that refuses (a dialog is open in it) is `why` in the answer.
 - The schematic editor's API takes no selection. For a schematic finding the parts are selected on the board and passed on with KiCad's "Select on Schematic".
+- KiCad 9 starts its point editor on a pad or zone selected alone, and its API then refuses everything until Esc. Such a pick takes a neighbour along
+  (the part's reference text, a track or pad of the zone's net).
 - Selecting and zooming only. It is no route for an agent's edits, checks in the editor, or the pane.
 
 ## Size and layout
