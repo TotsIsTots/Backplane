@@ -3,8 +3,9 @@
 //! capacitors to ground and its differential pairs (net names), afresh at every run, so they never go stale as the board is edited.
 //!
 //!  - `decap`: every supply pin has a capacitor to ground near it, measured along the net's copper;
-//!  - `return`: a differential pair runs over an unbroken plane, on the layer next to it;
-//!  - `stitch`: where a pair changes plane with a via, a ground via is near;
+//!  - `return`: a differential pair, a clock or a `noisy` net runs over an unbroken plane, on the layer next to it;
+//!  - `stitch`: where such a signal changes plane with a via, a ground via is near;
+//!  - `edge`: it does not run along the board's edge; `loop`: a converter's switching current has a short loop, over ground (`emc.rs`);
 //!  - `skew`: the two sides of a pair are about as long, between the same two parts;
 //!  - `supply`: what the currents of a supply do in its copper (`supply.rs`): how much voltage each part is left with (`drop`) and how
 //!    warm the tracks and vias run (`heat`). Only for the currents a person or an agent declares: a board file does not say them.
@@ -42,7 +43,7 @@ pub const LABEL: &str = "Board checks";
 /// voltage NET VOLTS                the net's voltage, when its name does not say it (+3V3 does)
 /// impedance NET OHMS               what the net wants: across the pair for one side of a pair, else to the planes
 /// noisy NET [VOLTS]                it switches this far, and fast; quiet NET: it is easily disturbed (default: see `crosstalk.rs`)
-/// limit decap|return|stitch|skew MM
+/// limit decap|return|stitch|edge|loop|skew MM
 /// limit crosstalk MV               the most a quiet net may be moved
 /// limit impedance PERCENT          of what is wanted, either way
 /// limit drop PERCENT               of the supply's voltage
@@ -53,7 +54,7 @@ pub const LABEL: &str = "Board checks";
 pub const WORDS: [&str; 9] = ["load", "source", "voltage", "impedance", "noisy", "quiet", "limit", "tolerance", "auto"];
 /// Whether a rules file asks for a proved check: a line that is not one of these settings.
 pub fn has_rules(text: &str) -> bool { text.lines().filter_map(|l| l.split('#').next()?.split_whitespace().next()).any(|w| !WORDS.contains(&w)) }
-const CHECKS: [&str; 11] = ["stackup", "tolerance", "decap", "return", "stitch", "skew", "impedance", "crosstalk", "supply", "drop", "heat"];
+const CHECKS: [&str; 13] = ["stackup", "tolerance", "decap", "return", "stitch", "edge", "loop", "skew", "impedance", "crosstalk", "supply", "drop", "heat"];
 
 const MM: Z = 1_000_000;
 /// How far along a net the return path is looked at: finer than any gap between two planes a fabricator makes.
@@ -74,12 +75,14 @@ const EVERY: f64 = 0.5;
 const MOST_CUTS: usize = 1500;
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct Settings { pub decap: Z, pub ret: Z, pub stitch: Z, pub skew: Z, /* millionths of a percent, of a degree */ pub drop: Z, pub heat: Z, pub ohms: Z, pub wanted: Vec<(String, Z)>, pub noise: Z, pub noisy: Vec<(String, Option<Z>)>, pub quiet: Vec<String>, pub volts: Vec<(String, Z)>, pub loads: Vec<(String, String, Z)>, /* net, pad it comes in at, pad it goes back to ground at */ pub sources: Vec<(String, String, Option<String>)>, pub tol: Tol, pub off: Vec<(String, String)> }
+pub struct Settings { pub decap: Z, pub ret: Z, pub stitch: Z, pub skew: Z, /* beside the board's edge; a converter's loop */ pub edge: Z, pub hot: Z, /* millionths of a percent, of a degree */ pub drop: Z, pub heat: Z, pub ohms: Z, pub wanted: Vec<(String, Z)>, pub noise: Z, pub noisy: Vec<(String, Option<Z>)>, pub quiet: Vec<String>, pub volts: Vec<(String, Z)>, pub loads: Vec<(String, String, Z)>, /* net, pad it comes in at, pad it goes back to ground at */ pub sources: Vec<(String, String, Option<String>)>, pub tol: Tol, pub off: Vec<(String, String)> }
 impl Default for Settings {
     /// 10 mm from pin to capacitor; 3 mm without a plane; a ground via within 3 mm; 3.8 mm between the sides of a pair (USB 2.0's 150 mil);
+    /// 10 mm of a fast track along the board's edge, a fifteenth of a wave of 1 GHz; 10 mm from pad to pad round a converter's loop, between the
+    /// two worse placements of TI's SNVA638A (`emc.rs`);
     /// 3 % of a supply's voltage lost on the way; copper 20 °C warmer than the board round it;
     /// an impedance 15 % off (USB 2.0's and HDMI's own tolerance); 0.1 V put on a sensitive net, an eighth of a regulator's usual reference.
-    fn default() -> Self { Settings { decap: 10 * MM, ret: 3 * MM, stitch: 3 * MM, skew: 3_800_000, drop: 3 * MM, heat: 20 * MM, ohms: 15 * MM, wanted: vec![], noise: 100 * MM, noisy: vec![], quiet: vec![], volts: vec![], loads: vec![], sources: vec![], tol: Tol::default(), off: vec![] } }
+    fn default() -> Self { Settings { decap: 10 * MM, ret: 3 * MM, stitch: 3 * MM, skew: 3_800_000, edge: 10 * MM, hot: 10 * MM, drop: 3 * MM, heat: 20 * MM, ohms: 15 * MM, wanted: vec![], noise: 100 * MM, noisy: vec![], quiet: vec![], volts: vec![], loads: vec![], sources: vec![], tol: Tol::default(), off: vec![] } }
 }
 impl Settings {
     /// These checks' lines of a rules file, and what is wrong with them.
@@ -97,7 +100,7 @@ impl Settings {
                 ["noisy", n, v] => match len(v.trim_end_matches(['V', 'v'])) { Some(v) if v < 1000 * MM => s.noisy.push((n.to_string(), Some(v))), _ => errs.push(format!("line {}: noisy: {v} is not a voltage", i + 1)) },
                 ["impedance", n, z] => match len(z) { Some(z) if (10 * MM..=300 * MM).contains(&z) => s.wanted.push((n.to_string(), z)), _ => errs.push(format!("line {}: impedance: {z} is not one from 10 to 300 ohms", i + 1)) },
                 ["limit", k, v] => match (*k, len(v)) {
-                    ("decap", Some(v)) => s.decap = v, ("return", Some(v)) => s.ret = v, ("stitch", Some(v)) => s.stitch = v, ("skew", Some(v)) => s.skew = v,
+                    ("decap", Some(v)) => s.decap = v, ("return", Some(v)) => s.ret = v, ("stitch", Some(v)) => s.stitch = v, ("skew", Some(v)) => s.skew = v, ("edge", Some(v)) => s.edge = v, ("loop", Some(v)) => s.hot = v,
                     ("drop", Some(v)) => s.drop = v, ("heat", Some(v)) => s.heat = v, ("impedance", Some(v)) => s.ohms = v, ("crosstalk", Some(v)) => s.noise = v,
                     (_, None) => errs.push(format!("line {}: limit: {v} is not a number over 0", i + 1)),
                     _ => errs.push(format!("line {}: limit: no check {k}", i + 1)),
@@ -120,7 +123,7 @@ impl Settings {
 
 /// What was looked at, so an empty list can be told from nothing to check.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Checked { pub pins: usize, pub pairs: usize, pub supplies: usize, /* nets and pairs whose impedance was worked out */ pub lines: usize, /* sensitive nets looked at for crosstalk */ pub quiet: usize }
+pub struct Checked { pub pins: usize, pub pairs: usize, /* clocks and other fast nets by themselves; converters' loops */ pub fast: usize, pub loops: usize, pub supplies: usize, /* nets and pairs whose impedance was worked out */ pub lines: usize, /* sensitive nets looked at for crosstalk */ pub quiet: usize }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Unit { Ohms, /* volts lost before a part */ Lost, /* volts a net is moved by another */ Moved }
 /// One thing worked out from the copper, to be held against the same of another build of the board.
@@ -176,7 +179,12 @@ pub fn named_volts(net: &str) -> Option<f64> {
     }
     None
 }
-pub(super) fn letters(r: &str) -> &str { r.trim_end_matches(|c: char| c.is_ascii_digit()) }
+pub(super) fn letters(r: &str) -> &str {
+    let r = r.trim_end_matches(|c: char| c.is_ascii_digit());
+    // "Cin1", "Rfbt": what the part is for comes after its letter; "Conn", "Coil", "Relay" are words
+    let word = ["Con", "Coi", "Cry", "Rel", "Reg", "Led", "Lamp"].iter().any(|w| r.starts_with(w));
+    match r.char_indices().nth(1) { Some((1, c)) if c.is_ascii_lowercase() && !word && r.starts_with(['C', 'R', 'L', 'D', 'Q', 'U']) => &r[..1], _ => r }
+}
 /// A connector, test point or jumper, by its reference or its footprint's library: its supply pins pass a supply on, nothing in it
 /// switches.
 fn passes_on(r: &str, lib: &str) -> bool { matches!(letters(r), "J" | "P" | "CN" | "CON" | "X" | "TP" | "JP" | "H" | "BT" | "SW" | "F" | "FB" | "MH" | "BUS") || lib.starts_with("Connector") }
@@ -224,6 +232,13 @@ pub fn wanted(net: &str) -> Option<f64> {
 // The board's parts -----------------------------------------------------------------------------------------------------------------
 
 struct Pair { p: usize, n: usize, name: String }
+/// A fast signal whose way back matters: a pair, or a net by itself (a clock, or one a person calls noisy).
+pub(super) struct Route { pub nets: Vec<usize>, pub name: String, /* a converter's switch node */ pub switch: bool }
+impl Route {
+    fn of(x: &Pair) -> Route { Route { nets: vec![x.p, x.n], name: x.name.clone(), switch: false } }
+    pub fn pair(&self) -> bool { self.nets.len() > 1 }
+    pub fn who(&self) -> &'static str { if self.pair() { "pair" } else { "track" } }
+}
 
 /// What the checks share about a board.
 pub(super) struct View<'a> {
@@ -233,7 +248,7 @@ pub(super) struct View<'a> {
     /// pads (indices in `b.pads`) of each net
     pub pads: Vec<Vec<usize>>,
     /// ground and supply fills of each layer, with their boxes
-    planes: Vec<Vec<(Rect, &'a Fill)>>,
+    pub planes: Vec<Vec<(Rect, &'a Fill)>>,
     /// how much copper the supplies are given
     left: Left,
     /// parts left out of a check, and why
@@ -248,6 +263,11 @@ impl<'a> View<'a> {
             let net = b.model.board.pads[p.pad].net;
             pads[net].push(i);
             if p.kind.starts_with("power_") && net != 0 && !ground[net] { supply[net] = true }
+        }
+        // a converter's switch pin may be typed as a supply's: the side of its coil that switches is none
+        for (n, s) in supply.iter_mut().enumerate().filter(|(n, s)| **s && !supply_name(&b.nets[*n])) {
+            let on = |ok: &dyn Fn(&super::extract::PadRef) -> bool| pads[n].iter().any(|i: &usize| ok(&b.pads[*i]));
+            if on(&|p| letters(&b.refs[p.part]) == "L") && on(&|p| super::crosstalk::only_switch(&p.what)) { *s = false }
         }
         let mut planes = vec![vec![]; b.layers.len()];
         for f in b.model.board.fills.iter().filter(|f| ground[f.net] || supply[f.net]) {
@@ -332,7 +352,7 @@ fn reach(g: &NetGraph, from: &[usize]) -> Vec<Option<Z>> {
 }
 pub(super) fn f(v: Z) -> f64 { v as f64 / 1e6 }
 /// A length for a person, in tenths of a millimetre.
-fn len(v: Z) -> String { format!("{:.1} mm", f(v)) }
+pub(super) fn len(v: Z) -> String { format!("{:.1} mm", f(v)) }
 /// Whether a length is over its limit by enough to show in tenths of a millimetre: "10.0 mm, the limit is 10.0 mm" tells nobody anything.
 pub(super) fn over(v: Z, limit: Z) -> bool { v > limit && len(v) != len(limit) }
 pub(super) fn place(p: Pt) -> String { format!("({}, {})", mm(p.x), mm(p.y)) }
@@ -396,6 +416,11 @@ fn decap(v: &mut View, s: &Settings, out: &mut Report) {
     }
 }
 
+/// Whether a point is in the plane's opening round a via or pad on `layer`: no gap in it.
+pub(super) fn is_near(v: &View, p: Pt, layer: usize) -> bool {
+    let bd = &v.b.model.board;
+    bd.vias.iter().any(|x| x.l0 <= layer && layer <= x.l1 && dist2(x.c, p) <= (x.dia / 2 + OPENING).pow(2)) || bd.pads.iter().any(|x| x.l0 <= layer && layer <= x.l1 && Rect::new(x.r.x0 - OPENING, x.r.y0 - OPENING, x.r.x1 + OPENING, x.r.y1 + OPENING).has(p))
+}
 /// A stretch of track with no plane next to it.
 struct Bare { len: Z, at: Pt, layer: usize }
 /// The stretches of a net with no plane on a neighbouring layer, and where it runs from over one net's plane to over another's.
@@ -425,48 +450,48 @@ fn bare(v: &View, net: usize) -> (Vec<Bare>, Vec<(Pt, usize, usize, usize)>) {
     (out, splits)
 }
 
-fn return_path(v: &View, s: &Settings, pair: &Pair, out: &mut Report) {
+fn return_path(v: &View, s: &Settings, x: &Route, out: &mut Report) {
     let b = v.b;
     let (mut worst, mut splits): (Option<(Z, usize, Bare)>, Vec<(Pt, usize, usize, usize)>) = (None, vec![]);
-    for net in [pair.p, pair.n] {
+    for net in x.nets.iter().copied() {
         let (runs, cross) = bare(v, net);
         splits.extend(cross);
         let total: Z = runs.iter().map(|r| r.len).sum();
         let Some(longest) = runs.into_iter().max_by_key(|r| r.len) else { continue };
         if total > s.ret && worst.as_ref().is_none_or(|w| total > w.0) { worst = Some((total, net, longest)) }
     }
-    let fix = format!("Route the pair over an unbroken ground plane, or close the gap in the plane under it. If the signal is slow enough not to matter, `auto off return {}` in the board's .kicad_formal file ends the warning", leaf(&b.nets[pair.p]));
-    let split = splits.first().map(|(p, layer, x, y)| (*p, *layer, format!("on {} near {} it passes from over {} to over {}", b.layers[*layer], place(*p), b.nets[*x], b.nets[*y])));
+    let fix = format!("Route it over an unbroken ground plane, or close the gap in the plane under it. If the signal is slow enough not to matter, `auto off return {}` in the board's .kicad_formal file ends the warning", leaf(&b.nets[x.nets[0]]));
+    let split = splits.first().map(|(p, layer, m, n)| (*p, *layer, format!("on {} near {} it passes from over {} to over {}", b.layers[*layer], place(*p), b.nets[*m], b.nets[*n])));
     if let Some((total, net, at)) = worst {
-        out.findings.push(warn("return_path", format!("{}: no plane under part of the pair", pair.name),
+        out.findings.push(warn("return_path", format!("{}: no plane under part of the {}", x.name, x.who()),
             format!("{} runs {} with no ground or supply plane on the layer next to it; the longest stretch is on {} near {}. Its return current has to go another way round, which radiates and spoils the impedance.{}", b.nets[net], len(total), b.layers[at.layer], place(at.at), split.map_or(String::new(), |s| format!(" Also, {}.", s.2))),
-            vec![Anchor { net: b.nets[net].clone(), layer: b.layers[at.layer].clone(), ..anchor(format!("pair {} plane", b.nets[pair.p]), at.at) }], fix.clone()));
+            vec![Anchor { net: b.nets[net].clone(), layer: b.layers[at.layer].clone(), ..anchor(format!("{} {} plane", x.who(), b.nets[x.nets[0]]), at.at) }], fix.clone()));
     } else if let Some((p, layer, what)) = split {
-        out.findings.push(warn("return_path", format!("{}: crosses a split in its plane", pair.name),
-            format!("The pair has no plane that runs on under it: {what}. Its return current has to go round the gap."),
-            vec![Anchor { net: b.nets[pair.p].clone(), layer: b.layers[layer].clone(), ..anchor(format!("pair {} plane", b.nets[pair.p]), p) }], fix));
+        out.findings.push(warn("return_path", format!("{}: crosses a split in its plane", x.name),
+            format!("It has no plane that runs on under it: {what}. Its return current has to go round the gap."),
+            vec![Anchor { net: b.nets[x.nets[0]].clone(), layer: b.layers[layer].clone(), ..anchor(format!("{} {} plane", x.who(), b.nets[x.nets[0]]), p) }], fix));
     }
 }
 
-fn stitch(v: &View, s: &Settings, pair: &Pair, out: &mut Report) {
+fn stitch(v: &View, s: &Settings, x: &Route, out: &mut Report) {
     let b = v.b;
     let bd = &b.model.board;
     let ground = |l: usize| -> Vec<usize> { [l.checked_sub(1), Some(l + 1)].into_iter().flatten().filter(|k| v.planes.get(*k).is_some_and(|p| p.iter().any(|(_, f)| v.ground[f.net]))).collect() };
     let near = |c: Pt| bd.vias.iter().any(|g| v.ground[g.net] && dist2(g.c, c) <= s.stitch * s.stitch) || bd.pads.iter().any(|p| v.ground[p.net] && p.l0 < p.l1 && dist2(Pt { x: (p.r.x0 + p.r.x1) / 2, y: (p.r.y0 + p.r.y1) / 2 }, c) <= s.stitch * s.stitch);
     let mut alone: Vec<(Pt, usize)> = vec![];
-    for x in bd.vias.iter().filter(|x| x.net == pair.p || x.net == pair.n) {
-        let on: BTreeSet<usize> = b.raw_tracks.iter().filter(|t: &&Track| t.net == x.net && x.l0 <= t.layer && t.layer <= x.l1 && [t.a, t.b].iter().any(|e| dist2(*e, x.c) <= (x.dia / 2) * (x.dia / 2))).map(|t| t.layer).collect();
+    for h in bd.vias.iter().filter(|h| x.nets.contains(&h.net)) {
+        let on: BTreeSet<usize> = b.raw_tracks.iter().filter(|t: &&Track| t.net == h.net && h.l0 <= t.layer && t.layer <= h.l1 && [t.a, t.b].iter().any(|e| dist2(*e, h.c) <= (h.dia / 2) * (h.dia / 2))).map(|t| t.layer).collect();
         let (Some(l0), Some(l1)) = (on.first(), on.last()) else { continue };
         let (g0, g1) = (ground(*l0), ground(*l1));
         // the same plane on both sides of the via carries the return current on; no ground plane at all is `return_path`'s to say
         if l0 == l1 || g0.is_empty() || g1.is_empty() || g0.iter().any(|g| g1.contains(g)) { continue }
-        if !near(x.c) { alone.push((x.c, x.net)) }
+        if !near(h.c) { alone.push((h.c, h.net)) }
     }
     let Some((at, net)) = alone.first().copied() else { return };
-    out.findings.push(warn("stitching", format!("{}: no ground via at its layer change", pair.name),
-        format!("{} no ground via or through pad within {}: {}. The return current changes plane there too, and needs its own way down.", if alone.len() == 1 { "A via of the pair has".into() } else { format!("{} vias of the pair have", alone.len()) }, len(s.stitch), some(&alone.iter().map(|a| place(a.0)).collect::<Vec<_>>(), 4)),
-        vec![Anchor { net: b.nets[net].clone(), ..anchor(format!("pair {} vias", b.nets[pair.p]), at) }],
-        "Put a ground via beside each via of the pair, joining the ground planes of both layers".into()));
+    out.findings.push(warn("stitching", format!("{}: no ground via at its layer change", x.name),
+        format!("{} no ground via or through pad within {}: {}. The return current changes plane there too, and needs its own way down.", if alone.len() == 1 { format!("A via of the {} has", x.who()) } else { format!("{} vias of the {} have", alone.len(), x.who()) }, len(s.stitch), some(&alone.iter().map(|a| place(a.0)).collect::<Vec<_>>(), 4)),
+        vec![Anchor { net: b.nets[net].clone(), ..anchor(format!("{} {} vias", x.who(), b.nets[x.nets[0]]), at) }],
+        format!("Put a ground via beside each via of the {}, joining the ground planes of both layers", x.who())));
 }
 
 fn skew(v: &mut View, s: &Settings, pair: &Pair, out: &mut Report) {
@@ -952,6 +977,22 @@ fn copper(v: &mut View, s: &Settings, pairs: &[Pair], held: bool, out: &mut Repo
     supply(v, s, out, errs);
     all
 }
+/// What the way back of a signal's current is checked for. A switching node's is its converter's loop, which `loop` looks at.
+fn way(v: &View, s: &Settings, rim: &[(Pt, Pt)], x: &Route, names: &[&str], out: &mut Report) {
+    if !x.switch && s.on("return", names) { return_path(v, s, x, out) }
+    if !x.switch && s.on("stitch", names) { stitch(v, s, x, out) }
+    if s.on("edge", names) && (v.b.stacked || v.b.layers.len() == 2) { super::emc::edge(v, s, rim, x, out) }
+}
+/// Fast nets that are no pair: clocks, switching nodes, and what a person calls noisy (and not what they call quiet).
+fn singles(v: &View, s: &Settings, pairs: &[Pair]) -> Vec<Route> {
+    let of = super::crosstalk::by_part(v);
+    let told: Vec<usize> = s.noisy.iter().filter_map(|(n, _)| v.net(n)).collect();
+    let quiet: Vec<usize> = s.quiet.iter().filter_map(|n| v.net(n)).collect();
+    (1..v.b.nets.len()).filter(|n| !quiet.contains(n) && !pairs.iter().any(|p| p.p == *n || p.n == *n)).filter_map(|n| {
+        let switch = super::crosstalk::switching(v, n, &of);
+        (switch || told.contains(&n) || super::crosstalk::clock(v, n)).then(|| Route { nets: vec![n], name: leaf(&v.b.nets[n]).to_string(), switch })
+    }).collect()
+}
 /// The same, with the board held against the builds of the fab that makes it.
 pub fn check_for(b: &Pcb, text: &str, fab: Option<&Fab>) -> Report {
     let (mut s, mut errs) = Settings::read(text);
@@ -968,13 +1009,21 @@ pub fn check_for(b: &Pcb, text: &str, fab: Option<&Fab>) -> Report {
     if poured {
         decap(&mut v, &s, &mut out);
         let pairs = v.pairs();
+        let rim = super::emc::rim(b);
         for pair in &pairs {
             let names = [b.nets[pair.p].as_str(), b.nets[pair.n].as_str()];
             out.checked.pairs += 1;
-            if s.on("return", &names) { return_path(&v, &s, pair, &mut out) }
-            if s.on("stitch", &names) { stitch(&v, &s, pair, &mut out) }
+            way(&v, &s, &rim, &Route::of(pair), &names, &mut out);
             if s.on("skew", &names) { skew(&mut v, &s, pair, &mut out) }
         }
+        for x in singles(&v, &s, &pairs) {
+            let name = b.nets[x.nets[0]].as_str();
+            out.checked.fast += 1;
+            way(&v, &s, &rim, &x, &[name], &mut out);
+        }
+        // how deep the planes lie is what the edge is judged by
+        if !b.stacked && b.layers.len() > 2 && s.on("edge", &[]) && !rim.is_empty() && out.checked.pairs + out.checked.fast > 0 { v.skipped.push("edge: the board file has no stackup (File, Board Setup, Physical Stackup)".into()) }
+        super::emc::loops(&mut v, &s, &mut out);
         let all = copper(&mut v, &s, &pairs, made.is_some(), &mut out, &mut errs);
         if let (Some(x), None) = (fab, &made) { if b.layers.len() > 2 && !out.figures.is_empty() { v.skipped.push(format!("stackup: no published one of the fab ({}) for {} layers and {:.1} mm is known here", x.id, b.layers.len(), f(b.thickness))) } }
         if let Some(m) = &made {
@@ -1002,7 +1051,7 @@ pub fn check_for(b: &Pcb, text: &str, fab: Option<&Fab>) -> Report {
                 &format!("Add a line `load REF NET MA` for each part that draws from a supply, with its maximum supply current from the datasheet, to the .kicad_formal file beside the board (same name as the .kicad_pcb).{} `auto off supply` ends this note", if unfed.is_empty() { "" } else { " Say where a supply comes in, and where its current goes back to ground, with `source NET REF.PAD GROUND.PAD`." })))
         }
     }
-    if !errs.is_empty() { out.findings.push(note("rules", "warning", "Lines of the .kicad_formal file are not used", errs.join("; "), "Correct the lines: `load REF NET MA`, `source NET REF.PAD GROUND.PAD`, `voltage NET VOLTS`, `impedance NET OHMS`, `noisy NET VOLTS`, `quiet NET`, `limit decap|return|stitch|skew MM`, `limit drop|impedance PERCENT`, `limit heat DEGREES`, `limit crosstalk MV`, `tolerance track|laminate|er PERCENT`, `auto off CHECK NAME`")) }
+    if !errs.is_empty() { out.findings.push(note("rules", "warning", "Lines of the .kicad_formal file are not used", errs.join("; "), "Correct the lines: `load REF NET MA`, `source NET REF.PAD GROUND.PAD`, `voltage NET VOLTS`, `impedance NET OHMS`, `noisy NET VOLTS`, `quiet NET`, `limit decap|return|stitch|edge|loop|skew MM`, `limit drop|impedance PERCENT`, `limit heat DEGREES`, `limit crosstalk MV`, `tolerance track|laminate|er PERCENT`, `auto off CHECK NAME`")) }
     v.skipped.sort(); v.skipped.dedup();
     if !v.skipped.is_empty() { out.findings.push(note("not_checked", "info", "Not everything could be checked", format!("{}.", some(&v.skipped, 8)), "")) }
     // names as KiCad shows them; the anchors keep the files' own, which find the net

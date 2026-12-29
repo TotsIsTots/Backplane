@@ -1356,7 +1356,7 @@ async fn formal_after_drc(hub: &Arc<Hub>, pro: &str) {
     }
     match report {
         Some(r) if !r.idle() => {
-            let meta = json!({"label": derive::LABEL, "checked": {"pins": r.checked.pins, "pairs": r.checked.pairs, "supplies": r.checked.supplies}});
+            let meta = json!({"label": derive::LABEL, "checked": {"pins": r.checked.pins, "pairs": r.checked.pairs, "fast": r.checked.fast, "loops": r.checked.loops, "supplies": r.checked.supplies}});
             let _ = set_findings(hub, pro, derive::SOURCE, r.findings, meta).await;
         }
         Some(_) => drop_source(hub, pro, derive::SOURCE).await,

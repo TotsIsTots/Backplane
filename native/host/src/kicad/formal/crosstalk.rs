@@ -27,14 +27,16 @@ const SWITCH: f64 = 5.0;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Quiet { Feedback, Crystal, Analog, Told }
 /// The words of a name, digits and signs at their end aside: "Net-(U16-FB)" has FB last.
-fn words(name: &str) -> Vec<String> { name.to_ascii_uppercase().split(|c: char| !c.is_ascii_alphanumeric()).map(|w| w.trim_end_matches(|c: char| c.is_ascii_digit()).to_string()).filter(|w| !w.is_empty()).collect() }
+pub(super) fn words(name: &str) -> Vec<String> { name.to_ascii_uppercase().split(|c: char| !c.is_ascii_alphanumeric()).map(|w| w.trim_end_matches(|c: char| c.is_ascii_digit()).to_string()).filter(|w| !w.is_empty()).collect() }
 fn is_clock(name: &str) -> bool {
     let ws = words(name);
     // (a debugger's clock stands still in use)
     let Some(w) = ws.last() else { return false };
     (["CLK", "SCK", "CLOCK", "CLKOUT", "PWM"].iter().any(|k| w.ends_with(k)) || w.starts_with("PWM")) && !["SWCLK", "SWDCLK", "TCLK", "DSCLK"].iter().any(|k| w.ends_with(k))
 }
-fn is_switch(pin: &str) -> bool { matches!(words(pin).join("_").as_str(), "SW" | "LX" | "PH" | "PHASE" | "VSW" | "SWN" | "SWITCH" | "OUT" | "VOUT" | "DRAIN") }
+fn is_switch(pin: &str) -> bool { matches!(words(pin).join("_").as_str(), "L" | "OUT" | "VOUT" | "DRAIN") || only_switch(pin) }
+/// A name only a switch pin has: some symbols call it a supply pin.
+pub(super) fn only_switch(pin: &str) -> bool { matches!(words(pin).join("_").as_str(), "SW" | "LX" | "PH" | "PHASE" | "VSW" | "SWN" | "SWITCH") }
 /// What a regulator's or converter's pin is by its name; "RT/CLK" too, as nothing else is called so.
 fn sensitive(pin: &str) -> Option<Quiet> {
     let one = |p: &str| match p.trim_end_matches(['+', '-']).trim_end_matches(|c: char| c.is_ascii_digit()) {
@@ -50,14 +52,27 @@ fn unnamed(net: &str) -> bool { net.starts_with("Net-(") }
 
 struct Loud { net: usize, volts: f64, /* the voltage is a guess */ guess: bool, what: &'static str }
 fn is_crystal(v: &View, pad: usize) -> bool { let lib = &v.b.libs[v.b.pads[pad].part]; letters(v.part(pad)) == "Y" || lib.starts_with("Crystal") }
+/// The board's pads by their part.
+pub(super) fn by_part(v: &View) -> HashMap<usize, Vec<usize>> { let mut of: HashMap<usize, Vec<usize>> = HashMap::new(); for (i, p) in v.b.pads.iter().enumerate() { of.entry(p.part).or_default().push(i) } of }
+/// Whether a net is a clock or PWM by its name, or, unnamed, by a pin's.
+fn ticks(v: &View, net: usize) -> bool {
+    let name = &v.b.nets[net];
+    if !unnamed(name) { return is_clock(leaf(name)) }
+    v.pads[net].iter().filter(|i| letters(v.part(**i)) == "U").any(|i| { let p = &v.b.pads[*i].what; is_clock(p) && !p.contains('/') })
+}
+/// A clock that runs while the board does; PWM is left out: its edges are as fast, but too few to a second to matter from afar.
+pub(super) fn clock(v: &View, net: usize) -> bool {
+    let pwm = |n: &str| words(n).last().is_some_and(|w| w.contains("PWM"));
+    !v.ground[net] && !v.supply[net] && ticks(v, net) && !pwm(leaf(&v.b.nets[net])) && !v.pads[net].iter().any(|i| is_crystal(v, *i) || pwm(&v.b.pads[*i].what))
+}
 /// Whether a capacitor joins the net to ground or a supply.
 fn held(v: &View, net: usize, of: &HashMap<usize, Vec<usize>>) -> bool {
     v.pads[net].iter().any(|i| letters(v.part(*i)) == "C" && of[&v.b.pads[*i].part].iter().any(|k| { let n = v.net_of(*k); n != net && (v.ground[n] || (v.supply[n] && !switching(v, n, of))) }))
 }
 /// The side of a converter's coil that switches: the coil and the chip's switch pin meet there, and no capacitor to ground.
-fn switching(v: &View, net: usize, of: &HashMap<usize, Vec<usize>>) -> bool {
+pub(super) fn switching(v: &View, net: usize, of: &HashMap<usize, Vec<usize>>) -> bool {
     let b = v.b;
-    let chip = |i: usize| letters(v.part(i)) == "U" && !b.pads[i].kind.starts_with("power_in") && is_switch(&b.pads[i].what);
+    let chip = |i: usize| letters(v.part(i)) == "U" && is_switch(&b.pads[i].what) && (!b.pads[i].kind.starts_with("power_in") || only_switch(&b.pads[i].what));
     !v.ground[net] && v.pads[net].iter().any(|i| chip(*i))
         && v.pads[net].iter().any(|i| letters(v.part(*i)) == "L" && of[&b.pads[*i].part].iter().any(|k| { let n = v.net_of(*k); n != net && n != 0 }))
         && !v.pads[net].iter().any(|i| letters(v.part(*i)) == "C" && of[&b.pads[*i].part].iter().any(|k| v.ground[v.net_of(*k)]))
@@ -141,8 +156,7 @@ fn mv(v: f64) -> String { if v < 0.9995 { format!("{:.0} mV", v * 1e3) } else { 
 
 pub(super) fn check(v: &mut View, s: &Settings, out: &mut Report, errs: &mut Vec<String>) {
     let b = v.b;
-    let mut of: HashMap<usize, Vec<usize>> = HashMap::new();
-    for (i, p) in b.pads.iter().enumerate() { of.entry(p.part).or_default().push(i) }
+    let of = by_part(v);
     let mut told: BTreeMap<usize, Option<f64>> = BTreeMap::new();
     for (n, u) in &s.noisy { match v.net(n) { Some(net) => { told.insert(net, u.map(f)); } None => errs.push(format!("noisy {n}: no such net")) } }
     let mut meek: Vec<usize> = vec![];
@@ -168,8 +182,7 @@ pub(super) fn check(v: &mut View, s: &Settings, out: &mut Report, errs: &mut Vec
         }
         if v.supply[net] { continue }
         if v.pads[net].iter().any(|i| is_crystal(v, *i)) { if chips().next().is_some() { quiet.push((net, Quiet::Crystal)) } continue }
-        let clock = if unnamed(name) { chips().any(|p| is_clock(&p.what) && !p.what.contains('/')) } else { is_clock(leaf(name)) };
-        if clock { loud.push(Loud { net, volts: volts.get(&net).copied().unwrap_or(LOGIC), guess: false, what: "a clock" }); continue }
+        if ticks(v, net) { loud.push(Loud { net, volts: volts.get(&net).copied().unwrap_or(LOGIC), guess: false, what: "a clock" }); continue }
         let kind = chips().find_map(|p| sensitive(&p.what)).or_else(|| if unnamed(name) { None } else { is_analog(leaf(name)).then_some(Quiet::Analog) });
         // an analog net an output drives is held by it
         match kind { Some(q) if !held(v, net, &of) && !(q == Quiet::Analog && chips().any(|p| p.kind.starts_with("output"))) => quiet.push((net, q)), _ => {} }

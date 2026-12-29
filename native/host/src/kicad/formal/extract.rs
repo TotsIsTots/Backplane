@@ -57,6 +57,8 @@ pub struct Pcb {
     pub drills: Vec<Z>,
     /// Edge.Cuts rectangles: the outline and milled slots drawn as rectangles or as four lines
     pub edge_rects: Vec<Rect>,
+    /// everything drawn on Edge.Cuts, the footprints' too, as straight pieces: the outline, slots and cut-outs
+    pub edges: Vec<(Pt, Pt)>,
     pub thickness: Z,
     /// each copper layer's thickness and how deep it lies, from the board's stackup (1 oz, evenly spaced, without one)
     pub copper: Vec<Z>,
@@ -194,6 +196,7 @@ pub fn pcb(bytes: &[u8]) -> Option<Pcb> {
             "gr_line" if x.attr("layer") == "Edge.Cuts" => edge_lines.push((xy(x.get("start")), xy(x.get("end")))),
             _ => {}
         }
+        if x.attr("layer") == "Edge.Cuts" { b.edges.extend(outline(&x)) }
     }
     b.edge_rects.extend(rects_of_lines(&edge_lines));
     if b.layers.is_empty() { return None }
@@ -227,6 +230,43 @@ const MASK: (f64, f64) = (0.01, 3.3);
 /// 1 oz copper.
 const OUNCE: Z = 35_000;
 
+/// A drawn shape as straight pieces, round ones to a few hundredths of a millimetre at a board's size.
+fn outline(g: &Sx) -> Vec<(Pt, Pt)> {
+    const TURN: f64 = std::f64::consts::TAU;
+    let at = |n: &str| xy(g.get(n));
+    // round `c` from the angle of `s`, by `by`
+    let round = |c: (f64, f64), s: Pt, by: f64| -> Vec<Pt> {
+        let (dx, dy) = (s.x as f64 - c.0, s.y as f64 - c.1);
+        let n = (by.abs() / TURN * 64.0).ceil().max(1.0) as usize;
+        (0..=n).map(|k| { let (sin, cos) = (by * k as f64 / n as f64).sin_cos(); pt((c.0 + dx * cos - dy * sin).round() as Z, (c.1 + dx * sin + dy * cos).round() as Z) }).collect()
+    };
+    let ps: Vec<Pt> = match g.name().get(3..) {
+        Some("line") => vec![at("start"), at("end")],
+        Some("rect") => { let (s, e) = (at("start"), at("end")); vec![s, pt(e.x, s.y), e, pt(s.x, e.y), s] }
+        Some("circle") => { let c = at("center"); round((c.x as f64, c.y as f64), at("end"), TURN) }
+        Some("poly") => { let mut v: Vec<Pt> = g.get("pts").all("xy").map(xy).collect(); v.extend(v.first().copied()); v }
+        Some("curve") => {
+            let c: Vec<Pt> = g.get("pts").all("xy").map(xy).collect();
+            let [a, b, d, e] = c[..] else { return vec![] };
+            (0..=32).map(|k| { let t = k as f64 / 32.0; let u = 1.0 - t; let of = |a: Z, b: Z, d: Z, e: Z| (u * u * u * a as f64 + 3.0 * u * u * t * b as f64 + 3.0 * u * t * t * d as f64 + t * t * t * e as f64).round() as Z; pt(of(a.x, b.x, d.x, e.x), of(a.y, b.y, d.y, e.y)) }).collect()
+        }
+        Some("arc") => {
+            let (s, m, e) = (at("start"), at("mid"), at("end"));
+            // the circle through the three; three in a line are a line
+            let (bx, by, cx, cy) = ((m.x - s.x) as f64, (m.y - s.y) as f64, (e.x - s.x) as f64, (e.y - s.y) as f64);
+            let d = 2.0 * (bx * cy - by * cx);
+            if d.abs() < 1.0 { vec![s, e] } else {
+                let (b2, c2) = (bx * bx + by * by, cx * cx + cy * cy);
+                let c = (s.x as f64 + (cy * b2 - by * c2) / d, s.y as f64 + (bx * c2 - cx * b2) / d);
+                let angle = |p: Pt| (p.y as f64 - c.1).atan2(p.x as f64 - c.0);
+                let (to, mid) = ((angle(e) - angle(s)).rem_euclid(TURN), (angle(m) - angle(s)).rem_euclid(TURN));
+                round(c, s, if mid <= to { to } else { to - TURN })
+            }
+        }
+        _ => vec![],
+    };
+    ps.windows(2).map(|w| (w[0], w[1])).collect()
+}
 /// Rectangles drawn as four axis-aligned Edge.Cuts lines (a milled slot is usually drawn so).
 fn rects_of_lines(ls: &[(Pt, Pt)]) -> Vec<Rect> {
     let has = |a: Pt, b: Pt| ls.iter().any(|l| (l.0 == a && l.1 == b) || (l.0 == b && l.1 == a));
@@ -250,6 +290,7 @@ fn footprint(b: &mut Pcb, x: &Sx, table: &HashMap<String, String>) {
     let fp_index = b.refs.len();
     b.refs.push(refd.clone());
     b.libs.push(x.arg(0).to_string());
+    for g in x.args().iter().filter(|g| g.name().starts_with("fp_") && g.attr("layer") == "Edge.Cuts") { b.edges.extend(outline(g).into_iter().map(|(p, q)| (pl.put(p), pl.put(q)))) }
     let back = x.attr("layer") == "B.Cu";
     let last = b.layers.len() - 1;
     for p in x.all("pad") {

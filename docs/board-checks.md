@@ -9,8 +9,10 @@ board file itself, at every run, so they follow the board as it is saved. The fi
 | check | what it looks for | default limit |
 |---|---|---|
 | `decap` | a part's supply pin with no capacitor to ground near it, along the copper (not in a straight line) | 10 mm |
-| `return` | a differential pair with no ground or supply plane on the layer next to it, or crossing from one plane to another | 3 mm in all; any split |
-| `stitch` | a pair's via that changes ground plane with no ground via or through pad beside it | 3 mm |
+| `return` | a differential pair, a clock or a net called `noisy` with no ground or supply plane on the layer next to it, or crossing from one plane to another | 3 mm in all; any split |
+| `stitch` | a via of such a signal that changes ground plane with no ground via or through pad beside it | 3 mm |
+| `edge` | such a signal, or a converter's switching node, running along the board's edge, nearer to the end of its plane than the plane is deep | 10 mm of it |
+| `loop` | a converter whose switching current runs a long way between its parts, or with no ground on the layer under them | 10 mm in all, pad to pad |
 | `skew` | the two sides of a pair differing in length between the same two parts | 3.8 mm (USB 2.0) |
 | `impedance` | a fast pair whose tracks do not have the impedance its interface wants, for more than 10 mm | 15 % either way |
 | `stackup` | a stackup in the board file that the project's fab does not make, when that changes what the checks of the copper find | - |
@@ -24,6 +26,26 @@ board file itself, at every run, so they follow the board as it is saved. The fi
 track width that would be right. A board file does not say what a part draws, so `drop` and `heat` wait for currents: until there are some,
 one note says which supplies could be checked, and which of them need a `source` line too. An agent can fill them in from the datasheets. With them, a note lists the voltage each
 part is left with and the warmest copper of each supply, also when all is well.
+
+## What radiates
+
+`return`, `stitch`, `edge` and `loop` are the parts of a layout that most often fail an emissions test (`formal/emc.rs`). None of them says
+how much a board radiates: that takes its cables, its case and how fast its edges are. They say where it is easily made to radiate less.
+
+- Clocks are nets named CLK, SCK, CLOCK and the like (or, unnamed, on a pin so named); a debugger's clock, PWM and crystals are not among
+  them. `noisy NET` adds a net to these checks, `quiet NET` takes one out.
+- `edge`: a track nearer to the end of its plane than the plane is deep. Measured on a test board, a track at 0.6 of that depth drove 17.6 dB
+  more current into the board as an antenna than one in the middle, at 1.7 of it 13 dB
+  ([IEEE EMC 2000](https://cecas.clemson.edu/cvel/pdf/EMCS00-135.pdf)), and the same laboratory advises
+  [at least one depth](https://cecas.clemson.edu/cvel/emc/FAQ/question-pcbdes06.html). Ground copper between track and edge, with vias to
+  ground within the `stitch` limit, ends it. Cut-outs up to 10 mm across are holes, not edges. Without a stackup in the file, boards of more than two layers are not looked at.
+- `loop`: at every edge the current jumps between a converter's switches and one capacitor: the input's when it steps down, the output's when
+  it steps up, both when it does either. The loop is that capacitor, the chip, and the diode when there is one, and its length the sum of the straight
+  ways from pad to pad; the nearest capacitor counts, electrolytic and tantalum ones aside. In
+  [Texas Instruments' measurements](https://www.ti.com/lit/an/snva638a/snva638a.pdf) a capacitor 2 mm from the chip gave the switching node a spike of 2.5 V, one 6 mm
+  away 6.1 V, and cutting the ground under the loop cost 6 dB. The limit of 10 mm is ours, between its placements. A longer switching node made less than 1 dB there, so nothing is said of that.
+- A converter is known by its coil and the names of its chip's pins (`SW`, `VIN`, `VOUT`, ...). One whose transistors are parts of
+  their own is named among what could not be checked; one whose board file has no pin names (KiCad 5) is not seen.
 
 ## The fab's stackup
 
@@ -85,7 +107,7 @@ voltage VBUS 5            # a supply's voltage, when its name does not say it (+
 impedance CLK_P 100       # ohms across the pair; for a net that is no pair (an antenna's), to the planes
 noisy MOTOR_A 24          # this net switches fast, by 24 V (3.3 V without a figure)
 quiet STRAIN              # this net is easily disturbed
-limit decap 4             # decap, return, stitch or skew, in mm
+limit decap 4             # decap, return, stitch, edge, loop or skew, in mm
 limit drop 2              # percent of the supply's voltage
 limit heat 10             # °C
 limit impedance 10        # percent, either way
