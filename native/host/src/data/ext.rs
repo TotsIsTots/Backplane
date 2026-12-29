@@ -1144,17 +1144,19 @@ fn entries_of(text: &str) -> Vec<Value> {
         Some(json!({"dir":k.starts_with('d'),"size":size.parse::<u64>().unwrap_or(0),"name":name})) }).collect()
 }
 async fn viewer_files(hub: &Hub, thread: &str, root: &str) -> Value {
-    use crate::files::kicad::{boards, gerber, histsteps, project};
+    use crate::files::kicad::{boards, gerber, histsteps, project, system};
     let r = root.to_string();
-    let (f, default, list, eb, gerbers) = crate::files::reach::blocking(move || {
+    let (f, default, list, eb, gerbers, systems) = crate::files::reach::blocking(move || {
         let f = project::read(&r);
         let default = boards::default_board(&r, &f.pcb);
-        let list = boards::pick(&boards::find(std::path::Path::new(&r)), &default);
-        (f, default, list, project::backends(&r), gerber::has_gerbers(std::path::Path::new(&r)))
+        let at = std::path::Path::new(&r);
+        let (all, sys) = boards::find_with_systems(at);
+        let list = boards::pick(&all, &default);
+        (f, default, list, project::backends(&r), gerber::has_gerbers(at), system::wire(at, &system::systems(at, &sys)))
     }).await;
     let default = default.as_str();
     let active = histsteps::active_board(hub, thread, root, &list).await;
-    json!({"root":root,"pro":f.pro,"pcb":f.pcb,"sch":f.sch,"cad":eb.active,"edaBackends":eb.available,
+    json!({"systems":systems,"root":root,"pro":f.pro,"pcb":f.pcb,"sch":f.sch,"cad":eb.active,"edaBackends":eb.available,
         "sexcrandr":true,"boards":machines::board_rows(root, &list, default),"activeBoard":active,"hasGerbers":gerbers})
 }
 
@@ -1170,6 +1172,7 @@ async fn viewers(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser: b
                 let list: Vec<String> = r["board_list"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
                 v["boards"] = machines::board_rows(&root, &list, s(&r, "board_default"));
                 v["activeBoard"] = json!(s(&r, "activeBoard"));
+                v["systems"] = if r["systems"].is_array() { r["systems"].clone() } else { json!([]) }; // a hub from before them sends none
                 v["hasGerbers"] = json!(false); Ok(v) }
             "viewer.refs" | "viewer.compare" if machines::is_far(th) => Err(err("That is shown on its own machine only for now.")),
             "mech.list" if machines::is_far(th) => {
@@ -1304,15 +1307,19 @@ async fn viewers(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser: b
                 } else {
                     let root = design_of(hub, th).await?;
                     // (dozens of looks: on a thread that may wait, so a slow drive holds only this request)
-                    let (src, findings) = crate::files::reach::blocking(move || {
+                    // `system: true`: the app has the System page; one that does not say so gets no row it cannot open
+                    let ask = p["system"] == true;
+                    let (src, findings, system) = crate::files::reach::blocking(move || {
+                        let at = std::path::Path::new(&root);
+                        let system = ask && { let f = crate::files::kicad::system::found(at); !crate::files::kicad::system::systems(at, &f).is_empty() };
                         let src = crate::present::viewer::rail_sources(&root);
                         let findings = if src.board || src.schematic { crate::files::kicad::checkrun::open_findings(&root) } else { (0, false) };
-                        (src, findings)
+                        (src, findings, system)
                     }).await;
                     (
                         rail(RailInput { board: src.board, schematic: src.schematic, mech: src.mech, gerbers: src.gerbers, simulation: false, altium: src.altium, page, diff, no_project: false,
-                            findings, ..Default::default() }),
-                        json!({"board": src.board, "schematic": src.schematic, "mech": src.mech, "gerbers": src.gerbers}),
+                            findings, system, ..Default::default() }),
+                        json!({"board": src.board, "schematic": src.schematic, "mech": src.mech, "gerbers": src.gerbers, "system": system}),
                     )
                 };
                 // the same live signals the desktop's rail carries (present/thread.rs): the files the thread changed, a loaded browser page

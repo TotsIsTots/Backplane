@@ -38,6 +38,7 @@ import { SubViewPane } from "./sub-view";
 import { draftWithEdit, parseQueue, queueActParams, queueEditText, QueueStrip } from "./queue-strip";
 import { signOut } from "./logout";
 import { RUN_IN_TERMINAL_EVENT, parseShareRoute } from "./md";
+import { BrowserReveal, browserOffered } from "./browser-reveal";
 import { MgmtStrip } from "./mgmt";
 import { NotifySoundPlayer } from "./notify-sound";
 import { WebNotifier, type WebNotifyTarget } from "./web-notify";
@@ -113,6 +114,7 @@ export interface RailHas {
   schematic?: boolean;
   mech?: boolean;
   gerbers?: boolean;
+  system?: boolean;
 }
 
 export interface ViewerHostApi {
@@ -173,6 +175,7 @@ function hasForKind(has: RailHas | undefined, kind: string): boolean {
   if (kind === "split") return has.board !== false;
   if (kind === "mech") return has.mech !== false;
   if (kind === "gerbers") return has.gerbers !== false;
+  if (kind === "system") return has.system !== false;
   return true;
 }
 
@@ -730,6 +733,7 @@ function mountApp(): void {
     const id = rawThreadId(roomId);
     if (!id) return;
     closeProjectHome();
+    browserReveal.went(); // the swarm takes the place of the thread: nobody left its Browser
     closeViewer(true);
     voice.cancel();
     composer.closeModelPicker();
@@ -767,6 +771,52 @@ function mountApp(): void {
     } else {
       hostPaneState.set(key, { primary: activeRailKind, secondary: secondaryRailKind });
     }
+    lookAtBrowser("");
+  }
+
+  // ---- the thread's Browser opens by itself when an agent shows a page there (browser-reveal.ts has the rule)
+  const browserReveal = new BrowserReveal((() => { try { return window.localStorage; } catch { return undefined; } })());
+  type BrowserWatch = { hello: HelloFrame | null; thread: string; sub?: SubId };
+  let browserWatch: BrowserWatch | null = null;
+  let browserTabs = "";
+
+  function browserOnShow(): boolean {
+    const out = popout.state();
+    return out ? out.kind === "browser" && out.thread === selectedThreadId : activeRailKind === "browser" || secondaryRailKind === "browser";
+  }
+
+  /** What is on show now; with the tabs info, an agent's new show opens the Browser. */
+  function lookAtBrowser(tabs: string): void {
+    if (!selectedThreadId || selectedSwarmId || activeViewerThread() !== selectedThreadId) return;
+    const go = browserReveal.step(selectedThreadId, tabs, browserOnShow());
+    // a phone's window has room for the chat or the page, not both: the question's Open Browser and the rail are the way there
+    if (go && window.innerWidth > 600) openViewer("browser", selectedThreadId);
+    chat.setBrowserOffered(browserOffered(browserTabs, browserOnShow()));
+  }
+
+  /** Follows the open thread's Browser; a subscription belongs to its connection. */
+  function watchThreadBrowser(thread: string): void {
+    const old = browserWatch;
+    const hello = hub.hello;
+    if (old?.thread !== thread) browserTabs = "";
+    // the pane was put back as this thread had it: no change until here was the person's
+    browserReveal.went();
+    lookAtBrowser(browserTabs);
+    if (old && old.thread === thread && old.hello === hello) return;
+    if (old?.sub !== undefined && old.hello === hello) void hub.rpc("unsubscribe", { sub: old.sub }).catch(() => {});
+    browserWatch = null;
+    if (!thread || !hub.hasFeature("browserTabs")) return;
+    const mine: BrowserWatch = { hello, thread };
+    browserWatch = mine;
+    void hub.rpc<{ sub?: SubId; tabs?: string }>("subscribe", { topic: "browser", thread }).then((r) => {
+      if (browserWatch !== mine) {
+        if (r.sub !== undefined && hub.hello === hello) void hub.rpc("unsubscribe", { sub: r.sub }).catch(() => {});
+        return;
+      }
+      mine.sub = r.sub;
+      browserTabs = r.tabs ?? "";
+      lookAtBrowser(browserTabs);
+    }).catch(() => { if (browserWatch === mine) browserWatch = null; });
   }
 
   function restoreHostPaneState(hostId: string): void {
@@ -852,7 +902,7 @@ function mountApp(): void {
       }
       draftStore.clear(bot.thread);
       if (selectedThreadId === bot.thread) {
-        selectedThreadId = ""; void sandboxBadge.refresh();
+        selectedThreadId = ""; watchThreadBrowser(""); void sandboxBadge.refresh();
         composer.setDraft("", false, false);
         composer.setAttachments([]);
         chat.setThread(null, [], false, null, null);
@@ -996,6 +1046,7 @@ function mountApp(): void {
     onAckPush: (id, acked) => { void hub.rpc("push.ack", { id, acked }).catch(() => {}); },
     onAckAllPush: (threadId) => { void hub.rpc("push.ack_all", { thread: threadId }).catch(() => {}); },
     onOpenAccounts: () => { openAccounts(); },
+    onOpenBrowser: () => { if (selectedThreadId) openViewer("browser", selectedThreadId); },
     onAnswerAsk: (askId, answer) => {
       if (answer.startsWith("__oauth__:")) {
         const [, authAction, serverId] = answer.split(":");
@@ -1660,6 +1711,7 @@ function mountApp(): void {
           const res = await hub.rpc<{ rail?: RailEntry[]; has?: RailHas; host?: string }>("viewer.rail", {
             project: pid,
             page: id,
+            system: true,
             ensure: true,
           });
           if (homeProjectId !== pid) return;
@@ -2562,8 +2614,8 @@ function mountApp(): void {
       const params = isProject
         ? buildProjectRailParams(projectId, activeRailKind, prefer, hasProjectRail)
         : threadId.startsWith("@room:")
-          ? { room: threadId.slice(6), page: activeRailKind }
-          : { thread: threadId, page: activeRailKind };
+          ? { room: threadId.slice(6), page: activeRailKind, system: true }
+          : { thread: threadId, page: activeRailKind, system: true };
       let res: {
         rail?: RailEntry[] | null;
         items?: RailEntry[];
@@ -2575,7 +2627,7 @@ function mountApp(): void {
         res = await hub.rpc("viewer.rail", params);
       } catch (err) {
         if (isProject && hasProjectRail) {
-          res = await hub.rpc("viewer.rail", { thread: `project-home-${projectId}`, page: activeRailKind });
+          res = await hub.rpc("viewer.rail", { thread: `project-home-${projectId}`, page: activeRailKind, system: true });
         } else {
           throw err;
         }
@@ -2909,7 +2961,7 @@ function mountApp(): void {
       // a reconnect while a project's home is on show: the thread under it is opened again, the home stays
       await openThread(targetId, homeProjectId !== "");
     } else {
-      selectedThreadId = ""; void sandboxBadge.refresh();
+      selectedThreadId = ""; watchThreadBrowser(""); void sandboxBadge.refresh();
       workStrip.set("", null);
       subView.moved("");
       queueStrip.set("", null);
@@ -3018,6 +3070,7 @@ function mountApp(): void {
     if (!keepHome) {
       restoreHostPaneState(threadId);
     }
+    watchThreadBrowser(threadId);
     workStrip.set(threadId, cached?.work ?? null);
     subView.moved(threadId);
     queueStrip.set(threadId, null);
@@ -3726,6 +3779,7 @@ function mountApp(): void {
       // a clone's pushes may have been missed while the socket was down
       addProject.reconcile();
       void flushOutbox();
+      if (selectedThreadId) watchThreadBrowser(selectedThreadId);
     } else {
       chat.setParas([]);
       deskPresence.reset();
@@ -3777,6 +3831,11 @@ function mountApp(): void {
       if(info["keybinds.changed"]) refreshKeys();
       if (Object.prototype.hasOwnProperty.call(info, "sandbox.caps")) sandboxBadge.soon();
       mgmt.handleInfo(info);
+      const tabs = browserWatch ? info[`browser.tabs.${browserWatch.thread}`] : undefined;
+      if (typeof tabs === "string" && browserWatch?.thread === selectedThreadId) {
+        browserTabs = tabs;
+        lookAtBrowser(tabs);
+      }
       if ((homeProjectId || selectedThreadId || selectedSwarmId) && frameAffectsRail(frame as Record<string, unknown>)) {
         scheduleRailRefresh();
       }
@@ -4235,7 +4294,7 @@ function mountPopoutApp(spec: PopoutSpec): void {
     if (hub.getState() !== "connected" || !hub.hasFeature("rail")) return;
     const gen = ++railGen;
     try {
-      const res = await hub.rpc<{ rail?: RailEntry[] | null; items?: RailEntry[]; has?: RailHas }>("viewer.rail", { thread: curThread, page: curKind });
+      const res = await hub.rpc<{ rail?: RailEntry[] | null; items?: RailEntry[]; has?: RailHas }>("viewer.rail", { thread: curThread, page: curKind, system: true });
       if (gen !== railGen) return;
       railRows = Array.isArray(res.rail) ? res.rail : Array.isArray(res.items) ? res.items : [];
       renderTabs();

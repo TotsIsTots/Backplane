@@ -197,6 +197,8 @@ export interface ChatCallbacks {
   onEditor?: (path: string) => void;
   onLoadOlder: () => void;
   onAnswerAsk: (askId: string, answer: string) => void;
+  /** The page a waiting question is about: shown on its card while `setBrowserOffered` says so. */
+  onOpenBrowser?: () => void;
   onToggleReview: (nextOn: boolean) => void;
   onUnansweredAction: (action: string, value: string) => void;
   onReplyEntry: (entry: EntryItem) => void;
@@ -653,6 +655,7 @@ export class ChatView {
 
   private openFolds = new Set<string>();
   private planExpanded = new Set<string>();
+  private browserOffered = false;
   private expandedPush = new Set<string>();
   private planRevisingId = "";
   private planReviseDrafts = new Map<string, string>();
@@ -1188,6 +1191,17 @@ export class ChatView {
   public setUnanswered(unanswered: UnansweredNotice | null): void {
     this.unanswered = unanswered;
     this.renderBanners();
+  }
+
+  /** A page is open in this thread's Browser, which is not on show: a waiting question's card has Open Browser. */
+  public setBrowserOffered(on: boolean): void {
+    if (this.browserOffered === on) return;
+    this.browserOffered = on;
+    // by a class: a card drawn anew would lose an answer being written in it
+    this.listEl.classList.toggle("bp-browser-offered", on);
+    const top = this.scrollEl.scrollTop;
+    this.renderEntries(false);
+    this.scrollEl.scrollTop = top;
   }
 
   public setNoProvider(noProvider: NoProviderNotice | null): void {
@@ -2312,6 +2326,15 @@ export class ChatView {
           if (typed) (document.activeElement as HTMLElement | null)?.blur();
           else this.cb.onAnswerAsk(ask.id, "");
         });
+      }
+      if (ask.state === "open" && ask.kind !== "approval" && this.cb.onOpenBrowser) {
+        const open = document.createElement("button");
+        open.type = "button";
+        open.className = "bp-ask-browser";
+        open.setAttribute("data-testid", `ask-browser-${ask.id}`);
+        open.textContent = t("gpui.ask.open.browser", "Open Browser");
+        open.addEventListener("click", () => this.cb.onOpenBrowser?.());
+        card.appendChild(open);
       }
       if (ask.state === "open") {
         const opts = document.createElement("div");

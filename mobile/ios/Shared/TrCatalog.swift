@@ -459,7 +459,6 @@ ios.pair.fresh	Use a fresh link, QR code, or short code from Settings → Device
 ios.newthread.hint	What should it do?	何をさせますか？	¿Qué debería hacer?
 ios.improve.ask	What would you like to improve?	何を改善したいですか？	¿Qué te gustaría mejorar?
 ios.find.field	Words said in this thread	このスレッドでの発言	Palabras dichas en este hilo
-ios.browser.driving	You have the page: a tap clicks, a drag scrolls, the key field types. Hand it back when you are done.	ページを操作中です：タップでクリック、ドラッグでスクロール、キー欄で入力します。終わったら返してください。	Tienes la página: un toque hace clic, arrastrar desplaza, el campo de teclas escribe. Devuelve el control al terminar.
 ios.ask.answer	Your answer	回答	Tu respuesta
 ios.pair.wrongcode	That code is not correct. Check it and try again.	そのコードは正しくありません。確認してもう一度お試しください。	Ese código no es correcto. Compruébalo e inténtalo de nuevo.
 ios.pair.expired	This invitation expired. Create another in Settings → Devices.	この招待は期限切れです。設定 → デバイス で新しく作成してください。	Esta invitación caducó. Crea otra en Ajustes → Dispositivos.
@@ -957,10 +956,8 @@ teach.watching	{name} is watching and learning	{name}が見て学習していま
 teach.save	Save this task	このタスクを保存	Guardar esta tarea
 teach.youhave	You have the browser	ブラウザを操作中です	Tú tienes el navegador
 teach.teach	Teach a task	タスクを教える	Enseñar una tarea
-teach.takeover	Take over	引き継ぐ	Tomar el control
 teach.stopsave	Stop & save	停止して保存	Detener y guardar
 teach.discard	Discard	破棄	Descartar
-teach.handback	Hand back	引き渡す	Devolver control
 teach.choice.confirm	Confirm	確認	Confirmar
 teach.choice.continue	Continue	続ける	Continuar
 teach.choice.skip	Skip this step	このステップをスキップ	Saltar este paso
@@ -1193,7 +1190,7 @@ settings.kicad.blood.try	KiCad Blood (Experimental)	KiCad Blood（実験的）	K
 settings.kicad.blood.try.ask	Install KiCad Blood (Experimental)?	KiCad Blood（実験的）を導入しますか？	¿Instalar KiCad Blood (Experimental)?
 settings.kicad.blood.label	KiCad Blood (Experimental)	KiCad Blood（実験的）	KiCad Blood (Experimental)
 settings.kicad.blood.use	Use KiCad Blood	KiCad Blood を使う	Usar KiCad Blood
-settings.kicad.blood.losses	Not included yet: design blocks, Append Board, some less used commands, and KiCad's separate windows. The simulator needs ngspice on the computer KiCad runs on. A project with only multi-board files does not open yet.	まだ未対応: デザインブロック、ボードの追加（Append Board）、使用頻度の低い一部のコマンド、独立した KiCad ウィンドウ。シミュレータを使うには、KiCad を実行するコンピュータに ngspice が必要です。マルチボードのファイルだけのプロジェクトはまだ開けません。	Aún no incluido: los bloques de diseño, añadir otra placa (Append Board), algunos comandos menos usados y las ventanas independientes de KiCad. El simulador necesita ngspice en el ordenador donde se ejecuta KiCad. Un proyecto que solo tiene archivos multiplaca todavía no se abre.
+settings.kicad.blood.losses	Not included yet: design blocks, Append Board, some less used commands, and KiCad's separate windows. The simulator needs ngspice on the computer KiCad runs on.	まだ未対応: デザインブロック、ボードの追加（Append Board）、使用頻度の低い一部のコマンド、独立した KiCad ウィンドウ。シミュレータを使うには、KiCad を実行するコンピュータに ngspice が必要です。	Aún no incluido: los bloques de diseño, añadir otra placa (Append Board), algunos comandos menos usados y las ventanas independientes de KiCad. El simulador necesita ngspice en el ordenador donde se ejecuta KiCad.
 settings.kicad.blood.back	Go back to {version}	{version} に戻す	Volver a {version}
 settings.kicad.blood.hub.note	Downloads and installs on the computer running Backplane, not on this device.	この端末ではなく、Backplane を実行しているコンピュータにダウンロードしてインストールされます。	Se descarga e instala en el ordenador que ejecuta Backplane, no en este dispositivo.
 settings.voice	Voice	音声	Voz
@@ -1834,7 +1831,6 @@ model.keys	Tab: column · ↑↓: row · ←→: effort · Enter: pick and close
 viewer.solid.waiting	Preparing the model on the hub · {seconds} s{long, select, yes { (a board with its parts or a large assembly takes a while the first time; after that it is cached)} other {}}	ハブでモデルを準備中 · {seconds}秒{long, select, yes {（部品付き基板や大きなアセンブリは初回に時間がかかります。次回からはキャッシュを使います）} other {}}	Preparando el modelo en el hub · {seconds} s{long, select, yes { (una placa con sus piezas o un ensamblaje grande tarda un poco la primera vez; después queda en caché)} other {}}
 viewer.solid.stats	{size} · {triangles} triangles{delayed, select, yes { · loaded in {waited} s} other {}} · built in {built} s	{size} · 三角形{triangles}個{delayed, select, yes { · 読み込み{waited}秒} other {}} · 描画準備{built}秒	{size} · {triangles} triángulos{delayed, select, yes { · cargado en {waited} s} other {}} · generado en {built} s
 viewer.plot.stats	{size}{delayed, select, yes { · loaded in {waited} s} other {}}	{size}{delayed, select, yes { · 読み込み{waited}秒} other {}}	{size}{delayed, select, yes { · cargado en {waited} s} other {}}
-browser.handback.tip	Let the agent drive again	操作をエージェントに戻す	Dejar que el agente vuelva a controlar
 ask.send.tip	Send these files and get the quote	ファイルを送信して見積もりを取得	Enviar estos archivos y obtener la cotización
 ask.send.none	Nothing is sent	送信せずに閉じる	No se envía nada
 ask.notnow	Not now	今はしない	Ahora no
@@ -3216,6 +3212,28 @@ gpui.c.kicad.missing.edit	KiCad isn't installed. Press Edit to install it here.	
 gpui.c.kicad.nowindows	The installed KiCad package works inside Backplane and has no windows of its own. To edit here, press Use KiCad Blood in Settings > Labs.	インストール済みの KiCad パッケージは Backplane の中で動作し、独自のウィンドウはありません。ここで編集するには、設定 > Labs で「KiCad Blood を使う」を押してください。	El paquete de KiCad instalado funciona dentro de Backplane y no tiene ventanas propias. Para editar aquí, pulsa Usar KiCad Blood en Ajustes > Labs.
 gpui.c.kicad.package.other	The installed KiCad package ({version}) is not the one this Backplane needs. Update KiCad above. If no update is offered, update Backplane.	インストール済みの KiCad パッケージ（{version}）は、この Backplane に必要なものではありません。上で KiCad を更新してください。更新が表示されない場合は、Backplane を更新してください。	El paquete de KiCad instalado ({version}) no es el que necesita este Backplane. Actualiza KiCad arriba. Si no se ofrece ninguna actualización, actualiza Backplane.
 gpui.c.gerbers.unread	{file} could not be read: {why}	{file} を読み込めませんでした: {why}	{file} no se pudo leer: {why}
+gpui.c.system.title	System	システム	Sistema
+gpui.c.system.tip	Multi-board system: schematic and 3D assembly	マルチボードシステム：回路図と3Dアセンブリ	Sistema multiplaca: esquema y ensamblaje 3D
+gpui.c.system.schematic	Schematic	回路図	Esquema
+gpui.c.system.assembly	3D assembly	3Dアセンブリ	Ensamblaje 3D
+gpui.c.system.boards	Boards	基板	Placas
+gpui.c.system.missing	Missing	見つかりません	No encontrada
+gpui.c.system.outside	Outside this project's folder	このプロジェクトのフォルダーの外	Fuera de la carpeta de este proyecto
+gpui.c.system.no.boards	This system has no boards yet	このシステムにはまだ基板がありません	Este sistema aún no tiene placas
+gpui.c.system.unread	{file} could not be read: {why}	{file} を読み込めませんでした: {why}	{file} no se pudo leer: {why}
+gpui.c.system.cut	the file is not complete	ファイルが途中で切れています	el archivo está incompleto
+gpui.c.system.other	it is not a multi-board file KiCad can read	KiCadで読めるマルチボードのファイルではありません	no es un archivo multiplaca que KiCad pueda leer
+gpui.c.system.closed	it cannot be opened	開けません	no se puede abrir
+gpui.c.system.asm.missing	The 3D assembly is missing: {file}	3Dアセンブリが見つかりません: {file}	Falta el ensamblaje 3D: {file}
+gpui.c.system.board.missing	{board} is missing: {file}	{board} が見つかりません: {file}	Falta {board}: {file}
+gpui.c.system.board.unnamed	{board} names no board file	{board} には基板ファイルが指定されていません	{board} no indica ningún archivo de placa
+gpui.c.system.needs.blood	The system view needs KiCad Blood. Choose it as the KiCad engine in Settings to see and edit the schematic and the 3D assembly.	システム表示にはKiCad Bloodが必要です。回路図と3Dアセンブリを表示・編集するには、設定でKiCadエンジンとして選んでください。	La vista del sistema necesita KiCad Blood. Elígelo como motor de KiCad en Ajustes para ver y editar el esquema y el ensamblaje 3D.
+gpui.c.system.needs.local	The schematic and the 3D assembly open in Backplane on the computer that has this project.	回路図と3Dアセンブリは、このプロジェクトがあるコンピューターのBackplaneで開けます。	El esquema y el ensamblaje 3D se abren en Backplane en el equipo que tiene este proyecto.
+gpui.c.system.far	Open Backplane on the computer that has this project to see its system.	このシステムを見るには、プロジェクトがあるコンピューターでBackplaneを開いてください。	Abre Backplane en el equipo que tiene este proyecto para ver su sistema.
+gpui.c.system.outside.file	This file is outside the project's folder, or cannot be opened, so it is not shown here.	このファイルはプロジェクトのフォルダーの外にあるか、開けないため、ここには表示されません。	Este archivo está fuera de la carpeta del proyecto o no se puede abrir, así que no se muestra aquí.
+gpui.c.system.ondisk	Changed on disk: {file}. Press Cancel, then open the System page and choose which version to keep.	ディスク上で変更されました：{file}。「キャンセル」を押してから、システムのページで残す方を選んでください。	Cambió en el disco: {file}. Pulsa Cancelar, abre la página Sistema y elige qué versión conservar.
+gpui.c.system.newer	{file} has parts that this version of the editor does not know. It is not opened here, because saving would remove them.	{file} には、このバージョンのエディターが対応していない部分があります。保存すると失われるため、ここでは開きません。	{file} tiene partes que esta versión del editor no conoce. No se abre aquí, porque al guardar se perderían.
+gpui.c.system.newer.waiting	{file} was changed by another program and now has parts that this version of the editor does not know. Your unsaved changes are kept, but cannot be saved into it. They come back here once those parts are gone.	{file} は別のプログラムによって変更され、このバージョンのエディターが対応していない部分が含まれるようになりました。未保存の変更は保持されますが、このファイルには保存できません。その部分がなくなると、ここに戻ります。	Otro programa cambió {file}, que ahora tiene partes que esta versión del editor no conoce. Tus cambios sin guardar se conservan, pero no se pueden guardar en él. Vuelven aquí cuando esas partes ya no estén.
 gpui.c.kicad.package.broken	The installed KiCad package could not be loaded: {why}	インストール済みの KiCad パッケージを読み込めませんでした: {why}	No se pudo cargar el paquete de KiCad instalado: {why}
 gpui.c.kicad.full.screen	Full screen	全画面	Pantalla completa
 gpui.c.kicad.exit.full.screen	Exit full screen	全画面を終了	Salir de pantalla completa
@@ -4369,12 +4387,9 @@ android.file.noimage	Not a picture this phone can show.	この端末では表示
 android.file.nopreview	No preview for this file ({size}).	このファイルはプレビューできません（{size}）。	Sin vista previa para este archivo ({size}).
 android.pdf.bad	This PDF could not be opened.	この PDF を開けませんでした。	No se pudo abrir este PDF.
 android.pdf.page	page {n} of {total}	{n} / {total} ページ	página {n} de {total}
-android.browser.takeover	Take over	操作を引き継ぐ	Tomar el control
 android.browser.keys	Keys	キー入力	Teclas
-android.browser.handback	Hand back	操作を返す	Devolver control
 android.browser.page	Browser page	ブラウザのページ	Página del navegador
 android.browser.none	No browser page yet. An agent opens one when it needs the web.	ブラウザのページはまだありません。エージェントが必要なときに開きます。	Sin página de navegador aún. Un agente abre una cuando necesita la web.
-android.browser.driving	You have the page: a tap clicks, a drag scrolls, the key field types. Hand it back when you are done.	ページを操作中です: タップでクリック、ドラッグでスクロール、キー入力欄で入力します。終わったら操作を返してください。	Tienes la página: un toque hace clic, arrastrar desplaza, el campo de teclas escribe. Devuelve el control al terminar.
 android.changes.head	CHANGES	変更	CAMBIOS
 android.diff.nogit	This project is not a git repository, so there is nothing to compare.	このプロジェクトは git リポジトリではないため、比較できるものがありません。	Este proyecto no es un repositorio git, así que no hay nada que comparar.
 android.diff.none	No changes.	変更はありません。	Sin cambios.
@@ -5382,6 +5397,13 @@ gpui.mgmt.plan.drawn	The plan's corridors and planes are drawn on the board whil
 gpui.pick.planonce	Plan first, this turn only	このターンだけ先に計画	Planificar primero, solo en este turno
 gpui.pick.planonce.note	Claude proposes a plan and waits for Implement; the thread goes back to its own mode after.	Claude が計画を提案し、「実装」を待ちます。その後スレッドは元のモードに戻ります。	Claude propone un plan y espera a Implementar; después el hilo vuelve a su propio modo.
 hub.view.board.unlisted	That board is not in this project's list yet.	その基板はまだこのプロジェクトの一覧にありません。	Esa placa aún no está en la lista de este proyecto.
+hub.view.system.none	No multi-board system in this project	このプロジェクトにはマルチボードシステムがありません	No hay ningún sistema multiplaca en este proyecto
+hub.view.system.none.next	This page lists the .kicad_mbsch and .kicad_mbasm files in the project's folder.	このページには、プロジェクトのフォルダーにある .kicad_mbsch と .kicad_mbasm のファイルが表示されます。	Esta página muestra los archivos .kicad_mbsch y .kicad_mbasm de la carpeta del proyecto.
+hub.view.system.unnamed	That board is not in this project's system any more.	その基板はもうこのプロジェクトのシステムにありません。	Esa placa ya no está en el sistema de este proyecto.
+hub.view.system.missing	That board's file is missing.	その基板のファイルが見つかりません。	Falta el archivo de esa placa.
+hub.view.system.outside	That board is outside this project's folder. Open its own project to see it.	その基板はこのプロジェクトのフォルダーの外にあります。表示するには、その基板のプロジェクトを開いてください。	Esa placa está fuera de la carpeta de este proyecto. Abre su propio proyecto para verla.
+hub.view.system.far	A system's boards open on the machine that has them.	システムの基板は、それがあるマシンで開きます。	Las placas de un sistema se abren en la máquina que las tiene.
+gpui.c.system.desktop	The schematic and the 3D assembly open in the Backplane desktop app.	回路図と3Dアセンブリは、Backplaneのデスクトップアプリで開けます。	El esquema y el ensamblaje 3D se abren en la aplicación de escritorio de Backplane.
 gpui.mgmt.bom.stocknote	Stock and prices come from one distributor's catalogue. To check others, add their API keys in Settings › API keys and ask your agent.	在庫と価格は一つの販売店のカタログから取得しています。他の販売店を確認するには、設定 › API キーでその API キーを追加し、エージェントに頼んでください。	El stock y los precios vienen del catálogo de un solo distribuidor. Para consultar otros, añade sus claves API en Ajustes › Claves API y pídeselo a tu agente.
 hub.order.pick.more	More parts of the project (optional)	プロジェクトの他の部品（任意）	Más piezas del proyecto (opcional)
 hub.order.pick.phone	Answer "all", or say what to leave out and any parts to add.	「all」と答えるか、外すものと追加する部品を書いてください。	Responde «all», o di qué dejar fuera y qué piezas añadir.
@@ -5623,6 +5645,7 @@ gpui.rail.badge.diff	{n, number} files changed	{n, number} 件のファイルを
 gpui.rail.badge.review	{n} checks failing	{n} 件のチェックが失敗	{n} comprobaciones fallidas
 gpui.rail.badge.terminal	A terminal is running	ターミナルが実行中です	Hay un terminal en ejecución
 gpui.rail.badge.browser	A page is open	ページを開いています	Hay una página abierta
+gpui.ask.open.browser	Open Browser	ブラウザを開く	Abrir navegador
 gpui.rail.add.beside	Add beside the focused tile	フォーカス中のタイルの横に追加	Añadir junto al panel enfocado
 gpui.panestate.next.board	Ask an agent to lay one out.	エージェントに基板のレイアウトを依頼してください。	Pide a un agente que diseñe una placa.
 gpui.panestate.next.schematic	Ask an agent to draw one.	エージェントに回路図の作成を依頼してください。	Pide a un agente que dibuje uno.
@@ -6634,8 +6657,8 @@ web.browser.loading	Loading browser screen…	ブラウザ画面を読み込み�
 web.browser.retry	Reload browser screen	ブラウザ画面を再読み込み	Recargar pantalla del navegador
 web.browser.close	Close tab	タブを閉じる	Cerrar pestaña
 web.browser.paused	Reconnecting to remote hub… Controls paused.	リモートハブに再接続中… 操作を一時停止しています。	Reconectando al hub remoto… Controles en pausa.
-web.browser.you	You have control. Click, scroll, type or paste directly on the page.	操作権があります。ページを直接クリック、スクロール、入力、貼り付けできます。	Tienes el control. Haz clic, desplázate, escribe o pega directamente en la página.
-web.browser.agent	Take over to interact with the page and send keys.	操作権を取得すると、ページの操作やキー入力ができます。	Toma el control para interactuar con la página y enviar teclas.
+web.browser.you	You have the browser. The agent gets it back 20 seconds after you stop, or when you write in the thread.	ブラウザを操作中です。操作をやめて20秒後、またはスレッドに書き込むと、エージェントに戻ります。	Tienes el navegador. El agente lo recupera 20 segundos después de que pares, o cuando escribas en el hilo.
+web.browser.agent	The agent has the browser. Click, scroll or type on the page to take over.	エージェントがブラウザを操作中です。ページをクリック、スクロール、または入力すると引き継げます。	El agente tiene el navegador. Haz clic, desplázate o escribe en la página para tomar el control.
 web.browser.offline	Remote hub offline — waiting to reconnect…	リモートハブがオフラインです。再接続を待っています…	Hub remoto sin conexión. Esperando para reconectar…
 web.browser.reconnect	Remote hub offline — reconnecting…	リモートハブがオフラインです。再接続中…	Hub remoto sin conexión. Reconectando…
 web.browser.empty	No browser page yet. An agent opens one when it needs the web.	まだページはありません。ウェブが必要になるとエージェントが開きます。	Aún no hay ninguna página. El agente abrirá una cuando necesite acceder a la web.
@@ -8828,6 +8851,27 @@ export10.why.runtime	KiCad 10 export needs a healthy Backplane KiCad runtime wit
 
     /// gpui.c.gerbers.unread = {file} could not be read: {why}
     static func gpui_c_gerbers_unread(file: String, why: String) -> String { f("gpui.c.gerbers.unread", ["file": file, "why": why]) }
+
+    /// gpui.c.system.unread = {file} could not be read: {why}
+    static func gpui_c_system_unread(file: String, why: String) -> String { f("gpui.c.system.unread", ["file": file, "why": why]) }
+
+    /// gpui.c.system.asm.missing = The 3D assembly is missing: {file}
+    static func gpui_c_system_asm_missing(file: String) -> String { f("gpui.c.system.asm.missing", ["file": file]) }
+
+    /// gpui.c.system.board.missing = {board} is missing: {file}
+    static func gpui_c_system_board_missing(board: String, file: String) -> String { f("gpui.c.system.board.missing", ["board": board, "file": file]) }
+
+    /// gpui.c.system.board.unnamed = {board} names no board file
+    static func gpui_c_system_board_unnamed(board: String) -> String { f("gpui.c.system.board.unnamed", ["board": board]) }
+
+    /// gpui.c.system.ondisk = Changed on disk: {file}. Press Cancel, then open the System page and choose which version to keep.
+    static func gpui_c_system_ondisk(file: String) -> String { f("gpui.c.system.ondisk", ["file": file]) }
+
+    /// gpui.c.system.newer = {file} has parts that this version of the editor does not know. It is not opened here, because saving would remove them.
+    static func gpui_c_system_newer(file: String) -> String { f("gpui.c.system.newer", ["file": file]) }
+
+    /// gpui.c.system.newer.waiting = {file} was changed by another program and now has parts that this version of the editor does not know. Your unsaved changes are kept, but cannot be saved into it. They come back here once those parts are gone.
+    static func gpui_c_system_newer_waiting(file: String) -> String { f("gpui.c.system.newer.waiting", ["file": file]) }
 
     /// gpui.c.kicad.package.broken = The installed KiCad package could not be loaded: {why}
     static func gpui_c_kicad_package_broken(why: String) -> String { f("gpui.c.kicad.package.broken", ["why": why]) }

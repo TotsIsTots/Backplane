@@ -131,6 +131,8 @@ type Owner = {
   shot: Shot;
   opening: Promise<Page> | null;
   homeOpening: Promise<void> | null;
+  // where an open or a navigate is taking the page, until it answers
+  going?: { url: string };
   // the page exists only because a client said its size (resize), nobody has asked for anything on it: it still gets the start page
   sizedOnly?: boolean;
   // a resize that is running, settled either way
@@ -550,7 +552,8 @@ function tabId(p: Page): string {
 }
 function tellTabs(o: Owner): void {
   if (owners.get(o.name) !== o) return;
-  send({ event: "tabs", page: o.name, url: o.active?.url() ?? "", tabs: o.tabs.map((p, index) => ({
+  // external: the page is the desktop's own (attach). A desktop that was attached and hears of another page knows this helper is a new one.
+  send({ event: "tabs", page: o.name, url: o.active?.url() ?? "", external: !!o.active && externalPages.has(o.active), tabs: o.tabs.map((p, index) => ({
     id: tabId(p), index, url: p.url(), title: tabTitles.get(p) ?? "", active: p === o.active,
   })) });
 }
@@ -630,12 +633,13 @@ function recordNavigate(o: Owner, url: string): void {
   send({ event: "record", page: o.name, step: { do: "navigate", url, at: Date.now(), frame: "" } });
 }
 
-// the binding: the page asks whether to record, or reports one step. The
+// the binding: the page asks whether to record, says it had real input, or reports one step. The
 // step is rebuilt here from known keys, and a secret's value is dropped
 // whatever the page sent.
 function onRecord(source: { page: Page; frame: any }, ev: Json): any {
   const o = ownerOf.get(source.page);
   if (ev?.q === "on?") return Boolean(o?.recording);
+  if (ev?.q === "active") { if (o && source.page === o.active) send({ event: "activity", page: o.name }); return; }
   if (!o || !o.recording || source.page !== o.active) return;
   const s = ev?.step;
   if (!s || typeof s !== "object" || !STEP_KEYS.has(s.do)) return;
@@ -1147,6 +1151,51 @@ async function attachExternal(a: Json, name: string): Promise<Json> {
   try { return await run; }
   finally { if (attaching.get(ep) === run) attaching.delete(ep); }
 }
+// A page's DevTools target id: the one name that the desktop and this helper both have for a tab.
+const targetIds = new WeakMap<Page, string>();
+async function targetId(p: Page): Promise<string> {
+  let id = targetIds.get(p);
+  if (id === undefined) {
+    try {
+      const s = await p.context().newCDPSession(p);
+      id = String((await s.send("Target.getTargetInfo")).targetInfo.targetId);
+      await s.detach().catch(() => {});
+    } catch { return ""; }
+    targetIds.set(p, id);
+  }
+  return id;
+}
+// The embedded page an attach of owner `o` means, never one another owner has: the tab with the DevTools target `target`. A desktop that could not
+// learn its tab's target ("") gets the only page at the address `want`, the owner's or nobody's. One from before targets (undefined) names only the
+// address: the newest page showing it, or for `want` null (no page shows it) the owner's own newest page or the only page nobody has.
+async function attachTarget(pages: Page[], want: string | null, target: string | undefined, o: Owner): Promise<Page | undefined> {
+  const mine = [...pages].reverse().filter((q) => (ownerOf.get(q) ?? o).name === o.name);
+  if (target) {
+    for (const q of mine) if (await targetId(q) === target) return q;
+    return undefined;
+  }
+  if (target === "") {
+    const there = mine.filter((q) => q.url() === want);
+    return there.length === 1 ? there[0] : undefined;
+  }
+  if (want !== null) return mine.find((q) => q.url() === want);
+  const free = mine.filter((q) => !ownerOf.has(q));
+  return mine.find((q) => ownerOf.has(q)) ?? (free.length === 1 ? free[0] : undefined);
+}
+// The address an attach takes over, "" for none: while the client's tab is one it opened by itself (`start`) and the owner has no embedded page
+// yet, the page the agent has here goes on in it. That is where it is going now, else where it is, else the last one the hub heard of
+// (`homeUrl`, term/browser.rs `last`). `seed`: what the client opened the tab with, which may have led elsewhere since. A tab that was attached to
+// the helper before this one (`again`) is where the person and the agent left it: only a page the agent has here since moves it. A page the desktop
+// opened by itself but could not load is asked for once more, so that the attach fails and the agent keeps its own.
+function handedOver(a: Json, o: Owner, p: Page): string {
+  const at = o.active && !o.active.isClosed() ? o.active : null;
+  if (at && externalPages.has(at)) return "";
+  if (a.start !== true && a.again !== true) return "";
+  const left = o.going?.url ?? (at && !blankPage(at.url()) ? at.url() : a.again !== true && typeof a.homeUrl === "string" ? a.homeUrl : "");
+  if (at && left && !blankPage(at.url()) && notLoaded(p)) return left;
+  return (left === a.seed && a.again !== true) || left === p.url() ? "" : left;
+}
+const notLoaded = (p: Page) => blankPage(p.url()) || p.url().startsWith("chrome-error:");
 async function attachOnce(a: Json, name: string): Promise<Json> {
   const ep = String(a.endpoint ?? "");
   if (!/^http:\/\/(127\.0\.0\.1|localhost):\d+\/?$/.test(ep)) throw new Error("attach needs a loopback http endpoint");
@@ -1160,12 +1209,14 @@ async function attachOnce(a: Json, name: string): Promise<Json> {
     b.on("disconnected", () => { try { rs?.close(); } catch {} external.delete(ep); for (const o of owners.values()) { o.tabs = o.tabs.filter((t) => !externalPages.has(t) || !t.isClosed()); } });
   }
   const urls: string[] = Array.isArray(a.urls) ? a.urls.map(String) : [];
-  const want = urls[Number(a.active) | 0] ?? "";
-  const pages = b.contexts().flatMap((c) => c.pages()).filter((p) => !p.isClosed());
-  // the page showing the active tab's address; several: the newest (the client opened it last)
-  const p = [...pages].reverse().find((q) => q.url() === want) ?? pages[pages.length - 1];
+  const want = urls[Number(a.active) | 0] ?? "", target = typeof a.target === "string" ? a.target : undefined;
+  const o = ownerFor(name), at = b;
+  const live = () => at.contexts().flatMap((c) => c.pages()).filter((p) => !p.isClosed());
+  let p = await attachTarget(live(), want, target, o);
+  // the page may not be known here yet, or not have committed the address the client names
+  for (let i = 0; !p && i < 25; i++) { await new Promise((done) => setTimeout(done, 100)); p = await attachTarget(live(), want, target, o); }
+  if (target === undefined) p ??= await attachTarget(live(), null, undefined, o);
   if (!p) throw new Error("the embedded browser has no page yet");
-  const o = ownerFor(name);
   if (!ownerOf.has(p)) {
     ownerOf.set(p, o); externalPages.add(p); p.setDefaultTimeout(DEFAULT_TIMEOUT);
     p.on("console", (m) => pushLog(o, { level: m.type(), text: m.text() }));
@@ -1186,8 +1237,24 @@ async function attachOnce(a: Json, name: string): Promise<Json> {
     await ctx.addInitScript(RECORDER_SCRIPT).catch(() => {});
   }
   await p.evaluate(RECORDER_SCRIPT).catch(() => {}); // the page already loaded: install the recorder in it now too
+  // a page being made for the agent now would take the owner back when it is ready
+  if (o.opening) await o.opening.catch(() => {});
+  // the desktop's own load of the page may not have committed yet
+  if (a.start === true && a.seed && !blankPage(String(a.seed))) for (let i = 0; blankPage(p.url()) && i < 25; i++) await new Promise((done) => setTimeout(done, 100));
+  const left = handedOver(a, o, p);
+  if (left) {
+    // Other requests for this owner wait for it (dispatch): it never overtakes one. When the desktop cannot load the page, the agent keeps the one it has.
+    const opening = p.goto(left, { waitUntil: "commit", timeout: timeoutOf(a) }).then(() => {});
+    const settled = opening.catch(() => {});
+    o.homeOpening = settled;
+    try { await opening; }
+    catch (e) { throw new Error(`the page could not be opened in the desktop's browser: ${e instanceof Error ? e.message.split("\n")[0] : e}`); }
+    finally { if (o.homeOpening === settled) o.homeOpening = null; }
+  }
+  if (p.isClosed()) throw new Error("the desktop's browser tab was closed");
   o.tabs = o.tabs.filter((t) => externalPages.has(t) && !t.isClosed()); if (!o.tabs.includes(p)) o.tabs.push(p);
-  o.active = p; tellTabs(o);
+  o.active = p;
+  tellTabs(o);
   if (o.recording) { recordNavigate(o, p.url()); await recorderSet(o, true); }
   log(`attached ${name}: ${p.url()} (${o.tabs.length} tabs)`);
   await startShots(o).catch((e) => log(`attach shots: ${e}`));
@@ -1737,6 +1804,12 @@ async function dispatch(op: string, h: (a: Json, name: string) => Promise<any>, 
     const sizing = run.then(() => {}, () => {}).then(() => { if (o.sizing === sizing) o.sizing = undefined; });
     o.sizing = sizing;
     return run;
+  }
+  if ((op === "open" || op === "navigate") && args.url) {
+    const o = ownerFor(name), going = { url: normalizeUrl(args.url) };
+    o.going = going;
+    try { return await h(args, name); }
+    finally { if (o.going === going) o.going = undefined; }
   }
   if (engine !== "cef" || !CEF_INPUT.has(op)) return h(args, name);
   const p = await ensurePage(name);

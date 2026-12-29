@@ -3041,6 +3041,15 @@ fn recent_unified_with_merged_env_presented_inner<'a>(st: &'a State,far: &[(Stri
                 None => cmds.push(json!({"type":"say","tone":"note","text":"That board is not in this project's list yet."})),
             }
         },
+        // a board of the project's multi-board system, from its page (present/viewer.rs `system_board_action`)
+        "system-board" => {
+            let locale=p["locale"].as_str().filter(|s|!s.is_empty()).unwrap_or_else(||st.settings.get("ui.lang").map_or("",String::as_str));
+            match super::viewer::system_board_action(sel_st,hub,&session,p["designDesktop"].as_u64(),locale,value) {
+                Ok(super::viewer::LayoutOut::Ok(o)) => { cmds = applied_view(st, hub, thread, &mut session, &read_cmds, o); }
+                Ok(super::viewer::LayoutOut::Refused { code, key, text }) => { cmds.push(json!({"type":"say","tone":"note","code":code,"key":key,"text":text})); }
+                Err(why) => cmds.push(json!({"type":"say","tone":"note","text":why})),
+            }
+        },
         // the Boards menu opened: the project's boards read again (present/viewer.rs `boards_look`)
         "view-boards" => {
             let Some(c)=super::viewer::boards_look(sel_st,hub,&session) else { return refused("action.board-unported") };
@@ -3169,6 +3178,7 @@ fn recent_unified_with_merged_env_presented_inner<'a>(st: &'a State,far: &[(Stri
     }
     let defer_snap = env.defer_snap && p["noOverlay"] == json!(true);
     let (shown_thread, out_picker_agents, out_thread_entries, out_viewer_mech)=if thread.is_empty() { (Value::Null, None, None, None) }else{
+        prof!("present.unified.thread");
         if !p["window"].is_object() { return refused("window.missing") }
         let mut peer_models = None;
         let thread_models = models_text_for(thread, hub_info, env.mirrors, &mut peer_models);
@@ -4224,7 +4234,7 @@ fn recent_unified_with_merged_env_presented_inner<'a>(st: &'a State,far: &[(Stri
               )
           } else {
               let rows: &[super::merged::MergedProject<'_>] = pre_merged.unwrap_or(&owned_rows);
-              super::sections::build_and_jump_cached_with_page_deferred(st, rows, &bub, &c, cached_jump, cached_groups_to, cached_chats_val, page_req, defer_jump)
+              super::sections::build_and_jump_cached_with_page_deferred_far(st, far, rows, &bub, &c, cached_jump, cached_groups_to, cached_chats_val, page_req, defer_jump)
           };
           let (jump_val_opt, jump_pending_opt) = match jump_out {
               super::sections::JumpOut::Ready(v) => (Some(v), None),
@@ -4367,6 +4377,7 @@ fn recent_unified_with_merged_env_presented_inner<'a>(st: &'a State,far: &[(Stri
         // the Active view: what needs the person first, then the recently settled folded under "Settled N" (a search shows them)
         let plan = plan_opt.as_ref().unwrap();
         if mode=="active" {
+            prof!("present.unified.active");
             let open=flag(&session,"active-settled") || !query.is_empty();
             let keep=|title:&str,proj:&str| query.is_empty() || fuzzy_hit(title,&query) || fuzzy_hit(proj,&query);
             let (live,faded,mut faded_len)=if here_on { plan.active_keyed_opt(&keep, open) } else { (vec![],vec![],0) };

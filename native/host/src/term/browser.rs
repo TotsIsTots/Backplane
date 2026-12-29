@@ -2,8 +2,8 @@
 //! request, spoken to in JSON lines, one persistent Chrome profile at <home>/browser-profile and every page's JPEG frames in <home>/shots.
 //! Pages are keyed by an owner (the thread's id here; a bot's id once the bots lane has bots), so each thread's preview_* tools drive a page of their
 //! own. The `preview_*` MCP tools (op = the name after `preview_`), `browser.close` (thread.delete closes the thread's page), the helper's frame
-//! events (`{"t":"shot","bot":<owner>,"n":N}` to every client) and the take-over rule (while the person drives, the agent's calls are refused and
-//! never reach the helper; set by the teach driver through `set_drive`).
+//! events (`{"t":"shot","bot":<owner>,"n":N}` to every client) and the take-over rule (while the person drives, the agent's calls wait for the page, are refused
+//! after TURN_WAIT and never reach the helper; set by the teach driver through `set_drive`).
 //! Bounded: at most MAX_PENDING calls in flight (more answer "busy"), a call waits at most CALL_TIMEOUT, helper lines over MAX_LINE are skipped
 //! without being kept (a reply that long fails its call when its id leads the line; otherwise that call waits out CALL_TIMEOUT), the helper's input
 //! queue holds 64 lines, at most MAX_OWNERS page owners are remembered. A hub on a copied log (BACKPLANE_COPY=1) starts no helper (its pages and tasks name real sites).
@@ -16,17 +16,23 @@ pub const MAX_PENDING: usize = 64;
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(75);
 pub const MAX_LINE: usize = 16 << 20;
 pub const MAX_OWNERS: usize = 1024;
+/// Pages kept in the info after their helper went away: the info holds 256 keys, for everything the hub says.
+pub const MAX_PARKED: usize = 32;
 /// Default idle timeout before `backplane-browser` (and its Chrome tree) is shut down when unused (15 minutes).
 /// Overridable via `BACKPLANE_BROWSER_IDLE_SECS` (`0` disables idle reaping).
 pub const DEFAULT_IDLE_SECS: u64 = 900;
 const ACTIVE_WATCH_GRACE: Duration = Duration::from_secs(10);
-/// Teach.refusal
-pub const REFUSAL: &str = "The person has the browser (teaching or taking over); wait for them to hand it back.";
+/// How long an agent's call waits for a page the person has taken over before it is refused.
+pub const TURN_WAIT: Duration = Duration::from_secs(45);
+/// Teach.refusal: the page is taken over.
+pub const REFUSAL: &str = "The person is using the browser. It is yours again 20 seconds after they stop, or as soon as they write or answer in this thread. Call again to go on waiting.";
+/// The page is being taught: it ends when the person saves or discards the recording.
+pub const REFUSAL_TEACH: &str = "The person is teaching a task in the browser. It is yours again when they finish the recording.";
 const NO_HELPER: &str = "the Backplane browser could not start: no backplane-browser helper next to the hub, in ~/.local/share/backplane or on PATH (set BACKPLANE_BROWSER=/path, or build it with scripts/build-browser.sh)";
 
 #[derive(Default)]
-struct St { input: Option<mpsc::Sender<String>>, pid: Option<u32>, exited: Option<watch::Receiver<bool>>, last_active: Option<std::time::Instant>, pending: HashMap<u64, oneshot::Sender<String>>, next: u64, gen: u64, drive: HashMap<String, String>, tabs: HashMap<String, String>, cast: HashMap<String, std::time::Instant>, far_watchers: HashMap<(String, String), (std::time::Instant, Option<std::time::Instant>)>, downloads: Vec<(String, PathBuf, String)> }
-pub struct Browser { hub: Arc<Hub>, st: Mutex<St>, exe: Option<PathBuf>, events: tokio::sync::broadcast::Sender<Value>, idle_ms: AtomicU64, pub(crate) shots: Arc<super::shots::Shots> }
+struct St { input: Option<mpsc::Sender<String>>, pid: Option<u32>, exited: Option<watch::Receiver<bool>>, last_active: Option<std::time::Instant>, pending: HashMap<u64, oneshot::Sender<String>>, next: u64, gen: u64, drive: HashMap<String, String>, tabs: HashMap<String, String>, /** each owner's last http(s) address: what its page opens again after a helper that went away */ last: HashMap<String, String>, /** when an agent last showed its owner's page (preview_open, preview_navigate), ms: `shown` in the tabs info */ shown: HashMap<String, u64>, /** the owners whose page is said to be parked, oldest first */ parked: std::collections::VecDeque<String>, cast: HashMap<String, std::time::Instant>, far_watchers: HashMap<(String, String), (std::time::Instant, Option<std::time::Instant>)>, downloads: Vec<(String, PathBuf, String)> }
+pub struct Browser { hub: Arc<Hub>, st: Mutex<St>, exe: Option<PathBuf>, events: tokio::sync::broadcast::Sender<Value>, idle_ms: AtomicU64, /** the driver of some page changed */ drove: tokio::sync::Notify, pub(crate) shots: Arc<super::shots::Shots> }
 
 static BROWSERS: OnceLock<std::sync::Mutex<HashMap<PathBuf, Arc<Browser>>>> = OnceLock::new();
 static STOPPED: AtomicBool = AtomicBool::new(false);
@@ -110,7 +116,7 @@ impl crate::api::HttpHandler for Downloads {
 }
 pub fn start(hub: &Arc<Hub>) {
     hub.register_http(Arc::new(Downloads));
-    let b = Arc::new(Browser { hub: hub.clone(), st: Mutex::new(St::default()), exe: helper_path(), events: tokio::sync::broadcast::channel(256).0, idle_ms: AtomicU64::new(default_idle_ms()), shots: Arc::default() });
+    let b = Arc::new(Browser { hub: hub.clone(), st: Mutex::new(St::default()), exe: helper_path(), events: tokio::sync::broadcast::channel(256).0, idle_ms: AtomicU64::new(default_idle_ms()), drove: Default::default(), shots: Arc::default() });
     BROWSERS.get_or_init(Default::default).lock().unwrap().insert(hub.cfg.home.clone(), b.clone());
     hub.register_rpc(Arc::new(Close(b.clone())));
     super::driver::start(hub, b);
@@ -130,10 +136,14 @@ impl Browser {
     /// `agent`: the call is an agent's, and is refused (never sent) if the person has the page now: checked under the same lock that sends it.
     pub async fn ask_as(self: &Arc<Self>, owner: &str, op: &str, args: &Value, agent: bool) -> String {
         if crate::copy::on() { return fail(&crate::copy::refusal("the browser helper")) }
-        // an open with no address (an agent's preview_open, a Browser tab with no page yet) shows the start page on a new or blank page
+        // an open with no address (an agent's preview_open, a Browser tab with no page yet) shows the owner's last page, else the start page, on
+        // a new or blank page; an attach whose tab is an untouched start page takes the last page over (tools/browser `handedOver`)
         let with_home;
         let args = if op == "open" && args.get("url").and_then(Value::as_str).map_or(true, |u| u.trim().is_empty()) {
-            with_home = with_home_url(args, self.home_url().await.as_deref()); &with_home
+            with_home = with_home_url(args, self.landing(owner).await.as_deref()); &with_home
+        } else if op == "attach" {
+            let last = self.st.lock().await.last.get(owner).cloned();
+            with_home = with_home_url(args, last.as_deref()); &with_home
         } else { args };
         // If a previous helper is still exiting after an idle reap or stop, wait OUTSIDE `self.st` so the dying helper's
         // stdout reader can never block on `st` in `me.line()`, and Chrome releases its profile SingletonLock before respawning.
@@ -146,7 +156,7 @@ impl Browser {
         }
         let (id, rx) = {
             let mut st = self.st.lock().await;
-            if agent && st.drive.get(owner).map_or(false, |m| !m.is_empty()) { return fail(REFUSAL) }
+            if agent { match st.drive.get(owner).map_or("", String::as_str) { "" => {} "teach" => return fail(REFUSAL_TEACH), _ => return fail(REFUSAL) } }
             if st.pending.len() >= MAX_PENDING { return fail("the browser is busy: too many calls are waiting") }
             if st.input.is_none() { match self.spawn(&mut st).await { Some(i) => st.input = Some(i), None => return fail(NO_HELPER) } }
             st.last_active = Some(std::time::Instant::now());
@@ -174,14 +184,51 @@ impl Browser {
             && st.last_active.is_some_and(|t| now.saturating_duration_since(t) >= idle)
     }
 
-    async fn clear_tabs_info(&self, cleared: Vec<String>) {
-        for page in cleared {
-            let _ = self.hub.set_info(&format!("browser.tabs.{page}"), "").await;
-            if !page.is_empty() && !crate::net::far::is(&page) {
-                let (hub, ann) = (self.hub.clone(), json!({"bot": page, "tabs": ""}));
-                tokio::spawn(async move { hub.far_announce("browser.tabs", &ann).await });
-            }
+    /// Every client (and the paired machines) is told an owner's tabs, "" for none.
+    async fn tell_tabs(&self, page: &str, tabs: &str) {
+        if !self.hub.set_info(&format!("browser.tabs.{page}"), tabs).await { eprintln!("term: info browser.tabs.{page} refused (bounded)") }
+        if !page.is_empty() && !crate::net::far::is(page) {
+            let (hub, ann) = (self.hub.clone(), json!({"bot": page, "tabs": tabs}));
+            tokio::spawn(async move { hub.far_announce("browser.tabs", &ann).await });
         }
+    }
+    /// The helper is gone, and its pages with it. One an agent showed stays known (`parked`): the person asked to act on it still finds it, and
+    /// opening it loads its address again (`last`).
+    async fn clear_tabs_info(&self, cleared: Vec<(String, String)>) {
+        for (page, tabs) in cleared {
+            let tabs = parked(&tabs);
+            let gone = if tabs.is_empty() { None } else {
+                let mut st = self.st.lock().await;
+                st.parked.retain(|p| *p != page); st.parked.push_back(page.clone());
+                if st.parked.len() > MAX_PARKED { st.parked.pop_front() } else { None }
+            };
+            if let Some(old) = gone { self.tell_tabs(&old, "").await }
+            self.tell_tabs(&page, &tabs).await
+        }
+    }
+    /// The owner had a web page and has none in the helper now (a new helper, or the first since its page was parked).
+    async fn asleep(&self, owner: &str) -> bool {
+        let st = self.st.lock().await;
+        let none = |t: &String| serde_json::from_str::<Value>(t).is_ok_and(|t| t["tabs"].as_array().is_none_or(Vec::is_empty));
+        st.last.contains_key(owner) && st.tabs.get(owner).is_none_or(none) && st.drive.get(owner).is_none_or(|m| m.is_empty())
+    }
+    /// An agent shows its owner's page: the tabs info says when (`shown`), so that a window that comes to the thread later opens its Browser too.
+    pub(crate) async fn note_shown(&self, owner: &str) {
+        let tabs = {
+            let mut st = self.st.lock().await;
+            if st.drive.get(owner).is_some_and(|m| !m.is_empty()) { return } // the person has the page: the call is refused, and shows nothing
+            let n = st.shown.get(owner).map_or(0, |n| n + 1).max(crate::hub::now_ms());
+            if !st.shown.contains_key(owner) && st.shown.len() >= MAX_OWNERS { return }
+            st.shown.insert(owner.into(), n);
+            let Some(t) = st.tabs.get_mut(owner) else { return }; // its first tabs event carries it
+            *t = with_shown(t, n); t.clone()
+        };
+        self.tell_tabs(owner, &tabs).await;
+    }
+    /// What a new or blank page of `owner` opens: the page it had, else the start page.
+    async fn landing(&self, owner: &str) -> Option<String> {
+        let last = self.st.lock().await.last.get(owner).cloned();
+        if last.is_some() { last } else { self.home_url().await }
     }
 
     /// Gracefully stops the running helper (and its Chrome process group).
@@ -199,9 +246,9 @@ impl Browser {
             st.last_active = None;
             for (_, tx) in st.pending.drain() { let _ = tx.send(fail("the browser stopped")); }
             let pid = st.pid.take();
-            let cleared: Vec<String> = if pid.is_some() {
+            let cleared: Vec<(String, String)> = if pid.is_some() {
                 let _ = self.events.send(json!({"event":"helper-exit"}));
-                st.tabs.drain().map(|(k, _)| k).collect()
+                st.tabs.drain().collect()
             } else {
                 Vec::new()
             };
@@ -295,7 +342,7 @@ impl Browser {
                 crate::agents::proc::unwatch_group(pid);
             }
             let _ = exited_tx.send(true);
-            let cleared: Vec<String> = {
+            let cleared: Vec<(String, String)> = {
                 let mut st = me.st.lock().await;
                 if st.gen == gen {
                     let notify = st.pid.take().is_some();
@@ -303,7 +350,7 @@ impl Browser {
                     st.last_active = None;
                     for (_, tx) in st.pending.drain() { let _ = tx.send(fail("the browser stopped")); }
                     if notify { let _ = me.events.send(json!({"event":"helper-exit"})); }
-                    st.tabs.drain().map(|(k, _)| k).collect()
+                    st.tabs.drain().collect()
                 } else {
                     Vec::new()
                 }
@@ -320,7 +367,7 @@ impl Browser {
     }
 
     /// A line from the helper: a reply (by id), or an event: a page's frame (`shot` to every client), `tabs` (the `browser.tabs.<page>` info),
-    /// and record, navigated, load, shield-click, engine to the teach driver.
+    /// and record, navigated, load, shield-click, activity, engine to the teach driver.
     pub(crate) async fn line(&self, text: &str) {
         let Ok(o) = serde_json::from_str::<Value>(text) else { return };
         if let Some(ev) = o.get("event").and_then(Value::as_str) {
@@ -348,12 +395,19 @@ impl Browser {
                     }
                 },
                 "tabs" => {
-                    let serialized = o.to_string();
-                    let changed = {
+                    let (serialized, changed) = {
                         let mut st = self.st.lock().await;
+                        let serialized = match st.shown.get(page) { Some(n) => with_shown(&o.to_string(), *n), None => o.to_string() };
+                        match active_url(&o) {
+                            Some(u) => if st.last.contains_key(page) || st.last.len() < MAX_OWNERS { st.last.insert(page.to_string(), u); },
+                            // the person shut its last tab: that page is done with (a desktop that quit takes its own tabs along: they are not)
+                            None => if o["tabs"].as_array().is_some_and(Vec::is_empty) && st.drive.get(page).is_some_and(|m| !m.is_empty())
+                                && st.tabs.get(page).and_then(|t| serde_json::from_str::<Value>(t).ok()).is_some_and(|t| t["external"] != true) { st.last.remove(page); },
+                        }
+                        st.parked.retain(|p| p != page);
                         let same = st.tabs.get(page).is_some_and(|prev| prev == &serialized);
                         if st.tabs.contains_key(page) || st.tabs.len() < MAX_OWNERS { st.tabs.insert(page.to_string(), serialized.clone()); }
-                        !same
+                        (serialized, !same)
                     };
                     if !self.hub.set_info(&format!("browser.tabs.{page}"), &serialized).await { eprintln!("term: info browser.tabs.{page} refused (bounded)") }
                     if changed && !page.is_empty() && !crate::net::far::is(page) {
@@ -361,7 +415,7 @@ impl Browser {
                         tokio::spawn(async move { hub.far_announce("browser.tabs", &ann).await });
                     }
                 }
-                "record" | "navigated" | "load" | "shield-click" | "engine" => {
+                "record" | "navigated" | "load" | "shield-click" | "activity" | "engine" => {
                     self.st.lock().await.last_active = Some(std::time::Instant::now());
                     let _ = self.events.send(o.clone());
                 }
@@ -448,8 +502,8 @@ impl Browser {
           if since.is_some_and(|d| d < Duration::from_secs(1)) { return true }
           if st.cast.len() >= MAX_OWNERS { st.cast.clear() } st.cast.insert(owner.to_string(), now); since.is_some_and(|d| d < Duration::from_millis(LEASE_MS)) };
         let (me, o) = (self.clone(), owner.to_string());
-        // a phone's first look at a page that has none yet opens the start page (the helper does it once, on a page with no tabs)
-        let home = self.home_url().await;
+        // a phone's first look at a page that has none yet opens the owner's last page, else the start page (the helper does it once, on a page with no tabs)
+        let home = self.landing(owner).await;
         tokio::spawn(async move { let _ = me.ask(&o, "cast", &with_home_url(&json!({"ms": LEASE_MS}), home.as_deref())).await; });
         watched
     }
@@ -457,11 +511,28 @@ impl Browser {
     /// Who drives an owner's page: "" (the agent), "teach" or "takeover" (docs/teach.md `drive.<bot>`).
     /// Past MAX_OWNERS owners a new mode is refused (false) and the caller must not hand the page over; an existing owner's can always change.
     pub async fn set_drive(&self, owner: &str, mode: &str) -> bool {
+        let done = self.put_drive(owner, mode).await;
+        self.drove.notify_waiters();
+        done
+    }
+    /// Waits, TURN_WAIT at most, until the person no longer has `owner`'s page taken over. A page being taught is not waited for.
+    pub async fn wait_turn(&self, owner: &str) {
+        let _ = tokio::time::timeout(TURN_WAIT, async {
+            loop {
+                let changed = self.drove.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable(); // before the look, so that a change right after it is not missed
+                if self.drive_of(owner).await != "takeover" { return }
+                changed.await;
+            }
+        }).await;
+    }
+    async fn put_drive(&self, owner: &str, mode: &str) -> bool {
         let mut st = self.st.lock().await;
         st.last_active = Some(std::time::Instant::now());
         if mode.is_empty() { st.drive.remove(owner); true } else if st.drive.contains_key(owner) || st.drive.len() < MAX_OWNERS { st.drive.insert(owner.into(), mode.into()); true } else { false }
     }
-    /// Helper events about pages for the teach driver: record, navigated, load, shield-click, engine, helper-exit (tabs also go to clients).
+    /// Helper events about pages for the teach driver: record, navigated, load, shield-click, activity, engine, helper-exit (tabs also go to clients).
     pub fn events(&self) -> tokio::sync::broadcast::Receiver<Value> { self.events.subscribe() }
     /// Whether the agent may use `owner`'s page now (tests and the teach driver).
     pub async fn agent_drives_ok(&self, owner: &str) -> bool { self.st.lock().await.drive.get(owner).map_or(true, |m| m.is_empty()) }
@@ -482,6 +553,25 @@ impl Browser {
     /// The latest `tabs` event of a page (what `browser.tabs.<page>` info carries).
     pub async fn tabs_of(&self, page: &str) -> Option<String> { self.st.lock().await.tabs.get(page).cloned() }
     }
+
+/// The address of a tabs event's active tab, when it is a web page.
+fn active_url(tabs: &Value) -> Option<String> {
+    let u = tabs["tabs"].as_array()?.iter().find(|t| t["active"] == true)?["url"].as_str()?;
+    ((u.starts_with("https://") || u.starts_with("http://")) && u.len() <= 8192).then(|| u.to_string())
+}
+/// The tabs info with when an agent last showed the page.
+fn with_shown(tabs: &str, n: u64) -> String {
+    let Ok(mut v) = serde_json::from_str::<Value>(tabs) else { return tabs.into() };
+    if v.is_object() { v["shown"] = json!(n); }
+    v.to_string()
+}
+/// The tabs info of a page whose helper is gone: that one tab, marked `parked`, when an agent showed it and it is a web page; else "".
+fn parked(tabs: &str) -> String {
+    let v = serde_json::from_str::<Value>(tabs).unwrap_or_default();
+    let (Some(shown), Some(url)) = (v["shown"].as_u64(), active_url(&v)) else { return String::new() };
+    let tab = v["tabs"].as_array().and_then(|t| t.iter().find(|t| t["active"] == true)).cloned().unwrap_or_default();
+    json!({"event": "tabs", "page": v["page"], "url": url, "tabs": [tab], "shown": shown, "parked": true}).to_string()
+}
 
 /// `args` with `homeUrl` set to the start page (left out for a blank one): the helper opens it only on a page that is new or blank.
 pub fn with_home_url(args: &Value, home: Option<&str>) -> Value {
@@ -508,13 +598,22 @@ pub fn content(line: &str) -> (bool, Vec<Value>) {
 pub async fn preview(hub: &Arc<Hub>, thread: &str, name: &str, args: &Value) -> (bool, Value) {
     let blocks = |ok: bool, b: Vec<Value>| (ok, json!({ "$content": b }));
     let Some(b) = get(hub) else { return blocks(false, vec![json!({"type":"text","text":"no browser in this Backplane"})]) };
-    // preview_open / preview_navigate bring the Browser tab forward in the thread's viewer, as the call starts (and on paired machines)
-    if matches!(name, "preview_open" | "preview_navigate") {
+    let owner = super::driver::browser_owner(hub, thread);
+    // the person has the page: the call waits for it, and is refused only when they go on for long
+    b.wait_turn(&owner).await;
+    // preview_open / preview_navigate bring the Browser tab forward in the thread's viewer, as their turn comes (and on paired machines); not while the
+    // person still has the page, as the call is refused
+    if matches!(name, "preview_open" | "preview_navigate") && b.drive_of(&owner).await.is_empty() {
         hub.push_all(&json!({"t":"view","thread":thread,"kind":"browser","path":""}));
         let (h, ann) = (hub.clone(), json!({"thread": thread, "path": "", "kind": "browser"}));
         tokio::spawn(async move { h.far_announce("viewer.show", &ann).await });
     }
-    let line = b.ask_as(&super::driver::browser_owner(hub, thread), &name[8..], args, true).await;
+    if matches!(name, "preview_open" | "preview_navigate") { b.note_shown(&owner).await }
+    // the agent goes on with a page whose helper went away: that page, not a blank one, is what it looks at or clicks in
+    else if name != "preview_status" && b.asleep(&owner).await {
+        let (ok, bl) = content(&b.ask_as(&owner, "open", &json!({}), true).await); if !ok { return blocks(ok, bl) }
+    }
+    let line = b.ask_as(&owner, &name[8..], args, true).await;
     let (ok, bl) = content(&line); blocks(ok, bl)
 }
 
@@ -527,7 +626,7 @@ impl crate::api::RpcHandler for Close {
             let t = p.get("thread").and_then(Value::as_str).unwrap_or("");
             if !t.is_empty() && self.0.st.lock().await.input.is_some() { let _ = self.0.ask(t, "close", &json!({})).await; }
             self.0.shots.gone(t);
-            self.0.set_drive(t, "").await; self.0.st.lock().await.tabs.remove(t); self.0.hub.set_info(&format!("browser.tabs.{t}"), "").await;
+            self.0.set_drive(t, "").await; { let mut st = self.0.st.lock().await; st.tabs.remove(t); st.last.remove(t); st.shown.remove(t); st.parked.retain(|p| p != t); } self.0.hub.set_info(&format!("browser.tabs.{t}"), "").await;
             if !t.is_empty() && !crate::net::far::is(t) {
                 let (hub, ann_tabs, ann_drive) = (self.0.hub.clone(), json!({"bot": t, "tabs": ""}), json!({"bot": t, "drive": ""}));
                 tokio::spawn(async move {

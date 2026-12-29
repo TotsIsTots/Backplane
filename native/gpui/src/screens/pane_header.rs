@@ -53,7 +53,7 @@ impl Identity {
             "board" => "viewer.board", "schematic" => "viewer.schematic", "gerbers" => "gpui.gerbers",
             "3d" => "viewer.solid", "simulation" => "gpui.simulation", "kicad" => "gpui.f.name.kicad",
             "mech" => "viewer.mech", "browser" => "bots.tab.browser",
-            "split" => "gpui.split", "diff" => "viewer.diff", "review" => "viewer.review", "files" => "viewer.files", _ => page,
+            "split" => "gpui.split", "diff" => "viewer.diff", "review" => "viewer.review", "files" => "viewer.files", "system" => "gpui.c.system.title", _ => page,
         };
         let label = facts["label"].as_str().map(trs).unwrap_or_else(|| t(fallback_key));
         let source = if page == "split" {
@@ -134,6 +134,8 @@ pub enum Press {
     Camera(WeakEntity<crate::viewers::solid::SolidPage>, crate::viewers::solid::SolidTool),
     GerbView(Vec<String>),
     Export10,
+    /// the System page: a system, and a side of it
+    System(crate::viewers::system_page::Go),
     Split(&'static str),
     Tile(super::tile_menu::Action),
     FocusProbe,
@@ -197,6 +199,7 @@ impl Press {
             }
             Self::GerbView(files) => this.open_in_gerbview(files.clone(), cx),
             Self::Export10 => super::export10::open(this, cx),
+            Self::System(go) => go.run(cx),
             Self::Split(pane) => viewer::toggle_split(this, pane, cx),
             Self::Tile(action) => action.run(this, cx),
             Self::FocusProbe => {
@@ -291,7 +294,7 @@ fn listener_key(entity: WeakEntity<Backplane>, press: Press) -> impl Fn(&KeyDown
     }
 }
 
-fn face(light: bool, tool: &Tool, entity: &WeakEntity<Backplane>, press: &Press, menu: bool, board_width: f32, compact_layers: bool, room: f32) -> AnyElement {
+fn face(light: bool, tool: &Tool, entity: &WeakEntity<Backplane>, press: &Press, menu: bool, board_width: f32, compact_layers: bool) -> AnyElement {
     let c = |name| theme::color(light, name);
     if matches!(press, Press::Edit) && !menu {
         let pending = tool.label == trs("Opening…");
@@ -325,18 +328,6 @@ fn face(light: bool, tool: &Tool, entity: &WeakEntity<Backplane>, press: &Press,
     let d = if matches!(press, Press::Browser(_)) && !menu {
         d.border_color(gpui::transparent_black()).bg(gpui::transparent_black())
             .when(tool.icon.is_some(), |d| d.px_0().size(crate::scale::tpx(super::head::BTN_H)).justify_center())
-            .when(tool.icon.is_none(), |d| {
-                let hand = tool.id == "br-hand";
-                let tiny = room < 310.;
-                let owner = if hand { t("secret.you") } else { t("model.col.agent") };
-                d.px_1().justify_center()
-                    .when(hand, |d| d.bg(c("accent")).text_color(c("on-accent")))
-                    .when(!hand, |d| d.bg(c("panel")).border_color(c("line")).text_color(c("text")))
-                    .child(div().size(px(6.)).rounded_full().bg(c(if hand { "on-accent" } else { "accent" })))
-                    .when(tiny, |d| d.w(px(24.)))
-                    .when(room >= 382., |d| d.child(owner).child("·"))
-                    .when(!tiny, |d| d.child(tool.label.clone()))
-            })
             .tooltip(crate::keys::tip(&tool.label, "", light))
             .when(tool.enabled, |d| d.focusable().tab_stop(true).focus(|s| s.border_color(c("accent")))
                 .on_key_down(listener_key(entity.clone(), press.clone()))
@@ -467,7 +458,7 @@ fn tool_group(id: &str) -> u8 {
 
 fn priority(id: &str, pane_action: bool) -> u8 {
     if matches!(id,"boards-btn" | "mech-add") { return 0 }
-    if matches!(id, "br-hand" | "br-take" | "br-url") { return 0 }
+    if matches!(id, "br-who" | "br-url") { return 0 }
     if matches!(id, "br-back" | "br-reload") { return 1 }
     if id == "solidcraft-full" || id == "solidcraft-pop" { return 0 }
     if id == "kicad-edit" { return 1 }
@@ -605,9 +596,8 @@ pub fn pane_header(light: bool, mut identity: Identity, tools: Vec<PaneTool<Tool
             (260., title_min.min((room - reserve - close_width - more - 2. * gap - 18.).max(0.)))
         } else { (260., title_min) };
         let address_min = if compact_browser {
-            let handoff = tools.iter().find(|t| matches!(t.id.as_str(), "br-take" | "br-hand"))
-                .map_or(0., |t| if room < 310. { 24. } else { measure(&t.label) + 24. });
-            browser_address_room(room - close_width - handoff, more, gap)
+            let who = if tools.iter().any(|t| t.id == "br-who") { 24. + gap } else { 0. };
+            browser_address_room(room - close_width - who, more, gap)
         } else { f32::from(crate::scale::tpx(160.)) };
         let mut widths = vec![];
         let mut items = vec![];
@@ -622,7 +612,7 @@ pub fn pane_header(light: bool, mut identity: Identity, tools: Vec<PaneTool<Tool
                 _ => None,
             };
             let inline = match tool.action.body {
-                ToolBody::Button(ref entity, ref press) => face(light, &tool, entity, press, false, board_width, compact_layers, room),
+                ToolBody::Button(ref entity, ref press) => face(light, &tool, entity, press, false, board_width, compact_layers),
                 ToolBody::Status(el) => el,
             };
             let wrapper = div().child(inline).when(id.ends_with(":add-beside"), |d| with_rect(d, || id.clone()));
