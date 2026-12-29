@@ -232,6 +232,7 @@ fn live_commits() -> &'static std::sync::Mutex<std::collections::HashMap<String,
 pub(crate) struct Live(String);
 impl Live {
     pub(crate) fn new(key: String) -> Result<Self, String> {
+        let key = super::canonical::one_spelling(&key); // (`<project>|pcb`: Windows gives a project's path with `/` and with `\`)
         let mut map = live_commits().lock().unwrap();
         let users = map.entry(key.clone()).or_default();
         if users.cleaning { return Err("An earlier KiCad commit is being cleaned up. Retry after that edit finishes.".into()) }

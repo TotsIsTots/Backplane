@@ -223,6 +223,14 @@ fn ensure_private_sock_dir(dir: &Path) -> Result<(), String> {
     check_dir_owner_no_symlink(dir, uid)
 }
 
+/// `project` as one of `known` has it. On Windows one project's path comes with `/` and with `\` and in any letter case (its board from the client, its
+/// sheets from KiCad): taken for two projects it got two KiCads, which filled both places and left "busy" for everyone.
+fn spelled_as<'a>(mut known: impl Iterator<Item = &'a str>, project: &str, windows: bool) -> String {
+    if !windows { return project.to_string() }
+    let key = |p: &str| super::canonical::windows_key(p).to_lowercase();
+    let k = key(project);
+    known.find(|x| key(x) == k).unwrap_or(project).to_string()
+}
 impl Actor {
     fn srv(&self, project: &str) -> Srv { self.srvs.iter().find(|s| s.project == project).cloned().unwrap_or_else(|| Srv::none(project)) } // KServe.get
     fn put(&mut self, s: Srv) { match self.srvs.iter_mut().find(|x| x.project == s.project) { Some(x) => *x = s, None => self.srvs.push(s) } } // KServe.put
@@ -676,12 +684,15 @@ impl Actor {
             let _ = reply.send(json!({"ok":false,"error":why}));
         }
     }
+    /// The name the project's server already goes by here: what comes from outside is spelled in several ways.
+    fn known(&self, project: String) -> String { spelled_as(self.srvs.iter().map(|s| s.project.as_str()), &project, cfg!(windows)) }
     fn handle(&mut self, m: Msg) {
         match m {
-            Msg::Ask { client, project, env, ty, msg, deadline, reply } => { self.env = env.clone(); self.reap_dead(); self.ask(Wt { client, project, ty, msg, env, deadline, reply }) }
+            Msg::Ask { client, project, env, ty, msg, deadline, reply } => { let project = self.known(project); self.env = env.clone(); self.reap_dead(); self.ask(Wt { client, project, ty, msg, env, deadline, reply }) }
             Msg::Raw { sock, env, ty, msg, timeout_ms, fence, reply } => {
                 if reply.is_closed() { return }
                 if let Some((proj, expected_gen)) = fence {
+                    let proj = self.known(proj);
                     if self.launch_gen(&proj) != expected_gen || self.srv(&proj).sock != sock {
                         let _ = reply.send(failed("stale KiCad server generation"));
                         return;
@@ -690,18 +701,19 @@ impl Actor {
                 let f = self.call_fields(&sock, &env, &ty, msg, timeout_ms);
                 self.call(f, reply)
             }
-            Msg::Retire { project, reply } => self.retire(project, reply),
+            Msg::Retire { project, reply } => { let p = self.known(project); self.retire(p, reply) }
             Msg::Retired { project, launch_gen, ok, why, reply } => self.retired(project, launch_gen, ok, why, reply),
             Msg::Busy(r) => { self.reap_dead(); let _ = r.send(ks::count(&self.srvs) > 0); }
             Msg::Info(r) => { self.reap_dead(); let _ = r.send(ks::lines(&self.srvs)); }
-            Msg::Argv { project, env, reply } => { let d = self.sock_dir(&project); let _ = reply.send(super::blood::argv(&env, &project, &d, self.hub_pid).join(" ")); }
+            Msg::Argv { project, env, reply } => { let project = self.known(project); let d = self.sock_dir(&project); let _ = reply.send(super::blood::argv(&env, &project, &d, self.hub_pid).join(" ")); }
             Msg::ReadySock { project, reply } => {
-                self.reap_dead();
+                let project = self.known(project); self.reap_dead();
                 let s = self.srv(&project);
                 let out = (matches!(s.state.as_str(), "ready" | "unresponsive") && !s.sock.is_empty()).then(|| (s.sock, self.launch_gen(&project)));
                 let _ = reply.send(out);
             }
             Msg::Invalidate { project, launch_gen, why, reply } => {
+                let project = self.known(project);
                 if self.launch_gen(&project) != launch_gen {
                     let _ = reply.send(false);
                 } else if self.process_alive(&project) == Some(false) {
@@ -2310,6 +2322,12 @@ mod tests {
         assert_eq!(lines.lock().unwrap().clone(), format!("{project}|ready|"));
         for _ in 0..40 { tokio::time::sleep(Duration::from_millis(100)).await; if lines.lock().unwrap().contains("|stopped|") { break } }
         assert_eq!(lines.lock().unwrap().clone(), format!("{project}|stopped|"));
+    }
+    #[test] fn one_project_is_one_kicad_however_its_path_is_spelled() {
+        let known = || ["C:\\Work\\amp\\amp.kicad_pro", "C:\\Work\\b\\b.kicad_pro"].into_iter();
+        for p in ["C:/Work/amp/amp.kicad_pro", "c:\\work\\AMP\\amp.kicad_pro", "\\\\?\\C:\\Work\\amp\\amp.kicad_pro", "C:\\Work/amp\\amp.kicad_pro"] { assert_eq!(spelled_as(known(), p, true), known().next().unwrap(), "{p}"); }
+        assert_eq!(spelled_as(known(), "C:/Work/amp2/amp.kicad_pro", true), "C:/Work/amp2/amp.kicad_pro", "another project");
+        assert_eq!(spelled_as(["/w/Amp.kicad_pro"].into_iter(), "/w/amp.kicad_pro", false), "/w/amp.kicad_pro", "two files elsewhere");
     }
     #[test] fn a_copy_runs_only_the_listed_kicad_reads() {
         for t in ["kiapi.board.commands.GetItems", "kiapi.common.commands.Ping", "kiapi.backplane.GetCapabilities"] { assert_eq!(copy_ipc_refused(true, t), None, "{t}") }
