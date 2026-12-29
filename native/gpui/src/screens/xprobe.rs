@@ -124,7 +124,10 @@ pub fn got_select(app: &mut Backplane, v: &Value) {
     if let Some(z) = app.screens.xprobe.zoom.as_mut() { if z.0.is_empty() { z.0 = r["probe"].as_str().unwrap_or("").to_string(); } }
     if r["probe"].as_str().map_or(true, str::is_empty) { app.screens.xprobe.zoom = None; }
     app.screens.xprobe.place = place(r).filter(|_| app.screens.xprobe.zoom.is_some());
+    if tell_api(&mut app.screens.xprobe.told, r) { app.note = crate::i18n::tf("gpui.kicad.api.off", &[]); app.ui_epoch += 1; }
 }
+/// Whether to say how KiCad's API is turned on: the person has the board open in their own KiCad and it does not listen. Once for a project.
+fn tell_api(told: &mut std::collections::HashSet<String>, r: &Value) -> bool { r["note"] == "api_off" && told.insert(r["project"].as_str().unwrap_or("").to_string()) }
 /// The place in a select's answer, when it gives one.
 pub fn place(r: &Value) -> Option<[f32; 2]> { Some([r["at"][0].as_f64()? as f32, r["at"][1].as_f64()? as f32]) }
 /// While drawing the viewer: a zoom waiting for the hub's probe, done once the page shows it with a drawing and a size (given up after 15 s).
@@ -149,9 +152,9 @@ pub fn zoom_pending(app: &mut Backplane) {
         match place.filter(|_| k.starts_with("0|")) { Some(p) => super::plotview::show_place(app, s, p), None => super::plotview::bring_into_view(app, s) }
     }
 }
-/// A piece tapped in a viewer, selected in the KiCad open for the project (the hub skips it when none is; the viewers keep their own probe).
+/// A piece tapped in a viewer, selected in the KiCad open for the project, Backplane's or the person's own (the hub skips it when none is; the
+/// viewers keep their own probe).
 pub fn tapped(app: &mut Backplane, card: &super::plot::Card) {
-    if !app.screens.kicad_infos.values().any(|i| i["state"] == "ready") { return }
     let Some(mut p) = names_for_card(card) else { return };
     let tid = crate::screens::attach::raw_id(app.data["thread"]["id"].as_str().unwrap_or("")).to_string();
     p["thread"] = json!(tid); p["zoom"] = json!(true); p["from"] = json!("viewer");
@@ -161,6 +164,8 @@ pub fn tapped(app: &mut Backplane, card: &super::plot::Card) {
 /// The window's cross-probe state.
 #[derive(Default)]
 pub struct State {
+    /// The projects whose person was told how to turn on KiCad's API.
+    told: std::collections::HashSet<String>,
     /// The thread the names were asked for, and when.
     pub asked: (String, Option<std::time::Instant>),
     pub design: std::rc::Rc<Design>,
@@ -170,3 +175,12 @@ pub struct State {
     pub place: Option<[f32; 2]>,
 }
 
+
+#[cfg(test)]
+mod api_tests {
+    #[test] fn how_to_turn_on_kicads_api_is_said_once_for_a_project() {
+        let (mut told, r) = (Default::default(), |p: &str, n: &str| serde_json::json!({"kicad": false, "project": p, "note": n}));
+        assert!(!super::tell_api(&mut told, &r("/a.kicad_pro", ""))); assert!(super::tell_api(&mut told, &r("/a.kicad_pro", "api_off")));
+        assert!(!super::tell_api(&mut told, &r("/a.kicad_pro", "api_off"))); assert!(super::tell_api(&mut told, &r("/b.kicad_pro", "api_off")));
+    }
+}

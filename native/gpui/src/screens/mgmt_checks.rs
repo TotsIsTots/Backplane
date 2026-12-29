@@ -419,10 +419,11 @@ pub fn body(app: &mut Backplane, d: &Value, light: bool, cx: &mut Context<Backpl
     // what these results leave out, said plainly: the background runs skip the library checks, so the counts can differ from KiCad's own DRC
     let left_out = ["drc", "erc"].iter().any(|k| !d[*k].is_null() && !s(&d[*k], "note").is_empty());
     let full_ran = ["drc", "erc"].iter().any(|k| d[*k]["full"] == true);
-    let foot = (left_out || full_ran).then(|| div().flex_shrink_0().flex().flex_wrap().items_center().gap_x_2().px_2().py(px(4.)).border_t_1().border_color(c("line")).text_size(crate::scale::tpx(11.)).text_color(c("faint"))
-        .child(div().flex_grow().flex_shrink().flex_basis(crate::scale::tpx(160.)).min_w_0().child(if left_out { tf("gpui.mgmt.checks.library", &[]) } else { tf("gpui.mgmt.checks.withlib", &[]) }))
-        .when(left_out, |x| x.child(crate::ui::with_rect(div().id("checks-full"), || "mgmt:checks:full".into()).max_w_full().px_2().border_1().border_color(c("line")).text_color(c("dim")).cursor_pointer()
-            .hover(|x| x.text_color(c("text")).bg(c("panel"))).child(tf("gpui.mgmt.checks.fullrun", &[])).on_click(cx.listener(|this, _, _, cx| run_full(this, cx))))));
+    let foot = (left_out || full_ran).then(|| div().flex_shrink_0().flex().flex_col().gap_1().px_2().py(px(4.)).border_t_1().border_color(c("line")).text_size(crate::scale::tpx(11.)).text_color(c("faint"))
+        // on a line of its own: beside the button its wrapped text was given the height of fewer lines than it had, and its end was cut off
+        .child(div().w_full().min_w_0().child(if left_out { tf("gpui.mgmt.checks.library", &[]) } else { tf("gpui.mgmt.checks.withlib", &[]) }))
+        .when(left_out, |x| x.child(div().flex().child(crate::ui::with_rect(div().id("checks-full"), || "mgmt:checks:full".into()).max_w_full().px_2().border_1().border_color(c("line")).text_color(c("dim")).cursor_pointer()
+            .hover(|x| x.text_color(c("text")).bg(c("panel"))).child(tf("gpui.mgmt.checks.fullrun", &[])).on_click(cx.listener(|this, _, _, cx| run_full(this, cx)))))));
 
     let list = if let [Item::Msg(key)] = its.as_slice() {
         let loading = search && found.is_none() || d["drc"]["state"] == "running" || d["erc"]["state"] == "running";

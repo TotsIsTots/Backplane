@@ -528,7 +528,7 @@ fn save(hub: &Hub, pro: &str, p: &Proj) {
     // Editor results can include unsaved changes. Never reload one as a check of the saved files.
     let one = |s: &Src| json!({"rev": s.sched.ran_rev, "at": s.at, "took": s.took, "had": s.had && !s.in_editor, "peak_mb": s.peak_mb, "peak_full_mb": s.peak_full_mb, "full": s.full, "failed": if s.state == "failed" { s.reason.clone() } else { String::new() }, "findings": s.findings.iter().map(fd::to_json).collect::<Vec<_>>()});
     let ext: serde_json::Map<String, Value> = p.ext.iter().map(|(k, e)| (k.clone(), json!({"rev": e.rev, "meta": e.meta, "at": e.at, "findings": e.findings.iter().map(fd::to_json).collect::<Vec<_>>()}))).collect();
-    let v = json!({"pro": pro, "drc": one(&p.drc), "erc": one(&p.erc), "ext": ext, "board": if p.board.held { "" } else { &p.board.done }});
+    let v = json!({"pro": pro, "drc": one(&p.drc), "erc": one(&p.erc), "ext": ext, "board": if p.board.held { "" } else { &p.board.done }, "held": p.board.held});
     let f = cache_file(hub, pro);
     let _ = std::fs::create_dir_all(cache_dir(hub));
     let tmp = f.with_extension("tmp");
@@ -549,6 +549,8 @@ fn load(hub: &Hub, pro: &str, p: &mut Proj) {
         if !failed.is_empty() { src.state = "failed".into(); src.reason = failed.into(); }
     }
     p.board.done = v["board"].as_str().unwrap_or("").into();
+    // (let go while Backplane was closed: the first look finds it free and asks a DRC that failed of it again)
+    p.board.held = v["held"] == true;
     for (k, o) in v["ext"].as_object().into_iter().flatten() {
         let findings: Vec<Finding> = o["findings"].as_array().into_iter().flatten().map(fd::from_json).collect();
         register_source(k, o["meta"]["label"].as_str().unwrap_or(""));
@@ -1607,9 +1609,18 @@ pub async fn request(hub: &Arc<Hub>, method: &str, p: &Value) -> Result<Value, S
             let mut sel = fd::select_params(&f);
             sel["project"] = json!(pro);
             sel["quick"] = json!(true); // a person's press: answered once the frame on screen has it (xprobe.rs), hidden frames after
+            // KiCad's own API takes the items themselves; a net's name does not say where on it
+            sel["ids"] = json!(f.anchors.iter().filter(|a| a.doc == "pcb" && !a.uuid.is_empty()).map(|a| &a.uuid).collect::<Vec<_>>());
+            if let Some(at) = fd::spot(&f) { sel["at"] = json!(at) }
             let empty = ["references", "pins", "nets"].iter().all(|k| sel[*k].as_array().map_or(true, |a| a.is_empty()));
             if empty {
                 // nothing with a name (a board edge, a drawing): show the editor
+                if embed::gui_route(&pro).is_none() {
+                    let want = super::outside::Want { ids: super::outside::ids(&sel["ids"]), zoom: true, ..Default::default() };
+                    let mut out = super::outside::select(&with(&pro, |p| p.files.pcb.clone()).unwrap_or_default(), want).await;
+                    out["project"] = json!(pro); out["id"] = json!(f.id); out["select"] = sel;
+                    return Ok(out)
+                }
                 let shown = embed::show_for(&pro, sel["show"].as_str().unwrap_or("PCB"), "").await.is_ok();
                 return Ok(json!({"project": pro, "id": f.id, "kicad": shown, "select": sel}))
             }
@@ -1958,7 +1969,7 @@ mod tests {
         for failed in [false, true] {
             let hold = Hold::of(&pcb);
             formal_after_drc(&hub, &pro).await; assert_eq!(rules(), [derive::UNREADABLE]);
-            let mut kept = Proj::default(); load(&hub, &pro, &mut kept); assert!(kept.board.done.is_empty(), "a hub started again looks again");
+            let mut kept = Proj::default(); load(&hub, &pro, &mut kept); assert!(kept.board.done.is_empty() && kept.board.held, "a hub started again looks again, and asks a DRC that failed of it again");
             if failed { state().lock().unwrap().get_mut(&pro).unwrap().drc.state = "failed".into() }
             tick(&hub).await; assert!(with(&pro, |x| x.board.held && !x.board.busy() && !x.drc.sched.demand).unwrap(), "nothing is tried while it is held");
             drop(hold); drc_ran(); // (a file's rights are part of its revision; a lock on Windows is not)

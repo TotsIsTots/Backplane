@@ -121,6 +121,7 @@ pub fn builtin() -> Arc<Schema> {
                         ("board_filename", 4, One(0, T::String, "")),
                         ("project", 5, Opt(T::Message, ".kiapi.common.types.ProjectSpecifier")),
                     ]),
+                    msg_of("ItemHeader", &[], &[("document", 1, Opt(T::Message, ".kiapi.common.types.DocumentSpecifier")), ("container", 2, Opt(T::Message, ".kiapi.common.types.KIID"))]),
                 ]),
             file("kiapi_commands.proto", "kiapi.common.commands", &["kiapi_types.proto"],
                 vec![
@@ -139,6 +140,10 @@ pub fn builtin() -> Arc<Schema> {
                     // `frame` (bp.13 batch 6, runaction-frame): the editor the action is for; absent, eeschema.* goes to the schematic editor
                     // and the rest to the board editor while one is open
                     msg_of("RunAction", &[], &[("action", 1, Opt(T::String, "")), ("frame", 100, Opt(T::Enum, ".kiapi.common.types.FrameType"))]),
+                    // the selection in KiCad's own editors (kicad/outside.rs); its items are `Any`s, taken as bytes: they are only counted
+                    msg_of("ClearSelection", &[], &[("header", 1, Opt(T::Message, ".kiapi.common.types.ItemHeader"))]),
+                    msg_of("AddToSelection", &[], &[("header", 1, Opt(T::Message, ".kiapi.common.types.ItemHeader")), ("items", 2, Rep(T::Message, ".kiapi.common.types.KIID"))]),
+                    msg_of("SelectionResponse", &[], &[("items", 1, Rep(T::Bytes, ""))]),
                     msg_of("RunActionResponse", &[], &[("status", 1, Opt(T::Enum, ".kiapi.common.commands.RunActionStatus"))]),
                 ]),
             file("kiapi_backplane.proto", "kiapi.backplane", &[],

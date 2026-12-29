@@ -159,6 +159,19 @@ Backplane's bare keys (the rail's B S 3 V M F D R W, `/`) only bind where no vie
   - **Runtimes.** bp.9 uses `kiapi.backplane.embed.SelectItems {kind, references, nets, pins, zoom}` on each open PCB/SCH frame (gated on the runtime's `api.desc`). bp.8 has `ShowFrame {kind, item}`: one part is cross-probed (selected and centred) on the shown frame; nets are only lit in Backplane's viewers.
 - **The project manager** is hidden in embedded mode. Opening a different project goes through Backplane (another thread or project), not KiCad's File → Open Project. The fork disables that menu item in embedded mode.
 
+## A KiCad you opened yourself
+
+With no KiCad of Backplane's open for the project, a pick (a finding, a part, pin or net in the chat, a viewer or the BOM) goes to the KiCad the
+person started themselves, when it has the project's board open (`native/host/src/kicad/outside.rs`). KiCad 9 or later, on every system.
+
+- KiCad's API must be on: Preferences > Plugins > Enable KiCad API. KiCad comes with it off. When the board is held by a KiCad that does not listen,
+  the answer has `note: "api_off"` and the desktop client says how, once per project.
+- Its socket is `<temp>/kicad/api.sock` (macOS `/tmp/kicad/api.sock`; a second KiCad's `api-<pid>.sock`). The KiCad whose open board is the project's gets it.
+- KiCad's own API selects items by id, so the hub finds them in the board's file. A finding that names its items goes by those; a net's finding shows
+  the net's piece nearest to it. Changes not yet saved in KiCad are not in the file: an item only there is answered as not found. A KiCad that refuses (a dialog is open in it) is `why` in the answer.
+- The schematic editor's API takes no selection. For a schematic finding the parts are selected on the board and passed on with KiCad's "Select on Schematic".
+- Selecting and zooming only. It is no route for an agent's edits, checks in the editor, or the pane.
+
 ## Size and layout
 - **Geometry is the client's job**, with no hub in the path. On every layout where the pane moves or changes size, the client moves and resizes the visible frame's child to the pane's rectangle in device pixels (`XMoveResizeWindow` / `SetWindowPos`). An X client may configure any window in its own tree. KiCad sees an ordinary `ConfigureNotify`/`WM_SIZE`. Several layouts in one frame send only the last size.
 - **DPI:**

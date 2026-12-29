@@ -6,6 +6,8 @@
 //!   found: `{kicad, found, not_found, probe}`; `kicad: false` when no KiCad is open for the project (the viewers still light it).
 //!   bp.9 runtimes: `kiapi.backplane.embed.SelectItems {kind, references, nets, pins, zoom}` to each open PCB/SCH frame.
 //!   bp.8 runtimes: `ShowFrame {kind, item: <first reference>}` (KIWAY cross-probe: select and centre) on the shown editor, or on `show`.
+//!   No KiCad of Backplane's open for it: the one the person opened themselves, if it has the board (outside.rs; `ids` and `at`, a finding's
+//!   items and place, are for that one).
 //! - `kicad.names {project | thread}`: the project's reference designators and net names (the board's footprints and nets, the schematic's symbols and
 //!   labels, every sheet), for the timeline to make them clickable.
 //! - KiCad's `ET_SELECTION_CHANGED` (bp.9, the person's own selection): published as info `kicad.sel.<digest>` and set as the board probe, so the
@@ -1321,7 +1323,10 @@ pub async fn select(hub: &Arc<Hub>, p: &Value) -> Result<Value, String> {
     st.mark("probe");
     // `quick`: a person's press (the panels): answered once the shown frame has it; agents (kicad_select) get every frame's found/not_found
     let quick = p["quick"].as_bool().unwrap_or(false);
-    let mut out = select_in_kicad_steps(&files.pro, &n, zoom, show, quick, &mut st).await?;
+    let mut out = if embed::gui_route(&files.pro).is_some() { select_in_kicad_steps(&files.pro, &n, zoom, show, quick, &mut st).await? } else {
+        // none of Backplane's: the KiCad the person has it open in (outside.rs)
+        super::outside::select(&files.pcb, super::outside::Want { ids: super::outside::ids(&p["ids"]), names: n.clone(), at: serde_json::from_value(p["at"].clone()).ok(), sch: show == "SCH", zoom }).await
+    };
     st.print("editor.kicad.select");
     out["project"] = json!(files.pro); out["probe"] = json!(probe);
     Ok(out)

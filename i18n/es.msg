@@ -5571,6 +5571,7 @@ gpui.mgmt.checks.nomatch = Nada coincide con el filtro.
 gpui.mgmt.checks.library = Las comprobaciones de librería (huellas y símbolos frente a sus librerías) no están en estas ejecuciones, así que los conteos pueden diferir del DRC propio de KiCad.
 gpui.mgmt.checks.withlib = Incluye las comprobaciones de librería.
 gpui.mgmt.checks.fullrun = Ejecutar todas las comprobaciones
+gpui.kicad.api.off = KiCad tiene esta placa abierta pero no acepta peticiones. Para ver allí lo que eliges, activa Preferencias > Complementos > Activar API de KiCad en KiCad.
 gpui.mgmt.checks.allsources = Todas las fuentes
 gpui.mgmt.checks.judged = juzgado por agente
 gpui.mgmt.bom.dnp.tip = No montar estas piezas

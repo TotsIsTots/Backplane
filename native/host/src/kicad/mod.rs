@@ -61,6 +61,7 @@ mod tscircuit_inputs;
 pub mod watch;
 mod redline;
 pub mod xprobe;
+pub mod outside;
 pub mod reload;
 pub mod comment;
 pub mod findings;

@@ -33,7 +33,7 @@ projects, the oldest dropped). A press on a tab is drawn at once and confirmed b
   Lines are in natural order of their first reference (`id`). The panel sends at most 400 lines within 64 KiB.
   `more` counts omitted lines. Totals, lifecycle checks and design review use the full list.
 - Once a populated line has a part number or supplier code, the badge counts missing MPNs on populated lines.
-- A press on a line selects its parts in the open KiCad and lights them in the viewers (`editor.kicad.select`).
+- A press on a line selects its parts in the open KiCad and lights them in the viewers (`editor.kicad.select`), Backplane's or the person's own (docs/embedded-editors.md).
 - Each populated line with an MPN or a fab number carries `key` (`mpn:<MPN>` or `fab:<number>`) and `stock`. A quote includes
   `model` when the catalogue supplies it. Status is `in`, `low` (under five builds' worth), `out` (fewer than `need`), `unknown` or `checking`.
   `boards` is the first ordered board fab file's `qty` (`order != false`), defaulting to one. Stock and price breaks use the combined `need` across

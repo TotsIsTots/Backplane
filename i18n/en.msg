@@ -5569,6 +5569,7 @@ gpui.mgmt.checks.nomatch = Nothing matches the filter.
 gpui.mgmt.checks.library = Library checks (footprints and symbols against their libraries) are not in these runs, so counts can differ from KiCad's own DRC.
 gpui.mgmt.checks.withlib = Includes the library checks.
 gpui.mgmt.checks.fullrun = Run all checks
+gpui.kicad.api.off = KiCad has this board open but takes no requests. To see your picks there, turn on Preferences > Plugins > Enable KiCad API in KiCad.
 gpui.mgmt.checks.allsources = All sources
 gpui.mgmt.checks.judged = agent-judged
 gpui.mgmt.bom.dnp.tip = Do not place these parts

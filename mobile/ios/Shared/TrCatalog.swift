@@ -5442,6 +5442,7 @@ gpui.mgmt.checks.nomatch	Nothing matches the filter.	絞り込みに合うもの
 gpui.mgmt.checks.library	Library checks (footprints and symbols against their libraries) are not in these runs, so counts can differ from KiCad's own DRC.	ライブラリのチェック（フットプリントとシンボルをライブラリと照合）はこの実行に含まれないため、KiCadのDRCと件数が異なることがあります。	Las comprobaciones de librería (huellas y símbolos frente a sus librerías) no están en estas ejecuciones, así que los conteos pueden diferir del DRC propio de KiCad.
 gpui.mgmt.checks.withlib	Includes the library checks.	ライブラリのチェックを含みます。	Incluye las comprobaciones de librería.
 gpui.mgmt.checks.fullrun	Run all checks	すべてチェック	Ejecutar todas las comprobaciones
+gpui.kicad.api.off	KiCad has this board open but takes no requests. To see your picks there, turn on Preferences > Plugins > Enable KiCad API in KiCad.	この基板はKiCadで開かれていますが、KiCadがリクエストを受け付けていません。選んだ項目をKiCadで表示するには、KiCadの「設定」>「プラグイン」>「KiCad API を有効にする」をオンにしてください。	KiCad tiene esta placa abierta pero no acepta peticiones. Para ver allí lo que eliges, activa Preferencias > Complementos > Activar API de KiCad en KiCad.
 gpui.mgmt.checks.allsources	All sources	すべての種類	Todas las fuentes
 gpui.mgmt.checks.judged	agent-judged	エージェントの判断	juzgado por agente
 gpui.mgmt.bom.dnp.tip	Do not place these parts	これらの部品を実装しない	No montar estas piezas

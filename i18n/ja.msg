@@ -5592,6 +5592,7 @@ gpui.mgmt.checks.nomatch = 絞り込みに合うものはありません。
 gpui.mgmt.checks.library = ライブラリのチェック（フットプリントとシンボルをライブラリと照合）はこの実行に含まれないため、KiCadのDRCと件数が異なることがあります。
 gpui.mgmt.checks.withlib = ライブラリのチェックを含みます。
 gpui.mgmt.checks.fullrun = すべてチェック
+gpui.kicad.api.off = この基板はKiCadで開かれていますが、KiCadがリクエストを受け付けていません。選んだ項目をKiCadで表示するには、KiCadの「設定」>「プラグイン」>「KiCad API を有効にする」をオンにしてください。
 gpui.mgmt.checks.allsources = すべての種類
 gpui.mgmt.checks.judged = エージェントの判断
 gpui.mgmt.bom.dnp.tip = これらの部品を実装しない
