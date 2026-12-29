@@ -311,9 +311,10 @@ struct Ext { at: u64, findings: Vec<Finding>, counts: Counts, rev: String, meta:
 #[derive(Default)]
 struct Proj { files: project::Files, drc: Src, erc: Src, asked: u64, loaded: bool, republish: bool, ext: BTreeMap<String, Ext>, guard: Guard, board: Board }
 /// What the board checks (`formal_after_drc`) are of: the revision on disk (`board_rev`), the last one they ran on, how often they were asked for, how
-/// many of those a run has begun after, and whether one goes (whose turn it is: `gate`).
+/// many of those a run has begun after, and whether one goes (whose turn it is: `gate`). `held`: another program held the board's file as they
+/// looked at it, which its revision does not say.
 #[derive(Default)]
-struct Board { seen: String, done: String, asked: u64, begun: u64, #[cfg(test)] runs: u64, running: bool, gate: Arc<tokio::sync::Mutex<()>> }
+struct Board { seen: String, done: String, held: bool, asked: u64, begun: u64, #[cfg(test)] runs: u64, running: bool, gate: Arc<tokio::sync::Mutex<()>> }
 impl Board { fn busy(&self) -> bool { self.running || self.asked > self.begun } }
 /// Whether this runtime's DRC can be trusted on this board (review/stockdrc.rs): looked at again when the DRC result's revision changes.
 #[derive(Default)]
@@ -331,6 +332,12 @@ impl Proj {
     fn board_due(&self) -> bool {
         let d = &self.drc.sched;
         !self.board.busy() && !self.board.seen.is_empty() && self.board.seen != self.board.done && d.running_since == 0 && !d.disk_rev.is_empty() && d.ran_rev == d.disk_rev && (self.drc.had || self.drc.state == "failed")
+    }
+    /// The board's file can be read again: what could not be done meanwhile is due. (Asked once: a DRC that fails again has another reason.)
+    fn board_free(&mut self) {
+        self.board.held = false;
+        if self.drc.state == "failed" && self.drc.sched.running_since == 0 { self.request_run("drc", self.drc.full, false) } // (and after it, these)
+        else { self.board.done.clear() }
     }
     /// `saved` (the review's): only what is missing. A check that is of the saved files, or running on them now, is not asked for again: a
     /// long DRC would start over as it ended, and its result be waited for in vain.
@@ -513,7 +520,7 @@ fn save(hub: &Hub, pro: &str, p: &Proj) {
     // Editor results can include unsaved changes. Never reload one as a check of the saved files.
     let one = |s: &Src| json!({"rev": s.sched.ran_rev, "at": s.at, "took": s.took, "had": s.had && !s.in_editor, "peak_mb": s.peak_mb, "peak_full_mb": s.peak_full_mb, "full": s.full, "failed": if s.state == "failed" { s.reason.clone() } else { String::new() }, "findings": s.findings.iter().map(fd::to_json).collect::<Vec<_>>()});
     let ext: serde_json::Map<String, Value> = p.ext.iter().map(|(k, e)| (k.clone(), json!({"rev": e.rev, "meta": e.meta, "at": e.at, "findings": e.findings.iter().map(fd::to_json).collect::<Vec<_>>()}))).collect();
-    let v = json!({"pro": pro, "drc": one(&p.drc), "erc": one(&p.erc), "ext": ext, "board": p.board.done});
+    let v = json!({"pro": pro, "drc": one(&p.drc), "erc": one(&p.erc), "ext": ext, "board": if p.board.held { "" } else { &p.board.done }});
     let f = cache_file(hub, pro);
     let _ = std::fs::create_dir_all(cache_dir(hub));
     let tmp = f.with_extension("tmp");
@@ -697,12 +704,13 @@ async fn tick(hub: &Arc<Hub>) -> u64 {
         // Its folder is asked first: while one does not answer, the other projects' checks go on. All that looks at its files is done here, on a thread that
         // may wait, and before the lock every project's checks share.
         let f2 = files.clone();
+        let was_held = with(&pro, |p| p.board.held && !p.board.busy()).unwrap_or(false);
         let (root, home, own) = (crate::fab::panel::root_of_pro(hub, &pro).await, hub.cfg.home.clone(), own_rev(hub));
         let looked = crate::files::reach::apart(super::canonical::folder_of(&pro), move || async move {
             let locks: Vec<String> = [&f2.pcb, &f2.sch].into_iter().filter(|d| !d.is_empty()).map(|d| super::canonical::doc_lock(d)).collect();
-            (locks, disk_revs(&f2), board_rev(&f2, root.as_deref(), &home, &own), doc_bytes(&f2, "drc"), doc_bytes(&f2, "erc"))
+            (locks, disk_revs(&f2), board_rev(&f2, root.as_deref(), &home, &own), doc_bytes(&f2, "drc"), doc_bytes(&f2, "erc"), was_held && !held(Path::new(&f2.pcb)))
         }).await;
-        let Ok((locks, (erc_rev, drc_rev), board, drc_bytes, erc_bytes)) = looked else { continue };
+        let Ok((locks, (erc_rev, drc_rev), board, drc_bytes, erc_bytes, free_again)) = looked else { continue };
         let bytes = |s: &str| if s == "drc" { drc_bytes } else { erc_bytes };
         let agent = { let mut held = HELD.get_or_init(Default::default).lock().unwrap().clone(); let a = agent_since(hub, &locks, &mut held, &pro).await; *HELD.get().unwrap().lock().unwrap() = held; a };
         let person = PERSON.get_or_init(Default::default).lock().unwrap().get(&pro).copied().unwrap_or(0);
@@ -751,6 +759,8 @@ async fn tick(hub: &Arc<Hub>) -> u64 {
                 if x.sched.running_since > 0 { sleep = sleep.min(TICK_MS) }
             }
             if p.board.seen != board { p.board.seen = board; changed = true }
+            if free_again { p.board_free(); sleep = sleep.min(100) }
+            if p.board.held { sleep = sleep.min(TICK_MS) }
             due = p.board_due();
         }
         // its rules, its fab or Backplane changed, and the board did not: DRC has nothing to do, these have
@@ -1400,12 +1410,18 @@ async fn formal_after_drc(hub: &Arc<Hub>, pro: &str) {
 }
 /// How long the checks of one board may take. (A large one takes a minute; one drawn to tangle them could take hours.)
 const BOARD_TIME: Duration = Duration::from_secs(300);
-/// What the proved checks found (None: no rules file asks for one; an error: it cannot be read), and the board checks (None: no board).
-type Looked = (Option<Result<Vec<super::checks::Finding>, ()>>, Option<super::formal::derive::Report>);
+/// What the proved checks found (None: no rules file asks for one; an error: it cannot be read), the board checks (None: no board), and whether
+/// another program held the board's file.
+type Looked = (Option<Result<Vec<super::checks::Finding>, ()>>, Option<super::formal::derive::Report>, bool);
 /// How long a board file that cannot be read must stay as it is before that is said of it: until then it may be one KiCad is saving.
 const BOARD_WAIT: Duration = Duration::from_secs(2);
-/// The board of a file. Else whether the file is there, whole or not, and is not being written: it will not be read by waiting longer.
-fn whole_board(path: &Path, wait: Duration) -> Result<super::formal::extract::Pcb, bool> {
+/// Why a board cannot be read: there is none (or it is written to all the time), its file cannot be opened, or what it holds is no whole board.
+#[derive(Debug, PartialEq)]
+enum NoBoard { Gone, Held, Broken }
+/// Whether a file is there and may not be read now: another program holds it.
+fn held(path: &Path) -> bool { std::fs::read(path).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound) }
+/// The board of a file. Else why not: it has then stayed so for `wait`.
+fn whole_board(path: &Path, wait: Duration) -> Result<super::formal::extract::Pcb, NoBoard> {
     let look = || std::fs::read(path).map_err(|e| e.kind());
     let mut was = look();
     // (one written to for ever is not waited for: its next revision is looked at)
@@ -1414,10 +1430,10 @@ fn whole_board(path: &Path, wait: Duration) -> Result<super::formal::extract::Pc
         if let Some(b) = was.as_ref().ok().filter(|x| x.trim_ascii_start().starts_with(b"(kicad_pcb")).and_then(|x| super::formal::extract::pcb(x)) { return Ok(b) }
         std::thread::sleep(wait);
         let now = look();
-        if now == was { return Err(now != Err(std::io::ErrorKind::NotFound)) }
+        if now == was { return Err(match now { Ok(_) => NoBoard::Broken, Err(std::io::ErrorKind::NotFound) => NoBoard::Gone, Err(_) => NoBoard::Held }) }
         was = now;
     }
-    Err(false)
+    Err(NoBoard::Gone)
 }
 async fn board_checks(hub: &Arc<Hub>, pro: &str) {
     use super::formal::{self, derive};
@@ -1431,18 +1447,20 @@ async fn board_checks(hub: &Arc<Hub>, pro: &str) {
     let (r, h) = (root.clone(), home.clone());
     let Ok(rev) = tokio::task::spawn_blocking(move || board_rev(&files, r.as_deref(), &h, &own)).await else { return };
     if let Some(p) = state().lock().unwrap().get_mut(pro) { p.board.seen = rev.clone() }
-    let (proved, report): Looked = tokio::task::spawn_blocking(move || {
+    let (proved, report, was_held): Looked = tokio::task::spawn_blocking(move || {
         // one that fails on a board must not take the other's findings, nor end as if nothing were wrong
         fn kept<T>(work: impl FnOnce() -> T) -> Option<T> { std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).ok() }
         let (rules, bad) = match formal::rules_text(&path) { Ok(r) => (r, None), Err(e) => (None, Some(e)) };
         let proved = if bad.is_some() { Some(Err(())) } else { rules.as_deref().is_some_and(derive::has_rules).then(|| Ok(kept(|| formal::check_file(&path)).unwrap_or_else(|| vec![super::checks::finding(formal::SOURCE, "error", "formal/input", "The checks stopped on an error in Backplane: none of the rules was proved", "")]))) };
+        // (held only as they began: the DRC before them may have failed of it)
+        let mut was_held = held(&path);
         let report = kept(|| {
-            let mut b = match whole_board(&path, BOARD_WAIT) { Ok(b) => b, Err(there) => return there.then(derive::unreadable) };
+            let mut b = match whole_board(&path, BOARD_WAIT) { Ok(b) => b, Err(NoBoard::Gone) => return None, Err(why) => { was_held |= why == NoBoard::Held; return Some(derive::unreadable(why == NoBoard::Held)) } };
             b.clock = formal::extract::Clock::of(BOARD_TIME);
             Some(derive::check_for(&b, rules.as_deref().unwrap_or(""), root.and_then(|r| fab_of(&home, &r)).as_ref()))
         }).unwrap_or_else(|| Some(derive::stopped()));
-        (proved, report.map(|mut r| { if let Some(e) = bad { r.findings.push(derive::unread(&e)) } r }))
-    }).await.unwrap_or_else(|_| (None, Some(derive::stopped())));
+        (proved, report.map(|mut r| { if let Some(e) = bad { r.findings.push(derive::unread(&e)) } r }), was_held)
+    }).await.unwrap_or_else(|_| (None, Some(derive::stopped()), false));
     match proved {
         Some(Ok(fs)) => { let _ = put_findings(hub, pro, formal::SOURCE, fs.iter().map(formal_finding).collect(), json!({"label": "Proved invariants"}), rev.clone()).await; }
         Some(Err(())) => {} // (what was found stays, and reads stale)
@@ -1456,7 +1474,7 @@ async fn board_checks(hub: &Arc<Hub>, pro: &str) {
         Some(_) => drop_source(hub, pro, derive::SOURCE).await,
         None => {} // the board is gone, or is still being saved: what was found stays, and reads stale
     }
-    { let mut m = state().lock().unwrap(); let Some(p) = m.get_mut(pro) else { return }; p.board.done = rev; save(hub, pro, p); }
+    { let mut m = state().lock().unwrap(); let Some(p) = m.get_mut(pro) else { return }; p.board.done = rev; p.board.held = was_held; save(hub, pro, p); }
 }
 /// The fab a project's board is held against, with the builds it publishes: a rigid board's (they are for those).
 fn fab_of(home: &std::path::Path, root: &std::path::Path) -> Option<super::formal::made::Fab> {
@@ -1822,8 +1840,8 @@ mod tests {
         std::fs::write(&pcb, "(kicad_pcb").unwrap();
         formal_after_drc(&hub, &pro).await;
         assert_eq!(rows(derive::SOURCE), Some(vec!["unreadable".to_string()]), "a board that cannot be read is not passed over in silence");
-        std::fs::remove_file(&pcb).unwrap(); assert_eq!(whole_board(&pcb, Duration::ZERO).err(), Some(false));
-        for not in ["", "<<<<<<< HEAD\n(kicad_pcb)"] { std::fs::write(&pcb, not).unwrap(); assert_eq!(whole_board(&pcb, Duration::ZERO).err(), Some(true)) }
+        std::fs::remove_file(&pcb).unwrap(); assert_eq!(whole_board(&pcb, Duration::ZERO).err(), Some(NoBoard::Gone));
+        for not in ["", "<<<<<<< HEAD\n(kicad_pcb)"] { std::fs::write(&pcb, not).unwrap(); assert_eq!(whole_board(&pcb, Duration::ZERO).err(), Some(NoBoard::Broken)) }
         std::fs::write(&pcb, "(kicad_pcb").unwrap();
         std::fs::write(&rules, "# currents only\nauto off supply # none known\n").unwrap();
         formal_after_drc(&hub, &pro).await;
@@ -1839,6 +1857,18 @@ mod tests {
         assert_eq!(last_said(start), ""); assert_eq!(last_said(&format!("{start}Failed to load board\r\n\r\n")), "Failed to load board"); assert_eq!(last_said(&format!("Failed\n{start}")), "Failed");
     }
 
+    #[test] fn a_board_let_go_of_is_looked_at_again_once() {
+        let of = |drc: &str| { let mut p = Proj::default(); p.files.pcb = "a.kicad_pcb".into(); p.board.held = true; p.board.done = "r".into(); p.drc.state = drc.into();
+            p.board_free(); (p.board.held, p.board.done.clone(), p.drc.sched.demand) };
+        assert_eq!(of(""), (false, String::new(), false), "these run again"); assert_eq!(of("failed"), (false, "r".into(), true), "DRC first: these follow it");
+    }
+    /// A file no other may read, until this is dropped.
+    struct Hold { #[cfg(windows)] _file: std::fs::File, #[cfg(unix)] path: PathBuf }
+    impl Hold {
+        #[cfg(windows)] fn of(p: &Path) -> Hold { use std::os::windows::fs::OpenOptionsExt; Hold { _file: std::fs::OpenOptions::new().read(true).share_mode(0).open(p).unwrap() } }
+        #[cfg(unix)] fn of(p: &Path) -> Hold { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(p, std::fs::Permissions::from_mode(0)).unwrap(); Hold { path: p.into() } }
+    }
+    #[cfg(unix)] impl Drop for Hold { fn drop(&mut self) { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o644)).unwrap() } }
     /// They are of all they read, not of what DRC reads: a rules file written, changed or taken away runs them again though no DRC is due,
     /// a save while they run leaves them stale, and one that cannot be read is said, not taken for none.
     #[tokio::test(flavor = "multi_thread")] async fn board_checks_follow_every_file_they_read() {
@@ -1875,6 +1905,18 @@ mod tests {
         std::fs::write(&pcb, board("(net 8 \"OTHER\") (net 9 \"THIRD\")")).unwrap();
         watch_now(&hub, &pro).await.unwrap(); assert_eq!(word(), "stale"); assert!(!with(&pro, |x| x.board_due()).unwrap(), "DRC has its turn first");
         drc_ran(); look().await; assert_eq!(word(), "fresh");
+        // another program holds the board: that is said, and when it lets go they run by themselves, as does a DRC that failed meanwhile
+        for failed in [false, true] {
+            let hold = Hold::of(&pcb);
+            formal_after_drc(&hub, &pro).await; assert_eq!(rules(), [derive::UNREADABLE]);
+            let mut kept = Proj::default(); load(&hub, &pro, &mut kept); assert!(kept.board.done.is_empty(), "a hub started again looks again");
+            if failed { state().lock().unwrap().get_mut(&pro).unwrap().drc.state = "failed".into() }
+            tick(&hub).await; assert!(with(&pro, |x| x.board.held && !x.board.busy() && !x.drc.sched.demand).unwrap(), "nothing is tried while it is held");
+            drop(hold); drc_ran(); // (a file's rights are part of its revision; a lock on Windows is not)
+            if !failed { look().await; assert_eq!((rules(), word().as_str()), (vec!["decoupling".to_string(), "supply_currents".to_string()], "fresh")); continue }
+            let mut m = state().lock().unwrap(); let x = m.get_mut(&pro).unwrap(); x.board_free(); assert!(x.drc.sched.demand && !x.board.held);
+            x.drc.sched.demand = false; x.drc.state.clear(); x.board.done.clear(); drop(m); look().await; assert_eq!(rules().len(), 2);
+        }
         // kept with the project: a hub started again has nothing to do, another Backplane looks again
         let done = with(&pro, |x| x.board.done.clone()).unwrap(); let mut kept = Proj::default(); load(&hub, &pro, &mut kept); assert!(!done.is_empty() && kept.board.done == done && done.ends_with("0.0.0-c"));
     }
