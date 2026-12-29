@@ -17,7 +17,7 @@ board file itself, at every run, so they follow the board as it is saved. The fi
 | `crosstalk` | a sensitive track that a switching node or a clock beside, over or under it moves too much at each edge | 100 mV |
 | `drop` | a part left with too little of its supply's voltage by the copper on the way there and back through ground | 3 % of the supply (100 mV when its voltage is not known) |
 | `tolerance` | an impedance, a voltage or a warm track that is right as drawn, and too far off on the boards the fab may make of it | the limits of `impedance`, `drop` and `heat` |
-| `heat` | a track or via, of a supply or of ground, that its current warms too much | 20 °C above the board round it |
+| `heat` | a track, a via or a narrow place in a filled zone, of a supply or of ground, that its current warms too much | 20 °C above the board round it |
 
 `drop` and `heat` aside they need no input. A pair's impedance is wanted by its name: USB 90 Ω, PCI Express 85 Ω, HDMI, Ethernet, LVDS, MIPI and SATA
 100 Ω; of others the figure is given in a note, without a judgement, and an `impedance` line says what it should be. The warning names the
@@ -133,7 +133,13 @@ The same file holds the hand-written rules of the proved checks (`moat`, `creep`
   tracks. The field of a coil
   itself, coupling between the parts' own pads, and noise that comes through ground or a supply are not in it.
 - Heating is IPC-2221's for a long track by itself, inner tracks and vias at half an outer track's current. A very short narrow piece runs
-  cooler than that, a track beside other warm ones hotter. The heating of zones is not looked at.
+  cooler than that, a track beside other warm ones hotter.
+- A zone's heat is followed through the same squares as its current (`sheet.rs`): made in each, passed on as copper does, and given off as a
+  track as wide as the zone is there would by IPC-2221. So a long neck is as warm as such a track, and a short one (a thermal relief's
+  spoke) cooler, as the wide copper at its ends takes the heat. A separate program finds the same for necks of 8 and 25 mm to 3 %, and
+  0.2 °C less for one of 2 mm. Heat from the parts, from tracks and vias that join the zone, and from other layers is not in it.
+- A neck thinner than a square is measured on the outline and warmed by itself. Of several such necks to one piece of copper
+  only the shortest is counted, and gets all of its current.
 - The return path is looked at every 0.1 mm along the middle of the track.
 - Pads are their bounding rectangles and arcs two chords.
 

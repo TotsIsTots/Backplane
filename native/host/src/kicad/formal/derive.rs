@@ -27,7 +27,7 @@ use super::interval::isqrt;
 use super::pcb::{Fill, Track};
 use super::polygon::inside_eo;
 use super::spread::{self, Left, Range, Tol};
-use super::supply::{ampacity, Copper, Hot};
+use super::supply::{ampacity, Copper, Hot, Solved};
 use super::super::findings::{Anchor, Finding};
 use super::Z;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -750,7 +750,7 @@ fn volts(v: f64) -> String { if v < 0.9995 { format!("{:.0} mV", v * 1e3) } else
 fn amps(a: f64) -> String { if a < 0.9995 { format!("{:.0} mA", a * 1e3) } else { format!("{a:.2} A") } }
 
 /// A supply solved: the current each part draws of it through which pads, and where the current comes in and goes back.
-struct Fed<'a> { net: usize, from: String, all: String, amps: f64, nominal: Option<f64>, parts: Vec<(&'a str, f64, Vec<usize>)>, done: super::supply::Solved, back: Option<(usize, Vec<usize>)>,
+struct Fed<'a> { net: usize, from: String, all: String, amps: f64, nominal: Option<f64>, parts: Vec<(&'a str, f64, Vec<usize>)>, done: Solved, back: Option<(usize, Vec<usize>)>,
     /// what each part's ground is lifted by, over the ground at the source (V)
     lift: HashMap<&'a str, f64>,
     /// parts whose way back is not known
@@ -798,14 +798,14 @@ fn supply(v: &mut View, s: &Settings, out: &mut Report, errs: &mut Vec<String>) 
             parts.push((r, a, pins));
         }
         if parts.is_empty() { continue }
-        let Some(done) = copper.solve(&ids, &draws) else { v.skipped.push(format!("{}: its currents could not be solved", leaf(name))); continue };
+        let Some(done) = copper.solve(&ids, &draws).map(|d| with_zones(&copper, s, name, d)) else { v.skipped.push(format!("{}: its currents could not be solved", leaf(name))); continue };
         out.checked.supplies += 1;
         let guess = !s.sources.iter().any(|(n, _, _)| v.net(n) == Some(net)) && !b.pads[src[0]].kind.starts_with("power_out");
         solved.push(Fed { net, from: some(&src.iter().map(|i| b.pads[*i].name.clone()).collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>(), 3) + if guess { " (taken to be its source)" } else { "" },
             all: parts.iter().map(|(r, a, _)| format!("{r} {}", amps(*a))).collect::<Vec<_>>().join(", "), amps: parts.iter().map(|p| p.1).sum(),
             nominal: told.get(&net).copied().or_else(|| named_volts(name)), parts, done, back: ends.remove(&net).or_else(|| v.back(net, &src)), lift: HashMap::new(), unknown: vec![] });
     }
-    let grounds = way_back(v, &mut solved);
+    let grounds = way_back(v, s, &mut solved);
     let mut results: Vec<String> = vec![];
     // the supply that loses the largest part of its voltage names the note
     let mut worst: Option<(f64, String)> = None;
@@ -869,10 +869,17 @@ fn at_worst(b: &Pcb, s: &Settings, out: &mut Report) {
         out.findings.push(x);
     }
 }
+/// The net with the warm places of its zones among its tracks and vias, when anybody asks how warm it is.
+fn with_zones(c: &Copper, s: &Settings, net: &str, mut done: Solved) -> Solved {
+    if !s.on("heat", &[net]) { return done }
+    done.hot.extend(c.zones(&done, WARM));
+    done.hot.sort_by(|a, b| b.rise.total_cmp(&a.rise).then(a.at.cmp(&b.at)));
+    done
+}
 /// The loads' currents on their way back, each ground net solved with those of all its supplies: they share its copper. A regulator
 /// takes back what its loads drew and sends on what it draws itself, so only the rest passes on from it. Fills each supply's `lift`;
 /// answers each ground net's tracks and vias from the warmest, and whose current they carry.
-fn way_back(v: &mut View, solved: &mut [Fed]) -> Vec<(usize, Vec<Hot>, String)> {
+fn way_back(v: &mut View, s: &Settings, solved: &mut [Fed]) -> Vec<(usize, Vec<Hot>, String)> {
     let b = v.b;
     let nets: BTreeSet<usize> = solved.iter().filter_map(|x| x.back.as_ref().map(|g| g.0)).collect();
     let mut out = vec![];
@@ -902,7 +909,7 @@ fn way_back(v: &mut View, solved: &mut [Fed]) -> Vec<(usize, Vec<Hot>, String)> 
             }
         }
         if ways.is_empty() { continue }
-        let Some(done) = copper.solve(&held, &draws) else { v.skipped.push(format!("{}: its currents could not be solved", leaf(&b.nets[net]))); for (k, r, _) in ways { solved[k].unknown.push(r) } continue };
+        let Some(done) = copper.solve(&held, &draws).map(|d| with_zones(&copper, s, &b.nets[net], d)) else { v.skipped.push(format!("{}: its currents could not be solved", leaf(&b.nets[net]))); for (k, r, _) in ways { solved[k].unknown.push(r) } continue };
         let at = |i: usize| done.lost.get(&id(i)).copied().unwrap_or(0.0);
         for (k, r, pads) in &ways {
             let x = &mut solved[*k];
@@ -922,14 +929,15 @@ fn warm(b: &Pcb, s: &Settings, net: usize, hot: &[Hot], all: &str, out: &mut Rep
     let over: Vec<_> = hot.iter().filter(|h| h.rise > most).collect();
     let Some(h) = over.first() else { return };
     let (what, cure) = if h.via { (format!("The via near {} ({:.2} mm hole)", place(h.at), h.width), { let n = (h.amps / ampacity(h.section, true, most)).ceil(); format!("needs {n:.0} such vias side by side") }) }
+        else if h.zone { (format!("The zone on {}, {:.2} mm wide near {},", b.layers[h.layer], h.width, place(h.at)), format!("needs it about {:.1} mm wide there", h.width * (h.rise / most).powf(0.44 / 0.725))) }
         else { let inner = h.layer > 0 && h.layer + 1 < b.layers.len(); (format!("The {:.2} mm track on {} near {}", h.width, b.layers[h.layer], place(h.at)), format!("needs a track {:.2} mm wide", h.width * (h.amps / ampacity(h.section, inner, most)).powf(1.0 / 0.725))) };
     // what other places, each once: a track is in pieces
     let mut seen = BTreeSet::from([(h.via, h.at, h.width.to_bits())]);
-    let rest: Vec<String> = over[1..].iter().filter(|h| seen.insert((h.via, h.at, h.width.to_bits()))).map(|h| if h.via { format!("a via at {}", place(h.at)) } else { format!("{:.2} mm on {} near {}", h.width, b.layers[h.layer], place(h.at)) }).collect();
+    let rest: Vec<String> = over[1..].iter().filter(|h| seen.insert((h.via, h.at, h.width.to_bits()))).map(|h| if h.via { format!("a via at {}", place(h.at)) } else if h.zone { format!("the zone on {}, {:.2} mm wide near {}", b.layers[h.layer], h.width, place(h.at)) } else { format!("{:.2} mm on {} near {}", h.width, b.layers[h.layer], place(h.at)) }).collect();
     out.findings.push(warn("supply_heat", format!("{}: copper {:.0} °C over the board", leaf(name), h.rise),
         format!("{what} carries {}, which warms it by about {:.0} °C; the limit is {} °C. That current {cure}. {all}.{}", amps(h.amps), h.rise, most, if rest.is_empty() { String::new() } else { format!(" Also over: {}.", some(&rest, 4)) }),
         vec![Anchor { net: name.clone(), layer: if h.via { String::new() } else { b.layers[h.layer].clone() }, ..anchor(format!("supply {name} heat"), h.at) }],
-        "Widen the track, add vias in parallel, or carry the current on a filled zone there".into()));
+        if h.zone { "Move what cuts into the zone there, or carry the current on another layer as well" } else { "Widen the track, add vias in parallel, or carry the current on a filled zone there" }.into()));
 }
 /// A finding of no one place.
 pub(super) fn note(rule: &str, sev: &str, title: &str, detail: String, fix: &str) -> Finding { Finding { source: SOURCE.into(), severity: sev.into(), rule: rule.into(), title: title.into(), detail, fix: fix.into(), ..Default::default() } }

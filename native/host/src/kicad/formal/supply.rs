@@ -6,19 +6,20 @@
 //! not proved; `derive_tests` holds it against cases with a known answer.
 //!
 //! What it leaves out: the ground's own drop, contact and solder resistance, and how heat spreads: a track's rise is IPC-2221's for a
-//! long track alone, so a short narrow piece runs cooler than said.
+//! long track alone, so a short narrow piece runs cooler than said. Zones: `sheet.rs`.
 use super::extract::{self, span_rect, span_via, Onto, Pcb};
 use super::geom::{dist2, Pt, Rect};
 use super::interval::isqrt;
 use super::pcb::Fill;
 use super::polygon::{edges, inside_eo};
 use super::schematic::on_seg;
+use super::sheet::Sheet;
 use super::spread::Left;
 use super::Z;
 use std::collections::HashMap;
 
 /// Copper's resistivity at 45 °C, Ω·mm: a board at work is not at 20 °C.
-const RHO: f64 = 1.72e-5 * (1.0 + 0.00393 * 25.0);
+pub const RHO: f64 = 1.72e-5 * (1.0 + 0.00393 * 25.0);
 /// Grid squares for one net's zones, and the finest square (mm).
 const CELLS: f64 = 80_000.0;
 const FINEST: f64 = 0.1;
@@ -30,30 +31,30 @@ pub fn ampacity(section: f64, inner: bool, rise: f64) -> f64 { (if inner { 0.024
 pub fn rise(amps: f64, section: f64, inner: bool) -> f64 { (amps / ampacity(section, inner, 1.0)).powf(1.0 / 0.44) }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum What { Track(usize, Pt), Via(usize), Plane }
-/// A track piece or a via under its current. `width`: the track's, or the via's hole (mm).
+pub enum What { Track(usize, Pt), Via(usize), Plane }
+/// A track piece, a via or a place in a zone (`sheet.rs`) under its current. `width`: the track's, the via's hole, or the zone's across the current (mm).
 #[derive(Clone, Debug)]
-pub struct Hot { pub rise: f64, pub amps: f64, pub width: f64, pub layer: usize, pub via: bool, pub at: Pt, pub section: f64 }
+pub struct Hot { pub rise: f64, pub amps: f64, pub width: f64, pub layer: usize, pub via: bool, pub zone: bool, pub at: Pt, pub section: f64 }
 /// A solved net: volts lost at each pad (by its index in `Board.pads`), its tracks and vias from the warmest, and the part of the loss
 /// that is in tracks, vias and zones.
 #[derive(Clone, Debug)]
-pub struct Solved { pub lost: HashMap<usize, f64>, pub hot: Vec<Hot>, pub share: [f64; 3] }
+pub struct Solved { pub lost: HashMap<usize, f64>, pub hot: Vec<Hot>, pub share: [f64; 3], /* volts lost at each node, not a number where the feed does not reach */ pub volts: Vec<f64> }
 
 /// One net's copper as resistors between nodes; nodes that touch are one (`up`).
-pub struct Copper<'a> { b: &'a Pcb, left: Left, up: Vec<usize>, parts: Vec<(usize, usize, f64, What)>, pads: HashMap<usize, usize>, pub cell: f64 }
+pub struct Copper<'a> { pub b: &'a Pcb, pub left: Left, up: Vec<usize>, pub parts: Vec<(usize, usize, f64, What)>, pads: HashMap<usize, usize>, pub sheets: Vec<Sheet<'a>>, pub cell: f64 }
 
 type Touch = (usize, Pt, Rect, f64);
 
 impl<'a> Copper<'a> {
     fn node(&mut self) -> usize { self.up.push(self.up.len()); self.up.len() - 1 }
-    fn root(&self, mut x: usize) -> usize { while self.up[x] != x { x = self.up[x] } x }
+    pub fn root(&self, mut x: usize) -> usize { while self.up[x] != x { x = self.up[x] } x }
     fn join(&mut self, a: usize, b: usize) { let (a, b) = (self.root(a), self.root(b)); if a != b { self.up[a.max(b)] = a.min(b) } }
 
     pub fn new(b: &'a Pcb, net: usize, left: Left) -> Copper<'a> { Copper::with(b, net, CELLS, left) }
     /// `new` with about this many squares for the net's zones.
     pub fn with(b: &'a Pcb, net: usize, cells: f64, left: Left) -> Copper<'a> {
         let bd = &b.model.board;
-        let mut c = Copper { b, left, up: vec![], parts: vec![], pads: HashMap::new(), cell: 0.0 };
+        let mut c = Copper { b, left, up: vec![], parts: vec![], pads: HashMap::new(), sheets: vec![], cell: 0.0 };
         let pads: Vec<_> = bd.pads.iter().filter(|p| p.net == net).collect();
         for p in &pads { let n = c.node(); c.pads.insert(p.id, n); }
         // a via is a node on every layer it passes, its barrel between them
@@ -155,8 +156,8 @@ impl<'a> Copper<'a> {
     }
 
     /// A filled zone: squares whose middle is copper, joined to their neighbours, and to what touches it.
-    fn zone(&mut self, x: &Fill, touch: &[Touch]) {
-        let h = self.cell;
+    fn zone(&mut self, x: &'a Fill, touch: &[Touch]) {
+        let (h, from) = (self.cell, self.parts.len());
         let g = self.left.copper(self.b, x.layer) / RHO; // a square of sheet, whatever its size
         let (x0, y0) = (x.poly.iter().map(|p| p.x).min().map_or(0.0, f), x.poly.iter().map(|p| p.y).min().map_or(0.0, f));
         let (x1, y1) = (x.poly.iter().map(|p| p.x).max().map_or(0.0, f), x.poly.iter().map(|p| p.y).max().map_or(0.0, f));
@@ -239,11 +240,12 @@ impl<'a> Copper<'a> {
             for j in (j0 - 0.5).ceil().max(0.0) as usize..ny { if j as f64 + 0.5 > j1 { break } for i in (i0 - 0.5).ceil().max(0.0) as usize..nx { if i as f64 + 0.5 > i1 { break } if cell[j * nx + i] != NONE { self.join(*n, cell[j * nx + i]); any = true } } }
             if !any { if let Some((d, q)) = near(f(p.x), f(p.y), &|_| true) { if d < 1.5 { self.join(*n, cell[q]) } else { self.parts.push((*n, cell[q], g / d, What::Plane)) } } }
         }
+        self.sheets.push(Sheet { layer: x.layer, poly: &x.poly, at: (x0, y0), nx, ny, cell, parts: from..self.parts.len() });
     }
 
     /// The pads the copper joins to any of `feed`.
     pub fn reached(&self, feed: &[usize]) -> Vec<usize> {
-        let mut up = Copper { b: self.b, left: self.left, up: self.up.clone(), parts: vec![], pads: HashMap::new(), cell: 0.0 };
+        let mut up = Copper { b: self.b, left: self.left, up: self.up.clone(), parts: vec![], pads: HashMap::new(), sheets: vec![], cell: 0.0 };
         for (a, b, _, _) in &self.parts { up.join(*a, *b) }
         let on: Vec<usize> = feed.iter().filter_map(|p| self.pads.get(p)).map(|n| up.root(*n)).collect();
         let mut v: Vec<usize> = self.pads.iter().filter(|(_, n)| on.contains(&up.root(**n))).map(|(p, _)| *p).collect();
@@ -266,29 +268,9 @@ impl<'a> Copper<'a> {
         let m = order.len();
         let mut rhs = vec![0.0; m];
         for (p, amps) in draws { let x = root[*self.pads.get(p)?]; if !seen[x] { return None } if id[x] != OUT { rhs[id[x]] += amps } }
-        // rows in the order they were reached, the lower triangle first: a symmetric Gauss-Seidel sweep is the preconditioner
-        let diag: Vec<f64> = order.iter().map(|x| next[*x].iter().map(|e| e.1).sum()).collect();
-        let (mut at, mut col, mut val) = (vec![0usize], vec![], vec![]);
-        for x in &order { for (y, g) in &next[*x] { if id[*y] != OUT { col.push(id[*y]); val.push(*g) } } at.push(col.len()) }
-        let sweep = |r: &[f64], z: &mut Vec<f64>| {
-            for i in 0..m { let mut s = r[i]; for k in at[i]..at[i + 1] { if col[k] < i { s += val[k] * z[col[k]] } } z[i] = s / diag[i] }
-            for i in (0..m).rev() { let mut s = 0.0; for k in at[i]..at[i + 1] { if col[k] > i { s += val[k] * z[col[k]] } } z[i] += s / diag[i] }
-        };
-        let dot = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(a, b)| a * b).sum::<f64>();
-        let (mut v, mut r, mut z, mut q) = (vec![0.0; m], rhs.clone(), vec![0.0; m], vec![0.0; m]);
-        let stop = dot(&rhs, &rhs).sqrt() * 1e-7;
-        sweep(&r, &mut z); let mut p = z.clone(); let mut rz = dot(&r, &z); let mut done = stop == 0.0;
-        for _ in 0..6000 {
-            if done { break }
-            for i in 0..m { let mut s = diag[i] * p[i]; for k in at[i]..at[i + 1] { s -= val[k] * p[col[k]] } q[i] = s }
-            let a = rz / dot(&p, &q);
-            if !a.is_finite() { return None }
-            for i in 0..m { v[i] += a * p[i]; r[i] -= a * q[i] }
-            if dot(&r, &r).sqrt() <= stop { done = true; break }
-            sweep(&r, &mut z); let was = rz; rz = dot(&r, &z); let k = rz / was;
-            for i in 0..m { p[i] = z[i] + k * p[i] }
-        }
-        if !done { return None }
+        let inside: Vec<Vec<(usize, f64)>> = order.iter().map(|x| next[*x].iter().filter(|e| id[e.0] != OUT).map(|e| (id[e.0], e.1)).collect()).collect();
+        let to_feed: Vec<f64> = order.iter().map(|x| next[*x].iter().filter(|e| id[e.0] == OUT).map(|e| e.1).sum()).collect();
+        let v = settle(&inside, &to_feed, &rhs)?;
         let volts = |x: usize| { let x = root[x]; if id[x] == OUT { 0.0 } else { v[id[x]] } };
         let (mut hot, mut share) = (vec![], [0.0; 3]);
         for (a, b, g, what) in &self.parts {
@@ -297,17 +279,44 @@ impl<'a> Copper<'a> {
             let (kind, one) = match *what {
                 What::Plane => (2, None),
                 What::Track(i, at) => { let t = &self.b.raw_tracks[i]; let s = self.left.width(self.b, t.layer, t.w) * self.left.copper(self.b, t.layer); let inner = t.layer > 0 && t.layer + 1 < self.b.layers.len();
-                    (0, Some(Hot { rise: rise(amps, s, inner), amps, width: f(t.w), layer: t.layer, via: false, at, section: s })) }
+                    (0, Some(Hot { rise: rise(amps, s, inner), amps, width: f(t.w), layer: t.layer, via: false, zone: false, at, section: s })) }
                 // a barrel is inside the board: half of what a track in the open carries
-                What::Via(i) => { let s = via_section(hole(self.b, i), self.left.wall()); (1, Some(Hot { rise: rise(amps, s, true), amps, width: f(hole(self.b, i)), layer: 0, via: true, at: self.b.model.board.vias[i].c, section: s })) }
+                What::Via(i) => { let s = via_section(hole(self.b, i), self.left.wall()); (1, Some(Hot { rise: rise(amps, s, true), amps, width: f(hole(self.b, i)), layer: 0, via: true, zone: false, at: self.b.model.board.vias[i].c, section: s })) }
             };
             share[kind] += amps * d;
             hot.extend(one);
         }
         let all: f64 = share.iter().sum::<f64>().max(f64::MIN_POSITIVE);
         hot.sort_by(|a: &Hot, b: &Hot| b.rise.total_cmp(&a.rise).then(a.at.cmp(&b.at)));
-        Some(Solved { lost: self.pads.iter().filter(|(_, n)| seen[root[**n]]).map(|(p, n)| (*p, volts(*n))).collect(), hot, share: share.map(|s| s / all) })
+        Some(Solved { lost: self.pads.iter().filter(|(_, n)| seen[root[**n]]).map(|(p, n)| (*p, volts(*n))).collect(), hot, share: share.map(|s| s / all), volts: (0..n).map(|x| if seen[root[x]] { volts(x) } else { f64::NAN }).collect() })
     }
+}
+/// What each node comes to when `made` flows into it, `next` joins it to others and `off` to a place held at nothing: a net's voltages,
+/// a sheet's warmth. By conjugate gradients, a symmetric Gauss-Seidel sweep the preconditioner. None: the numbers did not settle.
+pub fn settle(next: &[Vec<(usize, f64)>], off: &[f64], made: &[f64]) -> Option<Vec<f64>> {
+    let m = next.len();
+    let diag: Vec<f64> = next.iter().zip(off).map(|(n, o)| n.iter().map(|e| e.1).sum::<f64>() + o).collect();
+    let (mut at, mut col, mut val) = (vec![0usize], vec![], vec![]);
+    for n in next { for (y, g) in n { col.push(*y); val.push(*g) } at.push(col.len()) }
+    let sweep = |r: &[f64], z: &mut Vec<f64>| {
+        for i in 0..m { let mut s = r[i]; for k in at[i]..at[i + 1] { if col[k] < i { s += val[k] * z[col[k]] } } z[i] = s / diag[i] }
+        for i in (0..m).rev() { let mut s = 0.0; for k in at[i]..at[i + 1] { if col[k] > i { s += val[k] * z[col[k]] } } z[i] += s / diag[i] }
+    };
+    let dot = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(a, b)| a * b).sum::<f64>();
+    let (mut v, mut r, mut z, mut q) = (vec![0.0; m], made.to_vec(), vec![0.0; m], vec![0.0; m]);
+    let stop = dot(made, made).sqrt() * 1e-7;
+    if stop == 0.0 { return Some(v) }
+    sweep(&r, &mut z); let mut p = z.clone(); let mut rz = dot(&r, &z);
+    for _ in 0..6000 {
+        for i in 0..m { let mut s = diag[i] * p[i]; for k in at[i]..at[i + 1] { s -= val[k] * p[col[k]] } q[i] = s }
+        let a = rz / dot(&p, &q);
+        if !a.is_finite() { return None }
+        for i in 0..m { v[i] += a * p[i]; r[i] -= a * q[i] }
+        if dot(&r, &r).sqrt() <= stop { return Some(v) }
+        sweep(&r, &mut z); let was = rz; rz = dot(&r, &z); let k = rz / was;
+        for i in 0..m { p[i] = z[i] + k * p[i] }
+    }
+    None
 }
 /// A via's hole. A board may leave it out, or give next to none for a via the fab is to choose: half its pad then.
 fn hole(b: &Pcb, via: usize) -> Z { let d = b.drills[via]; if d < 50_000 { b.model.board.vias[via].dia / 2 } else { d } }

@@ -43,6 +43,7 @@ pub mod pcb;
 pub mod polygon;
 pub mod power;
 pub mod schematic;
+pub mod sheet;
 pub mod signal;
 pub mod spread;
 pub mod supply;
@@ -50,6 +51,7 @@ pub mod supply;
 #[cfg(test)] mod derive_tests;
 #[cfg(test)] mod impedance_tests;
 #[cfg(test)] mod made_tests;
+#[cfg(test)] mod sheet_tests;
 #[cfg(test)] mod spread_tests;
 #[cfg(test)] mod tests;
 
