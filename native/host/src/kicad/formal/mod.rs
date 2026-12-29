@@ -52,6 +52,7 @@ pub mod supply;
 #[cfg(test)] mod derive_tests;
 #[cfg(test)] mod emc_tests;
 #[cfg(test)] mod impedance_tests;
+#[cfg(test)] mod odd_tests;
 #[cfg(test)] mod made_tests;
 #[cfg(test)] mod sheet_tests;
 #[cfg(test)] mod spread_tests;
@@ -130,9 +131,11 @@ pub fn check_board(pcb: &[u8], rules: &str) -> Result<(Vec<Finding>, String), St
 /// The rules file of a board: `<board>.kicad_formal` beside `<board>.kicad_pcb`.
 pub fn rules_path(pcb: &std::path::Path) -> std::path::PathBuf { pcb.with_extension("kicad_formal") }
 
-/// A rules file's text as an editor left it (None: there is none). Windows editors put a byte-order mark first, and a PowerShell
+/// A rules file's text as an editor left it (None: there is none; an error: there is one, and it cannot be read). Windows editors put a byte-order mark first, and a PowerShell
 /// redirect writes UTF-16: read as plain UTF-8 the first would spoil the first rule and the second the whole file.
-pub fn rules_text(pcb: &std::path::Path) -> Option<String> { std::fs::read(rules_path(pcb)).ok().map(|b| decode(&b)) }
+pub fn rules_text(pcb: &std::path::Path) -> Result<Option<String>, String> {
+    match std::fs::read(rules_path(pcb)) { Ok(b) => Ok(Some(decode(&b))), Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None), Err(e) => Err(format!("{}: {e}", rules_path(pcb).file_name().unwrap_or_default().to_string_lossy())) }
+}
 fn decode(b: &[u8]) -> String {
     let wide = |b: &[u8], f: fn([u8; 2]) -> u16| String::from_utf16_lossy(&b.chunks_exact(2).map(|c| f([c[0], c[1]])).collect::<Vec<u16>>());
     match b {
@@ -145,7 +148,7 @@ fn decode(b: &[u8]) -> String {
 
 /// The findings of a saved board with a rules file beside it (none without one), and of its schematic if the rules ask.
 pub fn check_file(pcb: &std::path::Path) -> Vec<Finding> {
-    let Some(rules) = rules_text(pcb) else { return vec![] };
+    let rules = match rules_text(pcb) { Ok(Some(r)) => r, Ok(None) => return vec![], Err(e) => return vec![finding(SOURCE, "error", "formal/input", &e, "")] };
     let mut fs = match std::fs::read(pcb).map_err(|e| e.to_string()).and_then(|bytes| check_board(&bytes, &rules)) {
         Ok((fs, _)) => fs,
         Err(e) => vec![finding(SOURCE, "error", "formal/input", &e, &pcb.to_string_lossy())],

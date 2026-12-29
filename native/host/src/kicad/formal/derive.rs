@@ -19,7 +19,7 @@
 //! Distances are exact over the copper graph of `extract::net_graph` (`graph::sssp`), whose ways through a plane are straight lines:
 //! a distance reported as too long is at least that long. The limits are defaults, and which nets are pairs or supplies is read from
 //! names and pin types, so a finding is a warning. What could not be checked is said, never passed over.
-use super::extract::{mm, net_graph, nm, NetGraph, Pcb};
+use super::extract::{mm, net_graph, nm, Clock, NetGraph, Pcb};
 use super::geom::{dist2, Pt, Rect};
 use super::graph::sssp;
 use super::impedance::{self, away, Cut, Stack};
@@ -118,7 +118,7 @@ impl Settings {
         }
         (s, errs)
     }
-    pub(super) fn on(&self, check: &str, names: &[&str]) -> bool { !self.off.iter().any(|(k, n)| (k.is_empty() || k == check) && (n.is_empty() || names.iter().any(|x| called(x, n)))) }
+    pub(super) fn on(&self, check: &str, names: &[&str]) -> bool { !self.off.iter().any(|(k, n)| (k.is_empty() || k == check) && (n.is_empty() || names.contains(&n.as_str()))) }
 }
 
 /// What was looked at, so an empty list can be told from nothing to check.
@@ -155,8 +155,10 @@ pub(super) fn both(p: &str, n: &str) -> String {
 }
 pub fn is_ground(net: &str) -> bool { let n = leaf(net).to_ascii_uppercase(); n.contains("GND") || n.starts_with("VSS") || n == "0V" }
 /// A supply by its name ("+3V3", "VCC", "VBUS"), for a board whose pads carry no pin types.
-fn supply_name(net: &str) -> bool {
+pub(super) fn supply_name(net: &str) -> bool {
     let n = leaf(net).to_ascii_uppercase();
+    // (what measures, watches or switches a supply is a signal: "VBAT_ADC", "+5V_EN")
+    if super::crosstalk::words(&n).iter().skip(1).any(|w| matches!(w.as_str(), "ADC" | "AIN" | "SENSE" | "SNS" | "MON" | "MEAS" | "DET" | "DETECT" | "EN" | "ENABLE" | "PG" | "PGOOD" | "OK" | "FB" | "DIV" | "SEL" | "CTRL" | "GATE" | "FAULT" | "FLT" | "VALID")) { return false }
     n.strip_prefix('+').is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit())) || ["VCC", "VDD", "VBUS", "VBAT", "VSYS"].iter().any(|p| n.starts_with(p))
 }
 /// The voltage a net's name says: "+3V3" 3.3, "+5V" 5, "VDD_1V8" 1.8, "+3.3V" 3.3 (None: "VCC").
@@ -216,7 +218,9 @@ fn mates(net: &str) -> Vec<String> {
 
 /// The differential impedance a pair's interface wants, by the names of its nets: USB 90 Ω, PCI Express 85, HDMI, Ethernet, LVDS, MIPI
 /// and DisplayPort 100. None: the name does not say.
-pub fn wanted(net: &str) -> Option<f64> {
+pub fn wanted(net: &str) -> Option<f64> { by_name(leaf(net)).or_else(|| by_name(net)) }
+/// (The net's own name first: a sheet called "USB-Ethernet" has both on it.)
+fn by_name(net: &str) -> Option<f64> {
     let n = net.to_ascii_uppercase();
     let has = |l: &[&str]| l.iter().any(|k| n.contains(k));
     let own = leaf(&n).trim_end_matches(')');
@@ -251,6 +255,10 @@ pub(super) struct View<'a> {
     pub planes: Vec<Vec<(Rect, &'a Fill)>>,
     /// how much copper the supplies are given
     left: Left,
+    /// which footprints are chips
+    chips: Vec<bool>,
+    /// which take a supply through a pin
+    fed: Vec<bool>,
     /// parts left out of a check, and why
     pub skipped: Vec<String>,
 }
@@ -269,15 +277,28 @@ impl<'a> View<'a> {
             let on = |ok: &dyn Fn(&super::extract::PadRef) -> bool| pads[n].iter().any(|i: &usize| ok(&b.pads[*i]));
             if on(&|p| letters(&b.refs[p.part]) == "L") && on(&|p| super::crosstalk::only_switch(&p.what)) { *s = false }
         }
+        // a chip by its reference, or by its supply pins when it is called something else
+        let mut fed = vec![false; b.refs.len()];
+        for p in &b.pads { if p.kind.starts_with("power_") { fed[p.part] = true } }
+        let chips = b.refs.iter().zip(&b.libs).zip(&fed).map(|((r, lib), fed)| match letters(r).to_ascii_uppercase().as_str() {
+            "U" | "IC" | "PS" | "VR" | "REG" => true,
+            "R" | "C" | "L" | "D" | "Q" | "J" | "P" | "CN" | "CON" | "CONN" | "TP" | "JP" | "H" | "BT" | "SW" | "F" | "FB" | "MH" | "BUS" | "K" | "S" | "LED" | "" => false,
+            _ => *fed && !lib.starts_with("Connector"),
+        }).collect();
         let mut planes = vec![vec![]; b.layers.len()];
         for f in b.model.board.fills.iter().filter(|f| ground[f.net] || supply[f.net]) {
             let (Some(x0), Some(x1), Some(y0), Some(y1)) = (f.poly.iter().map(|p| p.x).min(), f.poly.iter().map(|p| p.x).max(), f.poly.iter().map(|p| p.y).min(), f.poly.iter().map(|p| p.y).max()) else { continue };
             planes[f.layer].push((Rect::new(x0, y0, x1, y1), f));
         }
-        View { b, ground, supply, pads, planes, left: Left::default(), skipped: vec![] }
+        View { b, ground, supply, pads, planes, left: Left::default(), chips, fed, skipped: vec![] }
     }
     pub fn net_of(&self, pad: usize) -> usize { self.b.model.board.pads[self.b.pads[pad].pad].net }
-    fn passes_on(&self, pad: usize) -> bool { let i = self.b.pads[pad].part; passes_on(&self.b.refs[i], &self.b.libs[i]) }
+    pub fn chip(&self, pad: usize) -> bool { self.chips[self.b.pads[pad].part] }
+    /// (An oscillator is an X as some connectors are, but takes a supply.)
+    fn oscillator(&self, part: usize) -> bool { letters(&self.b.refs[part]) == "X" && self.fed[part] && !self.b.libs[part].starts_with("Connector") }
+    fn passes_on(&self, pad: usize) -> bool { let i = self.b.pads[pad].part; passes_on(&self.b.refs[i], &self.b.libs[i]) && !self.oscillator(i) }
+    /// A net's name as a line of the rules file may say it: without its sheet when no other is called so.
+    pub fn said(&self, net: usize) -> String { let n = &self.b.nets[net]; if self.net(leaf(n)) == Some(net) { leaf(n).to_string() } else { n.clone() } }
     pub fn part(&self, pad: usize) -> &'a str { &self.b.refs[self.b.pads[pad].part] }
     /// A net by the name a person writes: whole, or without its sheet when only one net is called so.
     pub fn net(&self, name: &str) -> Option<usize> {
@@ -301,12 +322,12 @@ impl<'a> View<'a> {
         let converter = |i: usize| letters(self.part(i)) == "L" && {
             let part = self.b.pads[i].part;
             let other: BTreeSet<usize> = self.b.pads.iter().enumerate().filter(|(_, p)| p.part == part).map(|(k, _)| self.net_of(k)).filter(|n| *n != net).collect();
-            !other.is_empty() && other.iter().all(|n| !self.ground[*n] && !supply_name(&self.b.nets[*n]) && self.pads[*n].iter().any(|k| letters(self.part(*k)) == "U") && !self.pads[*n].iter().any(|k| self.b.pads[*k].kind.starts_with("power_in") || (letters(self.part(*k)) == "C" && self.b.pads.iter().enumerate().any(|(q, p)| p.part == self.b.pads[*k].part && self.ground[self.net_of(q)]))))
+            !other.is_empty() && other.iter().all(|n| !self.ground[*n] && !supply_name(&self.b.nets[*n]) && self.pads[*n].iter().any(|k| self.chip(*k)) && !self.pads[*n].iter().any(|k| self.b.pads[*k].kind.starts_with("power_in") || (letters(self.part(*k)) == "C" && self.b.pads.iter().enumerate().any(|(q, p)| p.part == self.b.pads[*k].part && self.ground[self.net_of(q)]))))
         };
         let one = |v: &Vec<usize>| v.iter().map(|i| self.b.pads[*i].part).collect::<BTreeSet<_>>().len() == 1;
         let coils = of(&converter);
         if !coils.is_empty() { return if one(&coils) { coils } else { vec![] } }
-        let plugs = of(&|i| matches!(letters(self.part(i)), "J" | "P" | "CN" | "CON" | "X" | "BT" | "BUS") || self.b.libs[self.b.pads[i].part].starts_with("Connector"));
+        let plugs = of(&|i| matches!(letters(self.part(i)), "J" | "P" | "CN" | "CON" | "X" | "BT" | "BUS") && !self.oscillator(self.b.pads[i].part) || self.b.libs[self.b.pads[i].part].starts_with("Connector"));
         if one(&plugs) { plugs } else { vec![] }
     }
     /// The pads a part's supply current leaves by on ground net `net`: its supply pins there, or pins of no stated type; not an input
@@ -322,7 +343,7 @@ impl<'a> View<'a> {
         let mut from: BTreeSet<usize> = src.iter().map(|i| self.b.pads[*i].part).collect();
         if src.iter().all(|i| letters(self.part(*i)) == "L") {
             let far: BTreeSet<usize> = self.b.pads.iter().enumerate().filter(|(_, p)| from.contains(&p.part)).map(|(k, _)| self.net_of(k)).filter(|n| *n != net && *n != 0).collect();
-            from = far.iter().flat_map(|n| &self.pads[*n]).filter(|i| letters(self.part(**i)) == "U").map(|i| self.b.pads[*i].part).collect();
+            from = far.iter().flat_map(|n| &self.pads[*n]).filter(|i| self.chip(**i)).map(|i| self.b.pads[*i].part).collect();
         }
         (1..self.b.nets.len()).filter(|g| self.ground[*g]).map(|g| (g, from.iter().flat_map(|p| self.grounds(*p, g)).collect::<Vec<_>>())).filter(|x| !x.1.is_empty()).max_by_key(|x| (x.1.len(), std::cmp::Reverse(x.0)))
     }
@@ -375,6 +396,7 @@ fn decap(v: &mut View, s: &Settings, out: &mut Report) {
     }
     for net in 1..b.nets.len() {
         if !v.supply[net] || v.pads[net].len() < 2 { continue }
+        if b.clock.spent() { return }
         let name = &b.nets[net];
         let mut parts: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
         for i in &v.pads[net] {
@@ -429,7 +451,12 @@ fn bare(v: &View, net: usize) -> (Vec<Bare>, Vec<(Pt, usize, usize, usize)>) {
     let vias: Vec<(Pt, Z)> = b.model.board.vias.iter().filter(|x| x.net == net).map(|x| (x.c, x.dia / 2 + OPENING)).collect();
     let pads: Vec<Rect> = v.pads[net].iter().map(|i| b.model.board.pads[b.pads[*i].pad].r).map(|r| Rect::new(r.x0 - OPENING, r.y0 - OPENING, r.x1 + OPENING, r.y1 + OPENING)).collect();
     let (mut out, mut splits) = (vec![], vec![]);
+    // what plane each piece of track is over first and last, from its ends
+    let mut ends: Vec<[(Pt, Option<BTreeSet<usize>>); 2]> = vec![];
+    let mut on: Vec<usize> = vec![];
     for t in b.raw_tracks.iter().filter(|t| t.net == net) {
+        if b.clock.spent() { return (vec![], vec![]) }
+        let mut first: Option<BTreeSet<usize>> = None;
         let near: Vec<&(Rect, &Fill)> = [t.layer.checked_sub(1), Some(t.layer + 1)].into_iter().flatten().filter_map(|l| v.planes.get(l)).flatten().collect();
         let l = isqrt(dist2(t.a, t.b)).unwrap_or(0);
         let n = l / STEP + 1;
@@ -443,10 +470,20 @@ fn bare(v: &View, net: usize) -> (Vec<Bare>, Vec<(Pt, usize, usize, usize)>) {
             if (!nets.is_empty() || open || k == n) && run > 0 { out.push(Bare { len: run * l / (2 * n), at: Pt { x: (from.x + p.x) / 2, y: (from.y + p.y) / 2 }, layer: t.layer }); run = 0 }
             if !nets.is_empty() {
                 if let Some(was) = &over { if was.is_disjoint(&nets) { splits.push((p, t.layer, *was.first().unwrap(), *nets.first().unwrap())) } }
+                if first.is_none() { first = Some(nets.clone()) }
                 over = Some(nets);
             }
         }
+        ends.push([(t.a, first), (t.b, over)]); on.push(t.layer);
     }
+    // a gap a corner lies in: what is over it before and after is told by the next piece (one all in the gap passes it on)
+    for _ in 0..4 { for i in 0..ends.len() { for k in [0, 1] { if ends[i][k].1.is_some() || ends[i][1 - k].1.is_some() { continue }
+        let p = ends[i][k].0;
+        if let Some(s) = (0..ends.len()).filter(|j| *j != i && on[*j] == on[i]).find_map(|j| ends[j].iter().find(|e| e.0 == p).and_then(|e| e.1.clone())) { ends[i][1 - k].1 = Some(s) }
+    } } }
+    for i in 0..ends.len() { for j in i + 1..ends.len() { if on[i] != on[j] { continue }
+        for (p, s) in &ends[i] { for (q, u) in &ends[j] { if let (true, Some(s), Some(u)) = (p == q, s, u) { if s.is_disjoint(u) { splits.push((*p, on[i], *s.first().unwrap(), *u.first().unwrap())) } } } }
+    } }
     (out, splits)
 }
 
@@ -460,7 +497,7 @@ fn return_path(v: &View, s: &Settings, x: &Route, out: &mut Report) {
         let Some(longest) = runs.into_iter().max_by_key(|r| r.len) else { continue };
         if total > s.ret && worst.as_ref().is_none_or(|w| total > w.0) { worst = Some((total, net, longest)) }
     }
-    let fix = format!("Route it over an unbroken ground plane, or close the gap in the plane under it. If the signal is slow enough not to matter, `auto off return {}` in the board's .kicad_formal file ends the warning", leaf(&b.nets[x.nets[0]]));
+    let fix = format!("Route it over an unbroken ground plane, or close the gap in the plane under it. If the signal is slow enough not to matter, `auto off return {}` in the board's .kicad_formal file ends the warning", v.said(x.nets[0]));
     let split = splits.first().map(|(p, layer, m, n)| (*p, *layer, format!("on {} near {} it passes from over {} to over {}", b.layers[*layer], place(*p), b.nets[*m], b.nets[*n])));
     if let Some((total, net, at)) = worst {
         out.findings.push(warn("return_path", format!("{}: no plane under part of the {}", x.name, x.who()),
@@ -473,25 +510,45 @@ fn return_path(v: &View, s: &Settings, x: &Route, out: &mut Report) {
     }
 }
 
-fn stitch(v: &View, s: &Settings, x: &Route, out: &mut Report) {
+/// Answers what it did not look at.
+fn stitch(v: &View, s: &Settings, x: &Route, out: &mut Report) -> Option<String> {
     let b = v.b;
     let bd = &b.model.board;
-    let ground = |l: usize| -> Vec<usize> { [l.checked_sub(1), Some(l + 1)].into_iter().flatten().filter(|k| v.planes.get(*k).is_some_and(|p| p.iter().any(|(_, f)| v.ground[f.net]))).collect() };
-    let near = |c: Pt| bd.vias.iter().any(|g| v.ground[g.net] && dist2(g.c, c) <= s.stitch * s.stitch) || bd.pads.iter().any(|p| v.ground[p.net] && p.l0 < p.l1 && dist2(Pt { x: (p.r.x0 + p.r.x1) / 2, y: (p.r.y0 + p.r.y1) / 2 }, c) <= s.stitch * s.stitch);
+    // the planes next to a layer that are there round a via, beyond the opening in them
+    let planes = |l: usize, h: &super::pcb::Via| -> BTreeSet<(usize, usize)> {
+        let r = f(h.dia / 2 + 2 * OPENING);
+        let round: Vec<Pt> = (0..12).map(|k| { let (sin, cos) = (k as f64 * std::f64::consts::TAU / 12.0).sin_cos(); Pt { x: h.c.x + (r * cos * 1e6) as Z, y: h.c.y + (r * sin * 1e6) as Z } }).collect();
+        [l.checked_sub(1), Some(l + 1)].into_iter().flatten().filter(|k| *k < v.planes.len()).flat_map(|k| v.planes[k].iter().filter(|(bx, f)| round.iter().any(|p| bx.has(*p) && inside_eo(&f.poly, *p))).map(move |(_, f)| (k, f.net))).collect()
+    };
+    // a ground via or through pad near it that goes from the one plane to the other
+    let near = |c: Pt, from: &[usize], to: &[usize]| {
+        let joins = |l0: usize, l1: usize| from.iter().any(|a| l0 <= *a && *a <= l1) && to.iter().any(|a| l0 <= *a && *a <= l1);
+        bd.vias.iter().any(|g| v.ground[g.net] && dist2(g.c, c) <= s.stitch * s.stitch && joins(g.l0, g.l1)) || bd.pads.iter().any(|p| v.ground[p.net] && p.l0 < p.l1 && dist2(Pt { x: (p.r.x0 + p.r.x1) / 2, y: (p.r.y0 + p.r.y1) / 2 }, c) <= s.stitch * s.stitch && joins(p.l0, p.l1))
+    };
     let mut alone: Vec<(Pt, usize)> = vec![];
+    // from over ground to over a supply: a capacitor has to carry the return current across
+    let mut mixed: Option<(Pt, usize, usize)> = None;
     for h in bd.vias.iter().filter(|h| x.nets.contains(&h.net)) {
         let on: BTreeSet<usize> = b.raw_tracks.iter().filter(|t: &&Track| t.net == h.net && h.l0 <= t.layer && t.layer <= h.l1 && [t.a, t.b].iter().any(|e| dist2(*e, h.c) <= (h.dia / 2) * (h.dia / 2))).map(|t| t.layer).collect();
         let (Some(l0), Some(l1)) = (on.first(), on.last()) else { continue };
-        let (g0, g1) = (ground(*l0), ground(*l1));
-        // the same plane on both sides of the via carries the return current on; no ground plane at all is `return_path`'s to say
-        if l0 == l1 || g0.is_empty() || g1.is_empty() || g0.iter().any(|g| g1.contains(g)) { continue }
-        if !near(h.c) { alone.push((h.c, h.net)) }
+        if l0 == l1 { continue }
+        if b.clock.spent() { return None }
+        let (p0, p1) = (planes(*l0, h), planes(*l1, h));
+        // the same plane on both sides of the via carries the return current on; no plane at all is `return_path`'s to say
+        if p0.is_empty() || p1.is_empty() || !p0.is_disjoint(&p1) { continue }
+        let ground = |p: &BTreeSet<(usize, usize)>| p.iter().filter(|x| v.ground[x.1]).map(|x| x.0).collect::<Vec<_>>();
+        let (g0, g1) = (ground(&p0), ground(&p1));
+        // (two supply planes of one net are joined by its vias as two of ground are)
+        if g0.is_empty() || g1.is_empty() { let (m, n) = (p0.first().unwrap().1, p1.first().unwrap().1); if m != n && mixed.is_none() { mixed = Some((h.c, m, n)) } continue }
+        if !near(h.c, &g0, &g1) { alone.push((h.c, h.net)) }
     }
-    let Some((at, net)) = alone.first().copied() else { return };
+    let said = mixed.map(|(p, m, n)| format!("{}: at its via near {} its plane changes from {} to {}; whether a capacitor joins the two there was not looked at", x.name, place(p), leaf(&b.nets[m]), leaf(&b.nets[n])));
+    let Some((at, net)) = alone.first().copied() else { return said };
     out.findings.push(warn("stitching", format!("{}: no ground via at its layer change", x.name),
         format!("{} no ground via or through pad within {}: {}. The return current changes plane there too, and needs its own way down.", if alone.len() == 1 { format!("A via of the {} has", x.who()) } else { format!("{} vias of the {} have", alone.len(), x.who()) }, len(s.stitch), some(&alone.iter().map(|a| place(a.0)).collect::<Vec<_>>(), 4)),
         vec![Anchor { net: b.nets[net].clone(), ..anchor(format!("{} {} vias", x.who(), b.nets[x.nets[0]]), at) }],
         format!("Put a ground via beside each via of the {}, joining the ground planes of both layers", x.who())));
+    said
 }
 
 fn skew(v: &mut View, s: &Settings, pair: &Pair, out: &mut Report) {
@@ -608,12 +665,13 @@ fn lines(v: &mut View, s: &Settings, pairs: &[Pair], held: bool, out: &mut Repor
     }
     if cuts.full { v.skipped.push("impedance: not every place, the tracks' surroundings differ too much".into()) }
     let Some(st) = cuts.stack else { return all };
-    let ranges = side_by_side(&all, |x| x.middle().filter(|_| s.on("tolerance", &x.nets.iter().map(|n| b.nets[*n].as_str()).collect::<Vec<_>>())).and_then(|(c, _)| spread::range(&st, c, &s.tol)));
+    let ranges = side_by_side(&all, |x| x.middle().filter(|_| s.on("tolerance", &x.nets.iter().map(|n| b.nets[*n].as_str()).collect::<Vec<_>>())).and_then(|(c, _)| if b.clock.spent() { None } else { spread::range(&st, c, &s.tol) }));
     for (x, r) in all.iter_mut().zip(ranges) { x.range = r }
     let gaps: Vec<f64> = st.copper.windows(2).map(|c| c[1].0 - c[0].1).collect();
     let even = if !held && gaps.len() > 2 && gaps.iter().all(|g| (g / gaps[0] - 1.0).abs() < 0.02) { format!(" The stackup has all its laminate equally thick ({:.2} mm), which few fabs make: enter the fab's in Board Setup, as these figures rest on it.", gaps[0]) } else { String::new() };
     let (mut results, mut heads, mut ask) = (vec![], vec![], vec![]);
     for x in &mut all {
+        if b.clock.spent() { return vec![] }
         let total: f64 = x.run.iter().map(|r| r.len).sum();
         let mut by: Vec<&Stretch> = x.run.iter().collect();
         by.sort_by(|a, b| a.ohms.total_cmp(&b.ohms));
@@ -624,7 +682,7 @@ fn lines(v: &mut View, s: &Settings, pairs: &[Pair], held: bool, out: &mut Repor
         let Some(want) = x.want else { continue };
         let off: Vec<&Stretch> = by.iter().filter(|r| (r.ohms / want - 1.0).abs() * 100.0 > f(s.ohms)).copied().collect();
         let much: f64 = off.iter().map(|r| r.len).sum();
-        if much <= SHORT { match varied(b, s, &st, x, want, &by) { Some(Ok(y)) => out.findings.push(y), Some(Err(t)) => ask.push(t), None => {} } continue }
+        if much <= SHORT { match varied(v, s, &st, x, want, &by) { Some(Ok(y)) => out.findings.push(y), Some(Err(t)) => ask.push(t), None => {} } continue }
         x.bad = true;
         // the shape most of it has, and the middle one of those
         let shape = |r: &Stretch| (r.cut.layer, (r.cut.line.1 * 200.0).round() as i64, r.cut.mate.map(|_| ((gap(&r.cut) / 0.15).ln() / 0.4).round() as i64));
@@ -647,7 +705,7 @@ fn lines(v: &mut View, s: &Settings, pairs: &[Pair], held: bool, out: &mut Repor
         out.findings.push(warn("impedance", format!("{}: {}, not {}", x.name, ohms(r.ohms), ohms(want)),
             format!("{} more than {} % off. Most of that is {}: {how} on {} near {}, and {under}.{even}", if total - much < 0.5 { format!("All {total:.0} mm are") } else { format!("{much:.0} mm of {total:.0} mm are") }, f(s.ohms), ohms(r.ohms), b.layers[r.cut.layer], place(r.at)),
             vec![Anchor { net: b.nets[x.nets[0]].clone(), layer: b.layers[r.cut.layer].clone(), ..anchor(format!("pair {} impedance", b.nets[x.nets[0]]), r.at) }],
-            format!("{cure}. Check the figure with the fab's calculator. A slow signal (USB at 12 Mbit/s) needs none of this: `auto off impedance {}` in the board's .kicad_formal file; for another value, `impedance {} OHMS`", leaf(&b.nets[x.nets[0]]), leaf(&b.nets[x.nets[0]]))));
+            format!("{cure}. Check the figure with the fab's calculator. A slow signal (USB at 12 Mbit/s) needs none of this: `auto off impedance {}` in the board's .kicad_formal file; for another value, `impedance {} OHMS`", v.said(x.nets[0]), v.said(x.nets[0]))));
     }
     if results.is_empty() { return all }
     let blind: Vec<String> = all.iter().filter(|x| x.want.is_none()).map(|x| x.name.clone()).collect();
@@ -659,7 +717,8 @@ fn lines(v: &mut View, s: &Settings, pairs: &[Pair], held: bool, out: &mut Repor
 }
 /// A line that is right as drawn, against what the fab's tolerances are likely to make of it. A warning when another width would keep
 /// it within the limit; else what to ask of the fab: no drawing helps then, and to warn of that would be to warn of every board.
-fn varied(b: &Pcb, s: &Settings, st: &Stack, x: &Line, want: f64, by: &[&Stretch]) -> Option<Result<Finding, String>> {
+fn varied(v: &View, s: &Settings, st: &Stack, x: &Line, want: f64, by: &[&Stretch]) -> Option<Result<Finding, String>> {
+    let b = v.b;
     let (r, most) = (x.range?, f(s.ohms) / 100.0);
     let (least, top) = (want * (1.0 - most), want * (1.0 + most));
     let off = |(lo, hi): (f64, f64)| by.iter().filter(|p| p.ohms * lo < least || p.ohms * hi > top).copied().collect::<Vec<&Stretch>>();
@@ -675,7 +734,7 @@ fn varied(b: &Pcb, s: &Settings, st: &Stack, x: &Line, want: f64, by: &[&Stretch
     let p = bad[part(&bad, 0.5)];
     let (lo, hi) = (p.ohms * held.0, p.ohms * held.1);
     let far = if hi / top > least / lo { hi } else { lo };
-    let (net, w) = (leaf(&b.nets[x.nets[0]]), p.cut.line.1 - p.cut.line.0);
+    let (net, w) = (v.said(x.nets[0]), p.cut.line.1 - p.cut.line.0);
     let cure = if x.nets.len() == 2 && p.cut.mate.is_none() { "Route the two side by side, at a width that gives it".to_string() }
         else { match width_for(st, &p.cut, want) { Some(to) => format!("Tracks {to:.2} mm wide instead of {w:.2} give {}, and then the boards stay within the limit", ohms(want)), None => format!("Change the gap or the stackup so that it is nearer to {}", ohms(want)) } };
     let vary = match &s.tol.control {
@@ -712,6 +771,7 @@ impl Cuts {
             let d = (f(t.b.x - t.a.x) / l, f(t.b.y - t.a.y) / l);
             let n = (l / EVERY).ceil().max(1.0);
             for k in 0..n as usize {
+                if b.clock.spent() { return vec![] }
                 let along = l * (k as f64 + 0.5) / n;
                 let c = (f(t.a.x) + d.0 * along, f(t.a.y) + d.1 * along);
                 let at = Pt { x: (c.0 * 1e6) as Z, y: (c.1 * 1e6) as Z };
@@ -745,17 +805,17 @@ impl Cuts {
                 out.push(Stretch { len: l / n, ohms: 0.0, at, cut });
             }
         }
-        self.solve(&s, &out);
+        self.solve(&s, &out, &b.clock);
         // a pair that does not run side by side somewhere: each of the two to the planes, one after the other
         out.retain_mut(|r| match self.known.get(&key(&r.cut)) { Some(Some(z)) => { r.ohms = if other.is_some() && r.cut.mate.is_none() { 2.0 * z } else { *z }; true } _ => false });
         out
     }
     /// Work out the cuts not known yet, a few at a time side by side.
-    fn solve(&mut self, s: &Stack, run: &[Stretch]) {
+    fn solve(&mut self, s: &Stack, run: &[Stretch], clock: &Clock) {
         let mut new: BTreeMap<Vec<i64>, &Cut> = run.iter().map(|r| (key(&r.cut), &r.cut)).filter(|(k, _)| !self.known.contains_key(k)).collect();
         while self.known.len() + new.len() > MOST_CUTS { new.pop_last(); self.full = true }
         let new: Vec<_> = new.into_iter().collect();
-        let done = side_by_side(&new, |(_, c)| impedance::ohms(s, c));
+        let done = side_by_side(&new, |(_, c)| if clock.spent() { None } else { impedance::ohms(s, c) });
         self.known.extend(new.into_iter().map(|(k, _)| k).zip(done));
     }
 }
@@ -788,7 +848,8 @@ fn supply(v: &mut View, s: &Settings, out: &mut Report, errs: &mut Vec<String>) 
     for (r, n, ma) in &s.loads {
         let Some(net) = v.net(n) else { errs.push(format!("load {r}: no net {n}")); continue };
         if !v.pads[net].iter().any(|i| v.part(*i) == r) { errs.push(format!("load {r}: no pad of it is on {n}")); continue }
-        nets.entry(net).or_default().push((r, *ma));
+        let l = nets.entry(net).or_default();
+        match l.iter_mut().find(|x| x.0 == r) { Some(x) => { errs.push(format!("load {r} {n}: said twice; {} mA is taken", (*ma).max(x.1))); x.1 = x.1.max(*ma) } None => l.push((r, *ma)) }
     }
     let mut fed: HashMap<usize, Vec<usize>> = HashMap::new();
     let mut ends: HashMap<usize, (usize, Vec<usize>)> = HashMap::new();
@@ -809,7 +870,7 @@ fn supply(v: &mut View, s: &Settings, out: &mut Report, errs: &mut Vec<String>) 
         let name = &b.nets[net];
         if !s.on("supply", &[name]) { continue }
         let src: Vec<usize> = fed.remove(&net).unwrap_or_else(|| v.feed(net));
-        if src.is_empty() { errs.push(format!("load on {}: it is not clear what feeds it; say so with `source {} REF.PAD`", leaf(name), leaf(name))); continue }
+        if src.is_empty() { errs.push(format!("load on {}: it is not clear what feeds it; say so with `source {} REF.PAD`", leaf(name), v.said(net))); continue }
         let ids: Vec<usize> = src.iter().map(|i| b.pads[*i].pad).collect();
         let copper = Copper::new(b, net, v.left);
         let reached = copper.reached(&ids);
@@ -843,7 +904,7 @@ fn supply(v: &mut View, s: &Settings, out: &mut Report, errs: &mut Vec<String>) 
         lost.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(b.1)));
         let left = |(d, r, _): &(f64, &str, usize)| { let g = lift(r) * 1e3; let g = if g.abs() < 0.5 || g.abs() < d * 1e2 { String::new() } else { format!(", {g:.0} in {ground}") };
             match nominal { Some(u) => format!("{r} {:.3} V (-{:.0} mV{g})", u - d, d * 1e3), None => format!("{r} -{:.0} mV{g}", d * 1e3) } };
-        let blind = if x.back.is_none() { format!("; the way back through ground is not counted: say where it ends with `source {} {} REF.PAD`", leaf(name), from.split([',', ' ']).next().unwrap_or("")) }
+        let blind = if x.back.is_none() { format!("; the way back through ground is not counted: say where it ends with `source {} {} REF.PAD`", v.said(x.net), from.split([',', ' ']).next().unwrap_or("")) }
             else if x.unknown.is_empty() { String::new() } else { format!("; the way back is not known for {}", some(&x.unknown.iter().map(|r| r.to_string()).collect::<Vec<_>>(), 6)) };
         if let (Some(u), Some((d, r, _))) = (nominal, lost.first()) { if worst.as_ref().is_none_or(|w| d / u > w.0) { worst = Some((d / u, format!("{}: {:.3} V at {r}, {} lost", leaf(name), u - d, volts(*d)))) } }
         results.push(format!("{} from {from}: {}{}{blind}", leaf(name), some(&lost.iter().map(left).collect::<Vec<_>>(), 4), x.done.hot.first().filter(|h| h.rise >= WARM).map_or(String::new(), |h| format!("; warmest copper +{:.0} °C at {}", h.rise, place(h.at)))));
@@ -862,7 +923,7 @@ fn supply(v: &mut View, s: &Settings, out: &mut Report, errs: &mut Vec<String>) 
                     match nominal { Some(_) => format!("{} ({} %)", volts(limit), f(s.drop)), None => format!("{}, for a supply whose voltage is not known", volts(limit)) },
                     if low.len() > 1 { format!(" Also: {}.", some(&low[1..].iter().map(left).collect::<Vec<_>>(), 5)) } else { String::new() }),
                 vec![Anchor { reference: r.to_string(), pin: p.name.clone(), net: name.clone(), ..anchor(format!("supply {name} drop"), p.centre) }],
-                format!("{cure}. {}", if nominal.is_some() { "If the parts take less voltage, set `limit drop PERCENT` in the board's .kicad_formal file".to_string() } else { format!("Say the voltage with `voltage {} VOLTS` in the board's .kicad_formal file", leaf(name)) })));
+                format!("{cure}. {}", if nominal.is_some() { "If the parts take less voltage, set `limit drop PERCENT` in the board's .kicad_formal file".to_string() } else { format!("Say the voltage with `voltage {} VOLTS` in the board's .kicad_formal file", v.said(x.net)) })));
         }
         warm(b, s, x.net, &x.done.hot, &format!("Drawn at once: {all}"), out);
     }
@@ -878,6 +939,7 @@ fn at_worst(b: &Pcb, s: &Settings, out: &mut Report) {
     let (mut v, mut r) = (View::new(b), Report::default());
     v.left = Left { least: Some(s.tol.track()) };
     supply(&mut v, s, &mut r, &mut vec![]);
+    if b.clock.spent() { return }
     let (last, um) = (b.layers.len() - 1, |l: usize| v.left.copper(b, l) * 1e3);
     let inner = (1..last).map(um).min_by(f64::total_cmp).map_or(String::new(), |t| format!(" outside and {t:.0} µm inside"));
     let less = format!("tracks {:.0} % narrower (wide ones 0.1 mm), copper {:.0} µm thick{inner}, and {:.0} µm on the walls of vias", s.tol.track() * 100.0, um(0).min(um(last)), v.left.wall() * 1e3);
@@ -887,10 +949,11 @@ fn at_worst(b: &Pcb, s: &Settings, out: &mut Report) {
     if let Some(x) = out.findings.iter_mut().find(|x| x.rule == "supply_voltages" && !most.is_empty()) { x.detail += &format!("\nLost at worst, with as little copper as the fab may leave: {}.", some(&most, 8)) }
     let known: BTreeSet<(String, String)> = out.findings.iter().filter_map(|x| Some((x.rule.clone(), x.anchors.first()?.net.clone()))).collect();
     for mut x in r.findings {
+        if b.clock.spent() { return }
         let Some(net) = x.anchors.first().map(|a| a.net.clone()).filter(|n| x.severity == "warning" && !known.contains(&(x.rule.clone(), n.clone())) && s.on("tolerance", &[n])) else { continue };
         x.rule += "_worst"; x.title += " at worst";
         x.detail = format!("By the drawing this is within the limit; with {less}, it is not. {}", x.detail);
-        x.fix += &format!(". `auto off tolerance {}` in the board's .kicad_formal file ends the warnings about what the fab may leave", leaf(&net));
+        x.fix += &format!(". `auto off tolerance {}` in the board's .kicad_formal file ends the warnings about what the fab may leave", b.net(&net).map_or(net.clone(), |n| v.said(n)));
         out.findings.push(x);
     }
 }
@@ -964,23 +1027,65 @@ fn warm(b: &Pcb, s: &Settings, net: usize, hot: &[Hot], all: &str, out: &mut Rep
         vec![Anchor { net: name.clone(), layer: if h.via { String::new() } else { b.layers[h.layer].clone() }, ..anchor(format!("supply {name} heat"), h.at) }],
         if h.zone { "Move what cuts into the zone there, or carry the current on another layer as well" } else { "Widen the track, add vias in parallel, or carry the current on a filled zone there" }.into()));
 }
-/// A finding of no one place.
-pub(super) fn note(rule: &str, sev: &str, title: &str, detail: String, fix: &str) -> Finding { Finding { source: SOURCE.into(), severity: sev.into(), rule: rule.into(), title: title.into(), detail, fix: fix.into(), ..Default::default() } }
+/// A finding of no one place. There is one of a rule, and its title may say a figure: its id is the rule's.
+pub(super) fn note(rule: &str, sev: &str, title: &str, detail: String, fix: &str) -> Finding { Finding { id: format!("{SOURCE}:{rule}"), source: SOURCE.into(), severity: sev.into(), rule: rule.into(), title: title.into(), detail, fix: fix.into(), ..Default::default() } }
+
+/// In place of a report, when the checks failed on a board.
+pub fn stopped() -> Report { Report { findings: vec![note("stopped", "warning", "The board checks stopped on an error", "Something in this board file is more than Backplane can work through, so none of its board checks are done. DRC's results stand.".into(), "Report it with the board file, if it can be shared")], ..Default::default() } }
+/// The rules file is there and cannot be read.
+pub fn unread(why: &str) -> Finding { note("rules", "warning", "The .kicad_formal file cannot be read", format!("{why}. The checks ran without it."), "Close the program that holds the file, or correct who may read it") }
 
 /// A board checked against what it says about itself and `text`, its rules file ("" without one).
 #[cfg(test)]
 pub fn check(b: &Pcb, text: &str) -> Report { check_for(b, text, None) }
 /// What the copper does, by the board's stackup.
-fn copper(v: &mut View, s: &Settings, pairs: &[Pair], held: bool, out: &mut Report, errs: &mut Vec<String>) -> Vec<Line> {
-    let all = lines(v, s, pairs, held, out, errs);
-    super::crosstalk::check(v, s, out, errs);
-    supply(v, s, out, errs);
+fn copper(v: &mut View, s: &Settings, pairs: &[Pair], held: bool, out: &mut Report, errs: &mut Vec<String>, left: &mut Vec<&'static str>) -> Vec<Line> {
+    let mut all = vec![];
+    step(v, out, "impedance", left, |v, out| all = lines(v, s, pairs, held, out, errs));
+    step(v, out, "crosstalk", left, |v, out| super::crosstalk::check(v, s, out, errs));
+    step(v, out, "supplies", left, |v, out| supply(v, s, out, errs));
     all
 }
+/// One check. What it found when the time ran out is of a part of the board: it is dropped, and the check is one of those `left`.
+fn step(v: &mut View, out: &mut Report, name: &'static str, left: &mut Vec<&'static str>, work: impl FnOnce(&mut View, &mut Report)) {
+    let (findings, checked, figures, skipped) = (out.findings.len(), out.checked.clone(), out.figures.len(), v.skipped.len());
+    if !v.b.clock.spent() { work(v, out) }
+    if !v.b.clock.spent() { return }
+    out.findings.truncate(findings); out.checked = checked; out.figures.truncate(figures); v.skipped.truncate(skipped);
+    if !left.contains(&name) { left.push(name) }
+}
+/// `auto off CHECK NAME` with the name written whole, as `Settings::on` looks for it: a part's, or a net's.
+fn whole(v: &View, s: &mut Settings, errs: &mut Vec<String>) {
+    s.off = std::mem::take(&mut s.off).into_iter().flat_map(|(k, n)| {
+        if n.is_empty() { return vec![(k, n)] }
+        let mut all: Vec<String> = v.net(&n).map(|i| v.b.nets[i].clone()).into_iter().collect();
+        if v.b.refs.contains(&n) { all.push(n.clone()) }
+        if all.is_empty() { let m: Vec<String> = v.b.nets.iter().filter(|x| called(x, &n)).cloned().collect();
+            errs.push(if m.len() > 1 { format!("auto off {k} {n}: which of {}? Write its whole name", some(&m, 4)) } else { format!("auto off {k} {n}: no part or net is called so") }) }
+        all.into_iter().map(|n| (k.clone(), n)).collect()
+    }).collect();
+}
+/// What the file does not say, or says so that the checks cannot read it: what they leave out for it.
+fn gaps(v: &View) -> Vec<String> {
+    let b = v.b;
+    let mut out = vec![];
+    if b.odd > 0 { out.push(format!("{} place{} in the file lie{} farther out than a board can be (1.8 m)", b.odd, if b.odd == 1 { "" } else { "s" }, if b.odd == 1 { "s" } else { "" })) }
+    if !b.unfilled.is_empty() { let mut z = b.unfilled.clone(); z.sort(); z.dedup(); out.push(format!("zones with no copper in the file: {}. If they should have some, fill them in KiCad (B) and save", some(&z, 6))) }
+    let nets = |i: usize| b.pads.iter().enumerate().filter(|(k, p)| p.part == i && v.net_of(*k) != 0).count();
+    if b.pads.iter().all(|p| p.kind.is_empty()) && (0..b.refs.len()).any(|i| letters(&b.refs[i]) == "U" && nets(i) > 2) {
+        out.push("supply pins and converters: the board does not say what its pins are (KiCad 5 did not write it). In KiCad 6 or newer, run Update PCB from Schematic and save".into())
+    }
+    // (logos and holes share "REF**")
+    let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
+    for i in 0..b.refs.len() { if !b.refs[i].is_empty() && !b.refs[i].contains('*') { *seen.entry(&b.refs[i]).or_default() += 1 } }
+    let twice: Vec<String> = seen.iter().filter(|x| *x.1 > 1 && (0..b.refs.len()).filter(|i| b.refs[*i] == *x.0).all(|i| nets(i) > 1)).map(|x| x.0.to_string()).collect();
+    if !twice.is_empty() { out.push(format!("parts with the same reference are taken for one: {}", some(&twice, 6))) }
+    out
+}
 /// What the way back of a signal's current is checked for. A switching node's is its converter's loop, which `loop` looks at.
-fn way(v: &View, s: &Settings, rim: &[(Pt, Pt)], x: &Route, names: &[&str], out: &mut Report) {
+fn way(v: &mut View, s: &Settings, rim: &[(Pt, Pt)], x: &Route, names: &[&str], out: &mut Report) {
     if !x.switch && s.on("return", names) { return_path(v, s, x, out) }
-    if !x.switch && s.on("stitch", names) { stitch(v, s, x, out) }
+    if !x.switch && s.on("stitch", names) { let said = stitch(v, s, x, out); v.skipped.extend(said) }
     if s.on("edge", names) && (v.b.stacked || v.b.layers.len() == 2) { super::emc::edge(v, s, rim, x, out) }
 }
 /// Fast nets that are no pair: clocks, switching nodes, and what a person calls noisy (and not what they call quiet).
@@ -1004,39 +1109,46 @@ pub fn check_for(b: &Pcb, text: &str, fab: Option<&Fab>) -> Report {
     // the build that is not taken, to hold the figures against
     let (b, other) = match &made { Some(m) => match &m.board { Some(c) if m.taken => (c, Some(b)), c => (b, c.as_ref()) }, None => (b, None) };
     let mut v = View::new(b);
+    whole(&v, &mut s, &mut errs);
+    let s = s;
+    // checks the time ran out for
+    let mut left: Vec<&'static str> = vec![];
     // a zone with no copper in the file: every check through a plane would be of a board that is not there
-    let poured = !b.model.board.fills.is_empty() || b.unfilled == 0;
+    let poured = !b.model.board.fills.is_empty() || b.unfilled.is_empty();
     if poured {
-        decap(&mut v, &s, &mut out);
+        step(&mut v, &mut out, "decoupling", &mut left, |v, out| decap(v, &s, out));
         let pairs = v.pairs();
         let rim = super::emc::rim(b);
-        for pair in &pairs {
+        for pair in &pairs { step(&mut v, &mut out, "fast signals", &mut left, |v, out| {
             let names = [b.nets[pair.p].as_str(), b.nets[pair.n].as_str()];
             out.checked.pairs += 1;
-            way(&v, &s, &rim, &Route::of(pair), &names, &mut out);
-            if s.on("skew", &names) { skew(&mut v, &s, pair, &mut out) }
-        }
-        for x in singles(&v, &s, &pairs) {
+            way(v, &s, &rim, &Route::of(pair), &names, out);
+            if s.on("skew", &names) { skew(v, &s, pair, out) }
+        }) }
+        for x in singles(&v, &s, &pairs) { step(&mut v, &mut out, "fast signals", &mut left, |v, out| {
             let name = b.nets[x.nets[0]].as_str();
             out.checked.fast += 1;
-            way(&v, &s, &rim, &x, &[name], &mut out);
-        }
+            way(v, &s, &rim, &x, &[name], out);
+        }) }
         // how deep the planes lie is what the edge is judged by
         if !b.stacked && b.layers.len() > 2 && s.on("edge", &[]) && !rim.is_empty() && out.checked.pairs + out.checked.fast > 0 { v.skipped.push("edge: the board file has no stackup (File, Board Setup, Physical Stackup)".into()) }
-        super::emc::loops(&mut v, &s, &mut out);
-        let all = copper(&mut v, &s, &pairs, made.is_some(), &mut out, &mut errs);
+        step(&mut v, &mut out, "switching loops", &mut left, |v, out| super::emc::loops(v, &s, out));
+        let all = copper(&mut v, &s, &pairs, made.is_some(), &mut out, &mut errs, &mut left);
         if let (Some(x), None) = (fab, &made) { if b.layers.len() > 2 && !out.figures.is_empty() { v.skipped.push(format!("stackup: no published one of the fab ({}) for {} layers and {:.1} mm is known here", x.id, b.layers.len(), f(b.thickness))) } }
-        if let Some(m) = &made {
-            let run = |c: &Pcb| { let mut r = Report::default(); let all = copper(&mut View::new(c), &s, &pairs, true, &mut r, &mut vec![]); (r, all) };
+        if let Some(m) = &made { step(&mut v, &mut out, "the fab's stackup", &mut left, |_, out| {
+            let run = |c: &Pcb| { let mut r = Report::default(); let all = copper(&mut View::new(c), &s, &pairs, true, &mut r, &mut vec![], &mut vec![]); (r, all) };
             let alt = other.filter(|c| (c.stacked || c.layers.len() == 2) && !out.figures.is_empty()).map(|c| run(c));
             // a build of the fab's that the tracks are right for, when they are not for the one it would be
             let right = |c: &Pcb| { let mut r = Report::default(); let l = lines(&mut View::new(c), &s, &pairs, true, &mut r, &mut vec![]); (!l.iter().any(|x| x.bad)).then_some(r.figures) };
             let (at, by) = match &alt { Some((_, l)) if !m.taken && !m.is_own() => (other.unwrap_or(b), l), _ => (b, &all) };
             let better = m.better(at, by, f(s.ohms), &right);
-            m.say(&mut out, alt.as_ref().map(|a| &a.0));
+            // (the findings there are are changed in place, so not when they would be thrown away)
+            if b.clock.spent() { return }
+            m.say(out, alt.as_ref().map(|a| &a.0));
             if let Some(t) = better { let to = if m.taken || m.is_own() { "impedance" } else { "stackup" }; for x in out.findings.iter_mut().filter(|x| x.rule == to) { x.fix = format!("{t}. Or: {}", x.fix) } }
-        }
-        at_worst(b, &s, &mut out);
+        }) }
+        step(&mut v, &mut out, "tolerances of the supplies", &mut left, |_, out| at_worst(b, &s, out));
+        v.skipped.extend(gaps(&v));
     } else { v.skipped.push("the zones are not filled: fill them in KiCad (B) and save".into()) }
     if poured && s.loads.is_empty() {
         // a supply that feeds parts can be checked once the currents are known, and where it comes from when that cannot be told
@@ -1054,7 +1166,10 @@ pub fn check_for(b: &Pcb, text: &str, fab: Option<&Fab>) -> Report {
     if !errs.is_empty() { out.findings.push(note("rules", "warning", "Lines of the .kicad_formal file are not used", errs.join("; "), "Correct the lines: `load REF NET MA`, `source NET REF.PAD GROUND.PAD`, `voltage NET VOLTS`, `impedance NET OHMS`, `noisy NET VOLTS`, `quiet NET`, `limit decap|return|stitch|edge|loop|skew MM`, `limit drop|impedance PERCENT`, `limit heat DEGREES`, `limit crosstalk MV`, `tolerance track|laminate|er PERCENT`, `auto off CHECK NAME`")) }
     v.skipped.sort(); v.skipped.dedup();
     if !v.skipped.is_empty() { out.findings.push(note("not_checked", "info", "Not everything could be checked", format!("{}.", some(&v.skipped, 8)), "")) }
+    if !left.is_empty() { out.findings.push(note("not_finished", "warning", "The board checks were not finished", format!("They took too long on this board and were ended. Not checked: {}.", left.join(", ")), "Name the checks this board can do without with `auto off CHECK` in its .kicad_formal file: decap, return, stitch, edge, loop, skew, impedance, crosstalk, supply, tolerance, stackup. The others then have more time")) }
     // names as KiCad shows them; the anchors keep the files' own, which find the net
     for x in &mut out.findings { for t in [&mut x.title, &mut x.detail, &mut x.fix] { if t.contains("{slash}") { *t = plain(t) } } }
+    // (a list of rows has room for so much: a board with a hundred pairs, a name of a thousand letters)
+    for x in &mut out.findings { for (t, most) in [(&mut x.title, 240), (&mut x.detail, 4000), (&mut x.fix, 2000)] { if let Some((i, _)) = t.char_indices().nth(most) { let i = if most > 1000 { t[..i].rfind('\n').filter(|k| *k > i / 2).unwrap_or(i) } else { i }; t.truncate(i); t.push_str(" ...") } } }
     out
 }

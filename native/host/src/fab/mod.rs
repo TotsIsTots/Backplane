@@ -163,6 +163,8 @@ pub async fn act_in(hub: &Arc<Hub>, root: Option<PathBuf>, a: &Value) -> Result<
             x => Err(format!("unknown action {x:?}: get, pick, seen, drc or refresh")),
         }
     }).await.unwrap_or_else(|_| Err("failed".into()))?;
+    // the board checks hold the board's stackup against the fab's (also when its rules cannot be written below)
+    if let Some(r) = again { let h = hub.clone(); tokio::spawn(async move { crate::files::kicad::checkrun::board_checks_again(&h, &r).await }); }
     // a new pick: the fab's rules already in the project follow it
     if out.get("_rewrite").is_some() {
         if let Some(obj) = out.as_object_mut() { obj.remove("_rewrite"); }
@@ -173,8 +175,6 @@ pub async fn act_in(hub: &Arc<Hub>, root: Option<PathBuf>, a: &Value) -> Result<
             out["drc"]["written"] = json!(true); out["drc"]["via"] = how["via"].clone(); out["drc"]["current"] = json!(true);
         }
     }
-    // the board checks hold the board's stackup against the fab's
-    if let Some(r) = again { let h = hub.clone(); tokio::spawn(async move { crate::files::kicad::checkrun::board_checks_again(&h, &r).await }); }
     Ok(out)
 }
 

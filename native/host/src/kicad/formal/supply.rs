@@ -7,7 +7,7 @@
 //!
 //! What it leaves out: the ground's own drop, contact and solder resistance, and how heat spreads: a track's rise is IPC-2221's for a
 //! long track alone, so a short narrow piece runs cooler than said. Zones: `sheet.rs`.
-use super::extract::{self, span_rect, span_via, Onto, Pcb};
+use super::extract::{self, span_rect, span_via, Clock, Onto, Pcb};
 use super::geom::{dist2, Pt, Rect};
 use super::interval::isqrt;
 use super::pcb::Fill;
@@ -23,6 +23,8 @@ pub const RHO: f64 = 1.72e-5 * (1.0 + 0.00393 * 25.0);
 /// Grid squares for one net's zones, and the finest square (mm).
 const CELLS: f64 = 80_000.0;
 const FINEST: f64 = 0.1;
+/// The most squares the boxes round a net's zones may hold: a zone can be far smaller than its box, and each square takes memory.
+const MOST: f64 = 4_000_000.0;
 
 fn f(v: Z) -> f64 { v as f64 / 1e6 }
 /// IPC-2221: the current (A) that warms a track of this section (mm²) by `rise` °C; inside a board, half of it.
@@ -48,7 +50,8 @@ type Touch = (usize, Pt, Rect, f64);
 impl<'a> Copper<'a> {
     fn node(&mut self) -> usize { self.up.push(self.up.len()); self.up.len() - 1 }
     pub fn root(&self, mut x: usize) -> usize { while self.up[x] != x { x = self.up[x] } x }
-    fn join(&mut self, a: usize, b: usize) { let (a, b) = (self.root(a), self.root(b)); if a != b { self.up[a.max(b)] = a.min(b) } }
+    fn find(&mut self, mut x: usize) -> usize { while self.up[x] != x { self.up[x] = self.up[self.up[x]]; x = self.up[x] } x }
+    fn join(&mut self, a: usize, b: usize) { let (a, b) = (self.find(a), self.find(b)); if a != b { self.up[a.max(b)] = a.min(b) } }
 
     pub fn new(b: &'a Pcb, net: usize, left: Left) -> Copper<'a> { Copper::with(b, net, CELLS, left) }
     /// `new` with about this many squares for the net's zones.
@@ -87,6 +90,7 @@ impl<'a> Copper<'a> {
         let mut points: Vec<((usize, Pt), usize)> = point.into_iter().collect();
         points.sort();
         for ((l, p), n) in &points {
+            if b.clock.spent() { return c }
             for pd in &pads { if pd.l0 <= *l && *l <= pd.l1 && pd.r.has(*p) { c.join(*n, c.pads[&pd.id]) } }
             for ((_, v), ns) in vias.iter().zip(&barrel) { if v.l0 <= *l && *l <= v.l1 && dist2(v.c, *p) <= (v.dia / 2) * (v.dia / 2) { c.join(*n, ns[l - v.l0]) } }
         }
@@ -96,6 +100,7 @@ impl<'a> Copper<'a> {
         let fills: Vec<&Fill> = bd.fills.iter().filter(|x| x.net == net && x.poly.len() > 2).collect();
         let mut doors: Vec<(usize, usize, Pt, f64)> = vec![]; // (zone, node, where, half the track's width)
         for i in &tracks {
+            if b.clock.spent() { return c }
             let t = &b.raw_tracks[*i];
             let whole = f(isqrt(dist2(t.a, t.b)).unwrap_or(0));
             if whole <= 0.0 { continue }
@@ -139,8 +144,10 @@ impl<'a> Copper<'a> {
         }
         // zones: one square size for the net, from their area
         let area: f64 = fills.iter().map(|x| (super::pcb::area2(&x.poly).abs() as f64) / 2e12).sum();
-        c.cell = (area / cells).sqrt().max(FINEST);
+        let boxes: f64 = fills.iter().map(|x| { let (r, c) = (x.poly.iter().map(|p| f(p.x)), x.poly.iter().map(|p| f(p.y))); (r.clone().fold(f64::MIN, f64::max) - r.fold(f64::MAX, f64::min)) * (c.clone().fold(f64::MIN, f64::max) - c.fold(f64::MAX, f64::min)) }).sum();
+        c.cell = (area / cells).sqrt().max(FINEST).max((boxes / MOST).sqrt());
         for (k, x) in fills.iter().enumerate() {
+            if b.clock.spent() { return c }
             // what may touch it: (node, where, the square or pad that is one with it, the radius of the disc current spreads from alike)
             let mut touch: Vec<Touch> = vec![];
             let square = |p: Pt, r: Z| Rect::new(p.x - r, p.y - r, p.x + r, p.y + r);
@@ -229,7 +236,7 @@ impl<'a> Copper<'a> {
             best
         };
         for (k, v) in groups.iter().enumerate() {
-            if k == main { continue }
+            if k == main || self.b.clock.spent() { continue }
             let gap = v.iter().step_by(v.len() / 200 + 1).filter_map(|s| near(x0 + ((s % nx) as f64 + 0.5) * h, y0 + ((s / nx) as f64 + 0.5) * h, &|q| group[q] == main).map(|(d, q)| (d, *s, q))).min_by(|a, b| a.0.total_cmp(&b.0));
             if let Some((d, s, q)) = gap { self.parts.push((cell[s], cell[q], g / d.max(1.0), What::Plane)) }
         }
@@ -270,7 +277,7 @@ impl<'a> Copper<'a> {
         for (p, amps) in draws { let x = root[*self.pads.get(p)?]; if !seen[x] { return None } if id[x] != OUT { rhs[id[x]] += amps } }
         let inside: Vec<Vec<(usize, f64)>> = order.iter().map(|x| next[*x].iter().filter(|e| id[e.0] != OUT).map(|e| (id[e.0], e.1)).collect()).collect();
         let to_feed: Vec<f64> = order.iter().map(|x| next[*x].iter().filter(|e| id[e.0] == OUT).map(|e| e.1).sum()).collect();
-        let v = settle(&inside, &to_feed, &rhs)?;
+        let v = settle(&inside, &to_feed, &rhs, &self.b.clock)?;
         let volts = |x: usize| { let x = root[x]; if id[x] == OUT { 0.0 } else { v[id[x]] } };
         let (mut hot, mut share) = (vec![], [0.0; 3]);
         for (a, b, g, what) in &self.parts {
@@ -293,7 +300,7 @@ impl<'a> Copper<'a> {
 }
 /// What each node comes to when `made` flows into it, `next` joins it to others and `off` to a place held at nothing: a net's voltages,
 /// a sheet's warmth. By conjugate gradients, a symmetric Gauss-Seidel sweep the preconditioner. None: the numbers did not settle.
-pub fn settle(next: &[Vec<(usize, f64)>], off: &[f64], made: &[f64]) -> Option<Vec<f64>> {
+pub fn settle(next: &[Vec<(usize, f64)>], off: &[f64], made: &[f64], clock: &Clock) -> Option<Vec<f64>> {
     let m = next.len();
     let diag: Vec<f64> = next.iter().zip(off).map(|(n, o)| n.iter().map(|e| e.1).sum::<f64>() + o).collect();
     let (mut at, mut col, mut val) = (vec![0usize], vec![], vec![]);
@@ -308,6 +315,7 @@ pub fn settle(next: &[Vec<(usize, f64)>], off: &[f64], made: &[f64]) -> Option<V
     if stop == 0.0 { return Some(v) }
     sweep(&r, &mut z); let mut p = z.clone(); let mut rz = dot(&r, &z);
     for _ in 0..6000 {
+        if clock.spent() { return None }
         for i in 0..m { let mut s = diag[i] * p[i]; for k in at[i]..at[i + 1] { s -= val[k] * p[col[k]] } q[i] = s }
         let a = rz / dot(&p, &q);
         if !a.is_finite() { return None }

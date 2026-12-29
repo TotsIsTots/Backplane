@@ -22,14 +22,26 @@ pub fn nm(s: &str) -> Option<Z> {
     let (neg, s) = match s.strip_prefix('-') { Some(r) => (true, r), None => (false, s.strip_prefix('+').unwrap_or(s)) };
     let (i, f) = s.split_once('.').unwrap_or((s, ""));
     if i.is_empty() && f.is_empty() || !i.bytes().all(|b| b.is_ascii_digit()) || !f.bytes().all(|b| b.is_ascii_digit()) { return None }
+    // (a number no board has is as large as one may be, not an overflow)
+    let i = i.trim_start_matches('0');
+    if i.len() > 15 { return Some(if neg { -HUGE } else { HUGE }) }
     let mut v: Z = if i.is_empty() { 0 } else { i.parse().ok()? };
     v *= 1_000_000;
     let mut scale = 100_000;
     for d in f.bytes().take(6) { v += (d - b'0') as Z * scale; scale /= 10 }
     Some(if neg { -v } else { v })
 }
-fn nmf(x: &Sx, i: usize) -> Z { nm(x.arg(i)).unwrap_or(0) }
+const HUGE: Z = 1_000_000_000_000_000_000_000;
+/// How far from the page's corner a board file's places may be, nm: 1.8 m. `cross` is no more than the area of the square all lies in, and
+/// its square must fit a `Z`. KiCad itself keeps to 2.1 m.
+pub const FAR: Z = 1_800_000_000;
+fn near(v: Z) -> Z { v.clamp(-FAR, FAR) }
+fn nmf(x: &Sx, i: usize) -> Z { near(nm(x.arg(i)).unwrap_or(0)) }
+/// A size: none is less than nothing, nor larger than a metre.
+fn size(x: &Sx, i: usize) -> Z { nmf(x, i).clamp(0, 1_000_000_000) }
 fn xy(x: &Sx) -> Pt { pt(nmf(x, 0), nmf(x, 1)) }
+/// A rectangle's corners, in the range.
+fn boxed(x0: Z, y0: Z, x1: Z, y1: Z) -> Rect { Rect::new(near(x0), near(y0), near(x1), near(y1)) }
 /// Millimetres as text, for messages.
 pub fn mm(v: Z) -> String { let s = if v < 0 { "-" } else { "" }; let a = v.abs(); format!("{}{}.{:03}", s, a / 1_000_000, a % 1_000_000 / 1000) }
 
@@ -69,25 +81,50 @@ pub struct Pcb {
     pub mask: [(f64, f64); 2],
     /// the board file has a stackup with every copper layer
     pub stacked: bool,
-    /// zones of a net that hold no filled copper in the file
-    pub unfilled: usize,
+    /// zones of a net that hold no filled copper in the file: "GND on In1.Cu"
+    pub unfilled: Vec<String>,
+    /// places farther out than `FAR`, read as if they were there
+    pub odd: usize,
+    /// how long may be worked on this board
+    pub clock: Clock,
+    /// `nets` the other way round
+    ids: HashMap<String, usize>,
     /// what a track, via, pad or fill id points at, for messages: (kind, text)
     pub what: HashMap<(usize, usize), String>,
 }
 
+/// How long the checks of a board may take, and whether they are to end. Whoever loops over a board's copper looks at `spent` and
+/// leaves early; what was found by then is of part of the board, so `derive` throws that check's findings away and says so.
+#[derive(Clone, Debug, Default)]
+pub struct Clock { until: Option<std::time::Instant>, over: std::sync::Arc<std::sync::atomic::AtomicBool> }
+impl Clock {
+    pub fn of(time: std::time::Duration) -> Clock { Clock { until: std::time::Instant::now().checked_add(time), ..Default::default() } }
+    pub fn end(&self) { self.over.store(true, std::sync::atomic::Ordering::Relaxed) }
+    pub fn spent(&self) -> bool {
+        if self.over.load(std::sync::atomic::Ordering::Relaxed) { return true }
+        let past = self.until.is_some_and(|t| std::time::Instant::now() >= t);
+        if past { self.end() }
+        past
+    }
+}
+
 impl Pcb {
     pub fn layer(&self, name: &str) -> Option<usize> { self.layers.iter().position(|l| l == name) }
-    pub fn net(&self, name: &str) -> Option<usize> { self.nets.iter().position(|l| l == name) }
+    pub fn net(&self, name: &str) -> Option<usize> { self.ids.get(name).copied() }
     pub fn pad(&self, name: &str) -> Option<&PadRef> { self.pads.iter().find(|p| p.name == name) }
     fn net_id(&mut self, name: &str) -> usize {
         if let Some(i) = self.net(name) { return i }
         self.nets.push(name.to_string());
+        self.ids.insert(name.to_string(), self.nets.len() - 1);
         self.nets.len() - 1
     }
 }
 
 /// The net an item names: KiCad 10 writes `(net "NAME")`, earlier formats `(net N "NAME")` or `(net N)` with a table up top.
-fn net_name(x: &Sx, table: &HashMap<String, String>) -> String {
+fn net_name(x: &Sx, table: &HashMap<String, String>) -> String { clean(&listed(x, table)) }
+/// A name goes into messages for people and agents: it stays on its line.
+fn clean(s: &str) -> String { s.replace(|c: char| c.is_control(), " ") }
+fn listed(x: &Sx, table: &HashMap<String, String>) -> String {
     let n = x.get("net");
     if !n.arg(1).is_empty() { return n.arg(1).to_string() }
     let a = n.arg(0);
@@ -110,7 +147,7 @@ impl Place {
             0 => (p.x, p.y), 90 => (p.y, -p.x), 180 => (-p.x, -p.y), 270 => (-p.y, p.x),
             _ => { let (s, c) = self.rad.sin_cos(); let (fx, fy) = (p.x as f64, p.y as f64); ((fx * c + fy * s).round() as Z, (fy * c - fx * s).round() as Z) }
         };
-        pt(self.at.x + x, self.at.y + y)
+        pt(near(self.at.x + x), near(self.at.y + y))
     }
 }
 
@@ -131,7 +168,7 @@ fn gcd(a: Z, b: Z) -> Z { if b == 0 { a } else { gcd(b, a % b) } }
 /// Read a .kicad_pcb. `None` when the file is not a finished board.
 pub fn pcb(bytes: &[u8]) -> Option<Pcb> {
     let forms = sexpr::forms(bytes)?;
-    let mut b = Pcb { nets: vec![String::new()], thickness: 1_600_000, ..Default::default() };
+    let mut b = Pcb { nets: vec![String::new()], ids: HashMap::from([(String::new(), 0)]), thickness: 1_600_000, ..Default::default() };
     let mut table: HashMap<String, String> = HashMap::new();
     let mut edge_lines: Vec<(Pt, Pt)> = vec![];
     let mut stackup: Vec<Ply> = vec![];
@@ -139,7 +176,7 @@ pub fn pcb(bytes: &[u8]) -> Option<Pcb> {
     for f in &forms {
         let x = sexpr::parse(f);
         match x.name() {
-            "general" => if let Some(t) = nm(x.attr("thickness")) { b.thickness = t },
+            "general" => if nm(x.attr("thickness")).is_some_and(|t| t > 0) { b.thickness = size(x.get("thickness"), 0) },
             "layers" => {
                 // (0 "F.Cu" signal) ...: the copper layers, front first, back last, inner layers by their number in between
                 let mut cu: Vec<(i64, String)> = x.args().iter().filter(|l| l.arg(0).ends_with(".Cu")).map(|l| {
@@ -153,13 +190,13 @@ pub fn pcb(bytes: &[u8]) -> Option<Pcb> {
             // the plies, top to bottom, each with its thickness (a dielectric may be of several sheets)
             "setup" => stackup = x.get("stackup").all("layer").map(|l| {
                 let ers: Vec<f64> = l.all("epsilon_r").filter_map(|e| e.arg(0).parse().ok()).filter(|e: &f64| (1.0..=100.0).contains(e)).collect();
-                Ply { name: l.arg(0).to_string(), sheets: l.all("thickness").enumerate().map(|(i, t)| (nmf(t, 0), ers.get(i).or(ers.last()).copied())).collect() }
+                Ply { name: l.arg(0).to_string(), sheets: l.all("thickness").enumerate().map(|(i, t)| (size(t, 0), ers.get(i).or(ers.last()).copied())).collect() }
             }).collect(),
             "net" => { table.insert(x.arg(0).to_string(), x.arg(1).to_string()); }
             "segment" | "arc" => {
                 let net = b.net_id(&net_name(&x, &table));
                 let Some(layer) = b.layer(x.attr("layer")) else { continue };
-                let w = nmf(x.get("width"), 0);
+                let w = size(x.get("width"), 0);
                 // an arc track is read as its two chords (start-mid, mid-end)
                 let ps: Vec<Pt> = if x.name() == "arc" { vec![xy(x.get("start")), xy(x.get("mid")), xy(x.get("end"))] } else { vec![xy(x.get("start")), xy(x.get("end"))] };
                 for s in ps.windows(2) {
@@ -176,22 +213,24 @@ pub fn pcb(bytes: &[u8]) -> Option<Pcb> {
                 let (Some(l0), Some(l1)) = (ls.iter().min(), ls.iter().max()) else { continue };
                 let c = xy(x.get("at"));
                 b.what.insert((1, vid), format!("via [{}] at ({}, {})", b.nets[net], mm(c.x), mm(c.y)));
-                b.model.board.vias.push(Via { id: vid, net, c, dia: nmf(x.get("size"), 0), l0: *l0, l1: *l1 });
-                b.drills.push(nmf(x.get("drill"), 0));
+                b.model.board.vias.push(Via { id: vid, net, c, dia: size(x.get("size"), 0), l0: *l0, l1: *l1 });
+                b.drills.push(size(x.get("drill"), 0));
                 vid += 1;
             }
             "zone" => {
                 let net = b.net_id(&net_name(&x, &table));
-                if net != 0 && x.all("filled_polygon").next().is_none() { b.unfilled += 1 }
+                // (before KiCad 6 a zone is on one layer, and its fills do not say it again)
+                let on: Vec<&str> = if x.attr("layer").is_empty() { x.get("layers").args().iter().map(|l| l.text()).collect() } else { vec![x.attr("layer")] };
+                if net != 0 && x.all("filled_polygon").next().is_none() && on.iter().any(|l| l.ends_with(".Cu")) { b.unfilled.push(format!("{} on {}", b.nets[net], on.join(", "))) }
                 for fp in x.all("filled_polygon") {
-                    let Some(layer) = b.layer(fp.attr("layer")) else { continue };
+                    let Some(layer) = b.layer(if fp.attr("layer").is_empty() { x.attr("layer") } else { fp.attr("layer") }) else { continue };
                     let poly: Vec<Pt> = fp.get("pts").all("xy").map(xy).collect();
                     b.what.insert((3, fid), format!("zone fill [{}] on {}", b.nets[net], b.layers[layer]));
                     b.model.board.fills.push(Fill { id: fid, net, layer, poly });
                     fid += 1;
                 }
             }
-            "footprint" => footprint(&mut b, &x, &table),
+            "footprint" | "module" => footprint(&mut b, &x, &table),
             "gr_rect" if x.attr("layer") == "Edge.Cuts" => { let (s, e) = (xy(x.get("start")), xy(x.get("end"))); b.edge_rects.push(Rect::new(s.x.min(e.x), s.y.min(e.y), s.x.max(e.x), s.y.max(e.y))) }
             "gr_line" if x.attr("layer") == "Edge.Cuts" => edge_lines.push((xy(x.get("start")), xy(x.get("end")))),
             _ => {}
@@ -200,13 +239,17 @@ pub fn pcb(bytes: &[u8]) -> Option<Pcb> {
     }
     b.edge_rects.extend(rects_of_lines(&edge_lines));
     if b.layers.is_empty() { return None }
+    let out = |p: &Pt| p.x.abs() >= FAR || p.y.abs() >= FAR;
+    let bd = &b.model.board;
+    b.odd = b.raw_tracks.iter().filter(|t| out(&t.a) || out(&t.b)).count() + bd.vias.iter().filter(|v| out(&v.c)).count() + b.pads.iter().filter(|p| out(&p.centre)).count()
+        + bd.fills.iter().filter(|f| f.poly.iter().any(out)).count() + b.edges.iter().filter(|e| out(&e.0) || out(&e.1)).count();
     let n = b.layers.len();
     b.copper = vec![OUNCE; n];
     b.depth = (0..n).map(|i| b.thickness * i as Z / (n as Z - 1).max(1)).collect();
     let mut z = 0;
     let plies: Vec<(usize, Z, Z)> = stackup.iter().filter_map(|p| { let t = p.sheets.iter().map(|s| s.0).sum::<Z>(); z += t; b.layer(&p.name).map(|l| (l, t, z)) }).collect();
     // (a stackup that does not have every copper layer is of another board)
-    b.stacked = plies.len() == n;
+    b.stacked = plies.len() == n && (0..n).all(|l| plies.iter().any(|p| p.0 == l));
     if b.stacked { for (l, t, z) in plies { if t > 0 { b.copper[l] = t } b.depth[l] = z } }
     b.er = vec![LAMINATE; n - 1];
     b.mask = [MASK; 2];
@@ -250,6 +293,8 @@ fn outline(g: &Sx) -> Vec<(Pt, Pt)> {
             let [a, b, d, e] = c[..] else { return vec![] };
             (0..=32).map(|k| { let t = k as f64 / 32.0; let u = 1.0 - t; let of = |a: Z, b: Z, d: Z, e: Z| (u * u * u * a as f64 + 3.0 * u * u * t * b as f64 + 3.0 * u * t * t * d as f64 + t * t * t * e as f64).round() as Z; pt(of(a.x, b.x, d.x, e.x), of(a.y, b.y, d.y, e.y)) }).collect()
         }
+        // (before KiCad 6: the centre, where it starts and how far it goes round)
+        Some("arc") if g.get("mid").name().is_empty() => { let c = at("start"); round((c.x as f64, c.y as f64), at("end"), g.attr("angle").parse::<f64>().ok().filter(|a| a.abs() <= 360.0).unwrap_or(0.0).to_radians()) }
         Some("arc") => {
             let (s, m, e) = (at("start"), at("mid"), at("end"));
             // the circle through the three; three in a line are a line
@@ -286,7 +331,7 @@ fn rects_of_lines(ls: &[(Pt, Pt)]) -> Vec<Rect> {
 fn footprint(b: &mut Pcb, x: &Sx, table: &HashMap<String, String>) {
     let pl = Place::of(x);
     let refd = x.args().iter().find(|c| c.name() == "property" && c.arg(0) == "Reference").map(|c| c.arg(1).to_string())
-        .or_else(|| x.args().iter().find(|c| c.name() == "fp_text" && c.arg(0) == "reference").map(|c| c.arg(1).to_string())).unwrap_or_default();
+        .or_else(|| x.args().iter().find(|c| c.name() == "fp_text" && c.arg(0) == "reference").map(|c| c.arg(1).to_string())).map(|r| clean(&r)).unwrap_or_default();
     let fp_index = b.refs.len();
     b.refs.push(refd.clone());
     b.libs.push(x.arg(0).to_string());
@@ -295,23 +340,31 @@ fn footprint(b: &mut Pcb, x: &Sx, table: &HashMap<String, String>) {
     let last = b.layers.len() - 1;
     for p in x.all("pad") {
         let ls: Vec<&str> = p.get("layers").args().iter().map(|l| l.text()).collect();
-        let span = if ls.iter().any(|l| *l == "*.Cu") { Some((0, last)) } else {
+        let span = if ls.iter().any(|l| matches!(*l, "*.Cu" | "F&B.Cu")) { Some((0, last)) } else {
             let v: Vec<usize> = ls.iter().filter_map(|l| b.layer(l)).collect();
             v.iter().min().map(|lo| (*lo, *v.iter().max().unwrap()))
         };
         let Some((l0, l1)) = span else { continue }; // no copper: a mounting hole, a paste-only aperture
         let net = b.net_id(&net_name(p, table));
         let c = pl.put(xy(p.get("at")));
-        let (w, h) = (nmf(p.get("size"), 0), nmf(p.get("size"), 1));
+        let (w, h) = (size(p.get("size"), 0), size(p.get("size"), 1));
         // the pad's own angle is written absolute; its box is exact at right angles, the circumscribed square otherwise
         let pd: f64 = p.get("at").arg(2).parse().unwrap_or(0.0);
         let (hx, hy) = if pd.fract() == 0.0 && (pd as i64).rem_euclid(180) == 0 { ((w + 1) / 2, (h + 1) / 2) }
             else if pd.fract() == 0.0 && (pd as i64).rem_euclid(180) == 90 { ((h + 1) / 2, (w + 1) / 2) }
             else { let d = isqrt(w * w + h * h).unwrap_or(0) / 2 + 1; (d, d) };
+        // the copper lies beside its hole when the pad says so, and one of its own shape goes as far as its pieces
+        let at = Place { at: c, deg: if pd.fract() == 0.0 { (pd as i64).rem_euclid(360) } else { -1 }, rad: pd.to_radians() };
+        let m = if p.get("drill").get("offset").name().is_empty() { c } else { at.put(xy(p.get("drill").get("offset"))) };
+        let mut r = boxed(m.x - hx, m.y - hy, m.x + hx, m.y + hy);
+        for g in p.get("primitives").args() {
+            let half = size(g.get("width"), 0).max(size(g.get("stroke").get("width"), 0)) / 2;
+            for q in outline(g).into_iter().flat_map(|e| [at.put(e.0), at.put(e.1)]) { r = boxed(r.x0.min(q.x - half), r.y0.min(q.y - half), r.x1.max(q.x + half), r.y1.max(q.y + half)) }
+        }
         let id = b.model.board.pads.len();
-        let name = format!("{}.{}", refd, p.arg(0));
+        let name = format!("{}.{}", refd, clean(p.arg(0)));
         b.what.insert((2, id), format!("pad {} [{}]", name, b.nets[net]));
-        b.model.board.pads.push(Pad { id, net, l0, l1, r: Rect::new(c.x - hx, c.y - hy, c.x + hx, c.y + hy) });
+        b.model.board.pads.push(Pad { id, net, l0, l1, r });
         b.pads.push(PadRef { name, pad: id, centre: c, part: fp_index, kind: p.attr("pintype").to_string(), what: p.attr("pinfunction").to_string() });
     }
     // the courtyard's bounding box, as a component envelope of the default height (a rule `height REF MM` sets it)
@@ -401,13 +454,18 @@ pub fn overlaps(b: &Pcb, net: usize) -> Vec<Overlap> {
     // (the way, track, where, onto what: a track by its place in `ids`)
     let mut found: Vec<(f64, usize, Pt, Onto)> = vec![];
     for i in 0..ids.len() {
+        // (more contacts than any board has would not fit in memory)
+        if found.len() > 3_000_000 { b.clock.end() }
+        if b.clock.spent() { return vec![] }
         let x = t(i);
         for j in i + 1..ids.len() {
             let y = t(j);
             let r = (x.w + y.w) / 2;
             if x.layer != y.layer || x.a.x.min(x.b.x) - r > y.a.x.max(y.b.x) || y.a.x.min(y.b.x) - r > x.a.x.max(x.b.x) || x.a.y.min(x.b.y) - r > y.a.y.max(y.b.y) || y.a.y.min(y.b.y) - r > x.a.y.max(x.b.y) { continue }
-            if let Some(p) = cross(x, y) { found.push((0.0, i, p, Onto::Track(j, p))) }
-            for (k, p, m, o) in [(i, x.a, j, y), (i, x.b, j, y), (j, y.a, i, x), (j, y.b, i, x)] { let (q, d) = foot(o, p); if d < r as f64 { found.push((d, k, p, Onto::Track(m, q))) } }
+            // (an end that lies on the other track joins the two already)
+            let ends = |p: Pt| ([x.a, x.b].contains(&p) && on_seg(p, y.a, y.b)) || ([y.a, y.b].contains(&p) && on_seg(p, x.a, x.b));
+            if let Some(p) = cross(x, y).filter(|p| !ends(*p)) { found.push((0.0, i, p, Onto::Track(j, p))) }
+            for (k, p, m, o) in [(i, x.a, j, y), (i, x.b, j, y), (j, y.a, i, x), (j, y.b, i, x)] { let (q, d) = foot(o, p); if d < r as f64 && !(p == q && ends(p)) { found.push((d, k, p, Onto::Track(m, q))) } }
         }
         for p in [x.a, x.b] {
             for (k, (_, v)) in vias.iter().enumerate() { let d = len(p, v.c) - v.dia as f64 / 2.0; if v.l0 <= x.layer && x.layer <= v.l1 && d > 0.0 && d < x.w as f64 / 2.0 { found.push((d, i, p, Onto::Via(k))) } }
@@ -423,6 +481,7 @@ pub fn overlaps(b: &Pcb, net: usize) -> Vec<Overlap> {
     let mut end: HashMap<(usize, Pt), usize> = HashMap::new();
     for i in 0..ids.len() { for p in [t(i).a, t(i).b] { end.entry((t(i).layer, p)).or_insert_with(|| { of.push(vec![]); of.len() - 1 }); } }
     for i in 0..ids.len() {
+        if b.clock.spent() { return vec![] }
         let x = t(i);
         for (k, (_, v)) in vias.iter().enumerate() { if v.l0 <= x.layer && x.layer <= v.l1 { if let Some((p, q)) = span_via(x, v) { on[i].push((p, q, k)) } } }
         for (k, pd) in pads.iter().enumerate() { if pd.l0 <= x.layer && x.layer <= pd.l1 { if let Some((p, q)) = span_rect(x, &pd.r) { on[i].push((p, q, vias.len() + k)) } } }
@@ -439,6 +498,7 @@ pub fn overlaps(b: &Pcb, net: usize) -> Vec<Overlap> {
         let (mut open, mut done): (Vec<(f64, usize)>, Vec<usize>) = (on[i].iter().map(|x| (gap(s, x), x.2)).filter(|x| x.0 <= most).collect(), vec![]);
         let mut joined = false;
         while let Some(k) = (0..open.len()).min_by(|a, b| open[*a].0.total_cmp(&open[*b].0)) {
+            if b.clock.spent() { return vec![] }
             let (way, n) = open.swap_remove(k);
             if done.contains(&n) { continue }
             done.push(n);
@@ -457,6 +517,8 @@ pub fn overlaps(b: &Pcb, net: usize) -> Vec<Overlap> {
     out
 }
 
+/// The most edges a graph is given: beyond it the rest are left out, and whoever asked has to look.
+pub const MOST_EDGES: usize = 5_000_000;
 /// A net's copper as a graph: nodes are pads, vias, zone fills and track ends; an edge is `(u, v, ampacity mA, length nm)`.
 ///  - a track is cut at every track end and via of the net lying on its centre line, each piece an edge of the track's ampacity
 ///    (`trace_ampacity`) and floor length;
@@ -516,7 +578,7 @@ pub fn net_graph(b: &Pcb, net: usize) -> NetGraph {
         // a pad in a zone: the fill runs over it, or stops short and reaches in with thermal spokes (fill corners inside the pad)
         for pd in &pads { let c = pt((pd.r.x0 + pd.r.x1) / 2, (pd.r.y0 + pd.r.y1) / 2); if pd.l0 <= f.layer && f.layer <= pd.l1 && (inside_eo(&f.poly, c) || f.poly.iter().any(|v| pd.r.has(*v))) { inside.push((pad_node[&pd.id], c)) } }
         inside.sort();
-        for i in 0..inside.len() { for j in i + 1..inside.len() { edges.push((inside[i].0, inside[j].0, PLANE_MA, len(inside[i].1, inside[j].1))) } }
+        for i in 0..inside.len() { if edges.len() > MOST_EDGES { break } for j in i + 1..inside.len() { edges.push((inside[i].0, inside[j].0, PLANE_MA, len(inside[i].1, inside[j].1))) } }
     }
     edges.sort();
     NetGraph { n, edges, pad_node }
@@ -554,13 +616,15 @@ pub fn rules(b: &mut Pcb, text: &str) -> Vec<String> {
 
 fn rule(b: &mut Pcb, t: &[&str]) -> Result<Option<Spec>, String> {
     let id = |i: usize| t.get(i).and_then(|s| s.parse::<usize>().ok()).ok_or(format!("{}: field {} is not a number", t[0], i));
-    let d = |i: usize| t.get(i).and_then(|s| nm(s)).ok_or(format!("{}: field {} is not a length", t[0], i));
-    let int = |i: usize| t.get(i).and_then(|s| s.parse::<Z>().ok()).ok_or(format!("{}: field {} is not an integer", t[0], i));
+    let d = |i: usize| t.get(i).and_then(|s| nm(s)).filter(|v| v.abs() <= FAR).ok_or(format!("{}: field {} is not a length", t[0], i));
+    // (a product of three still fits)
+    let int = |i: usize| t.get(i).and_then(|s| s.parse::<Z>().ok()).filter(|v| v.abs() <= 1_000_000_000_000).ok_or(format!("{}: field {} is not an integer", t[0], i));
     let net = |i: usize| t.get(i).and_then(|s| b.net(s)).ok_or(format!("{}: no net {}", t[0], t.get(i).unwrap_or(&"")));
     let layer = |i: usize| t.get(i).and_then(|s| b.layer(s)).ok_or(format!("{}: no copper layer {}", t[0], t.get(i).unwrap_or(&"")));
     let pad = |i: usize| t.get(i).and_then(|s| b.pad(s)).cloned().ok_or(format!("{}: no pad {}", t[0], t.get(i).unwrap_or(&"")));
     let rect = |i: usize| -> Result<Rect, String> { let (x0, y0, x1, y1) = (d(i)?, d(i + 1)?, d(i + 2)?, d(i + 3)?); Ok(Rect::new(x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1))) };
     let iv = |i: usize| -> Result<I, String> { Ok(I::new(int(i)?, int(i + 1)?)) };
+    let graph = |i: usize| -> Result<NetGraph, String> { let g = net_graph(b, net(i)?); if g.edges.len() > MOST_EDGES { Err(format!("{}: too much copper on {} to walk", t[0], t[i])) } else { Ok(g) } };
     Ok(Some(match t[0] {
         "moat" => { let (l0, l1) = if t.len() >= 8 { (layer(6)?, layer(7)?) } else { (0, b.layers.len() - 1) }; Spec::Moat(Moat { id: id(1)?, r: rect(2)?, l0, l1 }) }
         "return" => Spec::Ret(ReturnSpec { id: id(1)?, net: net(2)?, layer: layer(3)?, ref_net: net(4)?, ref_layer: layer(5)? }),
@@ -568,7 +632,7 @@ fn rule(b: &mut Pcb, t: &[&str]) -> Result<Option<Spec>, String> {
         "loop" => {
             let poly = (11..t.len()).map(|i| pad(i).map(|p| p.centre)).collect::<Result<Vec<Pt>, String>>()?;
             // mm² to twice nm²
-            Spec::Loop(LoopSpec { id: id(1)?, amax2: d(2)? * 2_000_000, net: net(3)?, l0: layer(4)?, l1: layer(5)?, sens: net(6)?, keep: rect(7)?, poly })
+            Spec::Loop(LoopSpec { id: id(1)?, amax2: t.get(2).and_then(|s| nm(s)).filter(|v| (0..=10_000_000_000_000).contains(v)).ok_or("loop: field 2 is not an area")? * 2_000_000, net: net(3)?, l0: layer(4)?, l1: layer(5)?, sens: net(6)?, keep: rect(7)?, poly })
         }
         "keepout3d" => Spec::Keepout3d(id(1)?),
         k if super::derive::WORDS.contains(&k) => return Ok(None),
@@ -595,13 +659,13 @@ fn rule(b: &mut Pcb, t: &[&str]) -> Result<Option<Spec>, String> {
             }
         }
         "pdn" => {
-            let g = net_graph(b, net(2)?);
+            let g = graph(2)?;
             let (s, e) = (pad(3)?, pad(4)?);
             let node = |p: &PadRef| g.pad_node.get(&p.pad).copied().ok_or(format!("pdn: pad {} is not on net {}", p.name, t[2]));
             Spec::Pdn(PdnSpec { id: id(1)?, n: g.n, src: node(&s)?, dst: node(&e)?, req: int(5)?, edges: g.edges.iter().map(|e| (e.0, e.1, e.2)).collect() })
         }
         "decap" => {
-            let g = net_graph(b, net(2)?);
+            let g = graph(2)?;
             let node = |i: usize| -> Result<usize, String> { let p = pad(i)?; g.pad_node.get(&p.pad).copied().ok_or(format!("decap: pad {} is not on net {}", p.name, t[2])) };
             Spec::Decap(DecapSpec { id: id(1)?, n: g.n, src: node(3)?, cap: node(4)?, pin: node(5)?, max_dist: d(6)?, slack: d(7)?, edges: g.edges.iter().map(|e| (e.0, e.1, e.3)).collect() })
         }
@@ -628,7 +692,7 @@ fn rule(b: &mut Pcb, t: &[&str]) -> Result<Option<Spec>, String> {
 pub fn sheet(path: &str, bytes: &[u8], names: &mut Vec<String>) -> Sheet {
     use super::super::sch_audit;
     let m = sch_audit::sheet(path, bytes);
-    let q = |v: f64| (v * 1e6).round() as Z;
+    let q = |v: f64| near((v * 1e6).round() as Z);
     let p2 = |p: (f64, f64)| pt(q(p.0), q(p.1));
     let mut name = |s: &str| -> usize { match names.iter().position(|n| n == s) { Some(i) => i, None => { names.push(s.to_string()); names.len() - 1 } } };
     let mut sh = Sheet { grid: 1_270_000, ..Default::default() };

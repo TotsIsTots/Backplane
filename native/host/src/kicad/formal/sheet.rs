@@ -111,6 +111,7 @@ impl Copper<'_> {
             let (a, b) = (mid(p), mid(q));
             // (as narrow as fabs make copper, it would still be cool)
             if rise(amps, 0.1 * t, inner) < least { continue }
+            if self.b.clock.spent() { return out }
             // (none: no neck here, or the copper goes another way round and what runs here is not known)
             let Some(w) = passage(edge(), a, b, h) else { continue };
             let w = w.min(2.0 * h);
@@ -141,6 +142,7 @@ impl Copper<'_> {
         let mut near: Vec<(f64, usize)> = (0..n).filter(|s| x.cell[*s] != NONE && size(*s) >= 0.02 * top).map(|s| (rise(wide[s].2, (wide[s].0 - 1.5 * h).max(0.5 * h) * t, inner), s)).filter(|x| x.0 >= least).collect();
         near.sort_by(|a, b| b.0.total_cmp(&a.0));
         for (_, s) in near.iter().take(MEASURED) {
+            if self.b.clock.spent() { return out }
             let (m, z) = (mid(*s), size(*s));
             // (a middle that is copper by its row may lie on the outline)
             if let Some((a, b)) = chord(edge(), m, (-flow[*s].1 / z, flow[*s].0 / z)) { wide[*s].1 = (a + b).clamp(0.5 * h, wide[*s].0 + 2.0 * h) }
@@ -168,7 +170,7 @@ impl Copper<'_> {
             let d = rise(amps, w * t, inner).max(1.0);
             off[id[&root[s]]] += (ampacity(w * t, inner, d) / w).powi(2) * RHO / t / d * h * h * full(s);
         }
-        let Some(warm) = settle(&next, &off, &made) else { return out };
+        let Some(warm) = settle(&next, &off, &made, &self.b.clock) else { return out };
         let warm: Vec<f64> = root.iter().map(|r| if *r == NONE { 0.0 } else { warm[id[r]] }).collect();
         // each hill by its top; what is nearly as warm round it belongs to it
         let mut tops: Vec<usize> = (0..n).filter(|s| warm[*s] >= least).collect();

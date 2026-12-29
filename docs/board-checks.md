@@ -1,6 +1,6 @@
 # Board checks
 
-After each DRC of a board the hub checks a few things DRC does not look for, with nothing to set up. They read what to check off the
+After each DRC of a board (also one that could not run) the hub checks a few things DRC does not look for, with nothing to set up. They read what to check off the
 board file itself, at every run, so they follow the board as it is saved. The findings are in the Checks list as "Board checks" (source
 `layout`), on the desktop and the phones, and "Fix with agent" takes them like any other. Code: `native/host/src/kicad/formal/derive.rs`.
 
@@ -10,7 +10,7 @@ board file itself, at every run, so they follow the board as it is saved. The fi
 |---|---|---|
 | `decap` | a part's supply pin with no capacitor to ground near it, along the copper (not in a straight line) | 10 mm |
 | `return` | a differential pair, a clock or a net called `noisy` with no ground or supply plane on the layer next to it, or crossing from one plane to another | 3 mm in all; any split |
-| `stitch` | a via of such a signal that changes ground plane with no ground via or through pad beside it | 3 mm |
+| `stitch` | a via of such a signal that changes ground plane with no ground via or through pad beside it that joins the two planes | 3 mm |
 | `edge` | such a signal, or a converter's switching node, running along the board's edge, nearer to the end of its plane than the plane is deep | 10 mm of it |
 | `loop` | a converter whose switching current runs a long way between its parts, or with no ground on the layer under them | 10 mm in all, pad to pad |
 | `skew` | the two sides of a pair differing in length between the same two parts | 3.8 mm (USB 2.0) |
@@ -32,8 +32,8 @@ part is left with and the warmest copper of each supply, also when all is well.
 `return`, `stitch`, `edge` and `loop` are the parts of a layout that most often fail an emissions test (`formal/emc.rs`). None of them says
 how much a board radiates: that takes its cables, its case and how fast its edges are. They say where it is easily made to radiate less.
 
-- Clocks are nets named CLK, SCK, CLOCK and the like (or, unnamed, on a pin so named); a debugger's clock, PWM and crystals are not among
-  them. `noisy NET` adds a net to these checks, `quiet NET` takes one out.
+- Clocks are nets with CLK, SCK, CLOCK and the like in their name (or, unnamed, on a pin so named); a debugger's clock, what switches a clock on
+  or chooses one (`CLK_EN`), PWM and crystals are not among them. `noisy NET` adds a net to these checks, `quiet NET` takes one out.
 - `edge`: a track nearer to the end of its plane than the plane is deep. Measured on a test board, a track at 0.6 of that depth drove 17.6 dB
   more current into the board as an antenna than one in the middle, at 1.7 of it 13 dB
   ([IEEE EMC 2000](https://cecas.clemson.edu/cvel/pdf/EMCS00-135.pdf)), and the same laboratory advises
@@ -44,6 +44,8 @@ how much a board radiates: that takes its cables, its case and how fast its edge
   ways from pad to pad; the nearest capacitor counts, electrolytic and tantalum ones aside. In
   [Texas Instruments' measurements](https://www.ti.com/lit/an/snva638a/snva638a.pdf) a capacitor 2 mm from the chip gave the switching node a spike of 2.5 V, one 6 mm
   away 6.1 V, and cutting the ground under the loop cost 6 dB. The limit of 10 mm is ours, between its placements. A longer switching node made less than 1 dB there, so nothing is said of that.
+- A via that takes a signal from over ground to over a supply needs a capacitor between the two near it. Whether there is one is not looked at,
+  and the note of what could not be checked says where.
 - A converter is known by its coil and the names of its chip's pins (`SW`, `VIN`, `VOUT`, ...). One whose transistors are parts of
   their own is named among what could not be checked; one whose board file has no pin names (KiCad 5) is not seen.
 
@@ -92,12 +94,22 @@ A picked finding says in full what was found and what to do: under the list on t
 "Fix with agent" sends the same words.
 
 Findings are warnings. The limits are common practice, not the part's datasheet, and the hub takes nets for supplies and pairs by their
-pin types and names. What could not be checked (zones not filled, a net not routed yet) is a note in the list.
+pin types and names. What could not be checked is a note in the list: zones not filled, a net not
+routed yet, pins without types (KiCad 5 did not write them: update the board from its schematic in a newer KiCad), parts that share a
+reference, places farther out than a board can be.
+
+## When they run
+
+They are of the board, its `.kicad_formal`, its fab and what that publishes, and Backplane's own version. When one of these changes they
+run again without a new DRC, and read stale until they have; a board saved while they run leaves them stale as well. A project's checks run one at a time. They have five minutes for
+a board. What is not through by then is not half reported: a warning names the checks that were not finished, and `auto off` can leave some
+out. A board file they cannot work through gives a warning, too, never an empty list.
 
 ## Settings
 
 Lines in `<board>.kicad_formal`, a text file beside `<board>.kicad_pcb`. The file is optional. Lengths are in millimetres, `#` starts a
-comment, and nets may be named without their sheet (`+3V3` for `/Power/+3V3`) when only one is called so.
+comment, and nets may be named without their sheet (`+3V3` for `/Power/+3V3`) when only one is called so. A line that names no part or net
+of the board, or could mean several, is not used, and a warning says which.
 
 ```text
 load U3 +3V3 250          # U3 draws up to 250 mA from +3V3
@@ -163,7 +175,8 @@ The same file holds the hand-written rules of the proved checks (`moat`, `creep`
 - A neck thinner than a square is measured on the outline and warmed by itself. Of several such necks to one piece of copper
   only the shortest is counted, and gets all of its current.
 - The return path is looked at every 0.1 mm along the middle of the track.
-- Pads are their bounding rectangles and arcs two chords.
+- Pads are their bounding rectangles (a custom one's round all its pieces) and arcs two chords.
+- Places are read to 1.8 m from the page's corner. A zone gets at most four million squares, counted over its box.
 
 ## Setting the limits by real boards
 

@@ -9,7 +9,7 @@
 //!    instead of 2 took the switch node's spike from 2.5 to 6.1 V, no ground under the loop cost 6 dB. The length of the switch node
 //!    itself made less than 1 dB there, so nothing is said of that.
 use super::crosstalk::{by_part, switching, words};
-use super::derive::{anchor, f, is_near, leaf, len, letters, over, place, warn, Report, Route, Settings, View};
+use super::derive::{anchor, f, is_near, len, letters, over, place, warn, Report, Route, Settings, View};
 use super::extract::Pcb;
 use super::geom::{dist2, pt, Pt, Rect};
 use super::interval::isqrt;
@@ -89,6 +89,7 @@ pub(super) fn edge(v: &View, s: &Settings, rim: &[(Pt, Pt)], x: &Route, out: &mu
             let l = far(t.a, t.b);
             let n = (l / EVERY).max(1);
             for k in 0..n {
+                if b.clock.spent() { return }
                 let p = pt(t.a.x + (t.b.x - t.a.x) * (2 * k + 1) / (2 * n), t.a.y + (t.b.y - t.a.y) * (2 * k + 1) / (2 * n));
                 let Some((left, h)) = hugs(v, rim, t, p, s.stitch) else { continue };
                 sum += l / n;
@@ -102,7 +103,7 @@ pub(super) fn edge(v: &View, s: &Settings, rim: &[(Pt, Pt)], x: &Route, out: &mu
     out.findings.push(warn("edge", format!("{}: runs along the board's edge", x.name),
         format!("{name} runs {} nearer to the edge of its plane than the plane is deep ({:.2} mm); most so on {} near {}, with {:.2} mm of plane beyond it. Its return current is pressed against the edge there, and the board radiates far more than with the track farther in.", len(sum), f(h), b.layers[layer], place(p), f(left)),
         vec![Anchor { net: name.clone(), layer: b.layers[layer].clone(), ..anchor(format!("{} {} edge", x.who(), b.nets[x.nets[0]]), p) }],
-        format!("Move the {} in, by {:.1} mm or more, or run ground copper between it and the edge with a via to the plane every {:.0} mm. If the signal is slow enough not to matter, `auto off edge {}` in the board's .kicad_formal file ends the warning", x.who(), f(h - left).max(0.1), f(2 * s.stitch), leaf(&b.nets[x.nets[0]]))));
+        format!("Move the {} in, by {:.1} mm or more, or run ground copper between it and the edge with a via to the plane every {:.0} mm. If the signal is slow enough not to matter, `auto off edge {}` in the board's .kicad_formal file ends the warning", x.who(), f(h - left).max(0.1), f(2 * s.stitch), v.said(x.nets[0]))));
 }
 
 /// The straight way between two pads' copper, through the board too when they are on different sides.
@@ -130,7 +131,7 @@ pub(super) fn loops(v: &mut View, s: &Settings, out: &mut Report) {
     let mut by_chip: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for net in 1..b.nets.len() {
         if !switching(v, net, &of) { continue }
-        for i in &v.pads[net] { if letters(v.part(*i)) == "U" { let c = by_chip.entry(b.pads[*i].part).or_default(); if !c.contains(&net) { c.push(net) } } }
+        for i in &v.pads[net] { if v.chip(*i) { let c = by_chip.entry(b.pads[*i].part).or_default(); if !c.contains(&net) { c.push(net) } } }
     }
     for (chip, nets) in by_chip {
         let name = &b.refs[chip];
@@ -218,6 +219,7 @@ fn bare(v: &View, l: &Loop) -> Option<Pt> {
     let layer = pad(l.ways[0].0).l0;
     if !l.ways.iter().all(|w| [w.0, w.1].iter().all(|i| pad(*i).l0 == layer && (pad(*i).l1 == layer))) { return None }
     let next = if layer == 0 { 1 } else { layer - 1 };
+    if next >= b.layers.len() { return None } // (a board of one layer has none under it)
     let mut miss: Vec<Pt> = vec![];
     let mut all = 0;
     for (a, z) in &l.ways {

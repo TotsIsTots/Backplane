@@ -30,9 +30,11 @@ pub enum Quiet { Feedback, Crystal, Analog, Told }
 pub(super) fn words(name: &str) -> Vec<String> { name.to_ascii_uppercase().split(|c: char| !c.is_ascii_alphanumeric()).map(|w| w.trim_end_matches(|c: char| c.is_ascii_digit()).to_string()).filter(|w| !w.is_empty()).collect() }
 fn is_clock(name: &str) -> bool {
     let ws = words(name);
+    // (what switches a clock on, chooses or asks for one stands still)
+    let still = |w: &str| ["EN", "ENA", "ENABLE", "OE", "SEL", "SELECT", "REQ", "DET", "GATE", "CTRL", "CFG", "MODE", "DIV", "OK", "GOOD", "FAULT", "LOCK", "RST", "RESET", "BIAS", "FILT", "FILTER"].contains(&w) || w.contains("CLKREQ") || w.contains("CLKEN");
+    if ws.iter().any(|w| still(w)) { return false }
     // (a debugger's clock stands still in use)
-    let Some(w) = ws.last() else { return false };
-    (["CLK", "SCK", "CLOCK", "CLKOUT", "PWM"].iter().any(|k| w.ends_with(k)) || w.starts_with("PWM")) && !["SWCLK", "SWDCLK", "TCLK", "DSCLK"].iter().any(|k| w.ends_with(k))
+    ws.iter().any(|w| (["CLK", "SCK", "CLOCK", "CLKOUT", "CLKIN", "PWM"].iter().any(|k| w.ends_with(k)) || w.starts_with("PWM")) && !["SWCLK", "SWDCLK", "TCLK", "DSCLK"].iter().any(|k| w.ends_with(k)))
 }
 fn is_switch(pin: &str) -> bool { matches!(words(pin).join("_").as_str(), "L" | "OUT" | "VOUT" | "DRAIN") || only_switch(pin) }
 /// A name only a switch pin has: some symbols call it a supply pin.
@@ -51,18 +53,19 @@ fn is_analog(net: &str) -> bool { let ws = words(net); ws.iter().any(|w| w == "A
 fn unnamed(net: &str) -> bool { net.starts_with("Net-(") }
 
 struct Loud { net: usize, volts: f64, /* the voltage is a guess */ guess: bool, what: &'static str }
-fn is_crystal(v: &View, pad: usize) -> bool { let lib = &v.b.libs[v.b.pads[pad].part]; letters(v.part(pad)) == "Y" || lib.starts_with("Crystal") }
+/// (An oscillator is called so too, but takes a supply and drives its clock.)
+fn is_crystal(v: &View, pad: usize) -> bool { let lib = &v.b.libs[v.b.pads[pad].part]; (letters(v.part(pad)) == "Y" || lib.starts_with("Crystal")) && !v.chip(pad) }
 /// The board's pads by their part.
 pub(super) fn by_part(v: &View) -> HashMap<usize, Vec<usize>> { let mut of: HashMap<usize, Vec<usize>> = HashMap::new(); for (i, p) in v.b.pads.iter().enumerate() { of.entry(p.part).or_default().push(i) } of }
 /// Whether a net is a clock or PWM by its name, or, unnamed, by a pin's.
 fn ticks(v: &View, net: usize) -> bool {
     let name = &v.b.nets[net];
     if !unnamed(name) { return is_clock(leaf(name)) }
-    v.pads[net].iter().filter(|i| letters(v.part(**i)) == "U").any(|i| { let p = &v.b.pads[*i].what; is_clock(p) && !p.contains('/') })
+    v.pads[net].iter().filter(|i| v.chip(**i)).any(|i| { let p = &v.b.pads[*i].what; is_clock(p) && !p.contains('/') })
 }
 /// A clock that runs while the board does; PWM is left out: its edges are as fast, but too few to a second to matter from afar.
 pub(super) fn clock(v: &View, net: usize) -> bool {
-    let pwm = |n: &str| words(n).last().is_some_and(|w| w.contains("PWM"));
+    let pwm = |n: &str| words(n).iter().any(|w| w.contains("PWM"));
     !v.ground[net] && !v.supply[net] && ticks(v, net) && !pwm(leaf(&v.b.nets[net])) && !v.pads[net].iter().any(|i| is_crystal(v, *i) || pwm(&v.b.pads[*i].what))
 }
 /// Whether a capacitor joins the net to ground or a supply.
@@ -72,7 +75,7 @@ fn held(v: &View, net: usize, of: &HashMap<usize, Vec<usize>>) -> bool {
 /// The side of a converter's coil that switches: the coil and the chip's switch pin meet there, and no capacitor to ground.
 pub(super) fn switching(v: &View, net: usize, of: &HashMap<usize, Vec<usize>>) -> bool {
     let b = v.b;
-    let chip = |i: usize| letters(v.part(i)) == "U" && is_switch(&b.pads[i].what) && (!b.pads[i].kind.starts_with("power_in") || only_switch(&b.pads[i].what));
+    let chip = |i: usize| v.chip(i) && is_switch(&b.pads[i].what) && (!b.pads[i].kind.starts_with("power_in") || only_switch(&b.pads[i].what));
     !v.ground[net] && v.pads[net].iter().any(|i| chip(*i))
         && v.pads[net].iter().any(|i| letters(v.part(*i)) == "L" && of[&b.pads[*i].part].iter().any(|k| { let n = v.net_of(*k); n != net && n != 0 }))
         && !v.pads[net].iter().any(|i| letters(v.part(*i)) == "C" && of[&b.pads[*i].part].iter().any(|k| v.ground[v.net_of(*k)]))
@@ -123,6 +126,7 @@ fn pieces(v: &View, st: &Stack, net: usize, loud: &[Loud]) -> Vec<Piece> {
         let d = (f(t.b.x - t.a.x) / l, f(t.b.y - t.a.y) / l);
         let n = (l / EVERY).ceil().max(1.0) as usize;
         for k in 0..n {
+            if b.clock.spent() { return out }
             let u = l * (k as f64 + 0.5) / n as f64;
             let c = (f(t.a.x) + d.0 * u, f(t.a.y) + d.1 * u);
             let at = Pt { x: (c.0 * 1e6) as Z, y: (c.1 * 1e6) as Z };
@@ -140,14 +144,14 @@ fn pieces(v: &View, st: &Stack, net: usize, loud: &[Loud]) -> Vec<Piece> {
     }
     out
 }
-fn solve(st: &Stack, all: &[Piece], known: &mut Known) -> bool {
+fn solve(st: &Stack, all: &[Piece], known: &mut Known, clock: &super::extract::Clock) -> bool {
     let mut new: BTreeMap<Vec<i64>, &Piece> = all.iter().map(|p| (key(p), p)).filter(|(k, _)| !known.contains_key(k)).collect();
     let full = known.len() + new.len() > MOST;
     while known.len() + new.len() > MOST { new.pop_last(); }
     let new: Vec<_> = new.into_iter().collect();
     let hands = std::thread::available_parallelism().map_or(1, |n| n.get() / 2).clamp(1, 4);
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let work = || { let mut done = vec![]; while let Some((k, p)) = new.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) { let l: Vec<_> = p.loud.iter().map(|l| l.1.clone()).collect(); done.push((k.clone(), capacitance(st, &p.cut, &l))) } done };
+    let work = || { let mut done = vec![]; while let Some((k, p)) = new.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) { if clock.spent() { break } let l: Vec<_> = p.loud.iter().map(|l| l.1.clone()).collect(); done.push((k.clone(), capacitance(st, &p.cut, &l))) } done };
     let done: Vec<_> = std::thread::scope(|t| { let all: Vec<_> = (0..hands).map(|_| t.spawn(work)).collect(); all.into_iter().filter_map(|h| h.join().ok()).flatten().collect() });
     known.extend(done);
     full
@@ -168,13 +172,13 @@ pub(super) fn check(v: &mut View, s: &Settings, out: &mut Report, errs: &mut Vec
     for net in 1..b.nets.len() {
         let name = &b.nets[net];
         if v.pads[net].len() < 2 || !s.on("crosstalk", &[name]) { continue }
-        let chips = || v.pads[net].iter().filter(|i| letters(v.part(**i)) == "U").map(|i| &b.pads[*i]);
+        let chips = || v.pads[net].iter().filter(|i| v.chip(**i)).map(|i| &b.pads[*i]);
         if meek.contains(&net) { quiet.push((net, Quiet::Told)); continue }
         if let Some(u) = told.get(&net) { let known = u.or_else(|| level(net)); loud.push(Loud { net, volts: known.unwrap_or(LOGIC), guess: known.is_none(), what: "noisy" }); continue }
         if v.ground[net] { continue }
         if switching(v, net, &of) {
             // it swings by what the converter takes in, or, stepping up, puts out
-            let feeds: Vec<usize> = v.pads[net].iter().filter(|i| matches!(letters(v.part(**i)), "U" | "L")).flat_map(|i| &of[&b.pads[*i].part]).map(|k| v.net_of(*k)).filter(|n| *n != net && v.supply[*n]).collect();
+            let feeds: Vec<usize> = v.pads[net].iter().filter(|i| v.chip(**i) || letters(v.part(**i)) == "L").flat_map(|i| &of[&b.pads[*i].part]).map(|k| v.net_of(*k)).filter(|n| *n != net && v.supply[*n]).collect();
             let most = feeds.iter().filter_map(|n| level(*n)).fold(None, |m: Option<f64>, u| Some(m.map_or(u, |m| m.max(u))));
             let set = volts.get(&net).copied();
             loud.push(Loud { net, volts: set.or(most).unwrap_or(SWITCH), guess: set.is_none() && (most.is_none() || feeds.iter().any(|n| level(*n).is_none())), what: "a switching node" });
@@ -197,7 +201,8 @@ pub(super) fn check(v: &mut View, s: &Settings, out: &mut Report, errs: &mut Vec
         let run = pieces(v, &st, net, &loud);
         out.checked.quiet += 1;
         if run.iter().all(|p| p.loud.is_empty()) { continue }
-        full |= solve(&st, &run, &mut known);
+        full |= solve(&st, &run, &mut known, &b.clock);
+        if b.clock.spent() { return }
         let loads = if kind == Quiet::Crystal && v.pads[net].iter().any(|i| letters(v.part(*i)) == "C") { LOAD } else { 0.0 };
         let mut total = PIN + loads;
         // each noisy net: the capacitance to it, the length beside it, and the piece with the most
@@ -229,7 +234,7 @@ pub(super) fn check(v: &mut View, s: &Settings, out: &mut Report, errs: &mut Vec
         out.findings.push(warn("crosstalk", format!("{}: disturbed by {}", leaf(name), leaf(noisy)),
             format!("{noisy} ({}, {}{:.3} V) moves {name} ({is}) by about {} at each edge; the limit is {}. They are close for {beside:.1} mm, most so near {}: {how}.{}", x.what, if x.guess { "taken to swing at least " } else { "swinging " }, x.volts, mv(*most), mv(f(s.noise) / 1e3), place(p.at), if more.is_empty() { String::new() } else { format!(" Also: {}.", some(&more, 4)) }).replace(".000 V", " V"),
             vec![Anchor { net: name.clone(), layer: b.layers[p.cut.layer].clone(), ..anchor(format!("crosstalk {name} from {noisy}"), p.at) }],
-            format!("{cure}. {}If it is meant to be so, `auto off crosstalk {}` in the board's .kicad_formal file ends the warning", if x.guess { format!("Say the true swing with `noisy {} VOLTS`. ", leaf(noisy)) } else { String::new() }, leaf(name))));
+            format!("{cure}. {}If it is meant to be so, `auto off crosstalk {}` in the board's .kicad_formal file ends the warning", if x.guess { format!("Say the true swing with `noisy {} VOLTS`. ", v.said(x.net)) } else { String::new() }, v.said(net))));
     }
     if full { v.skipped.push("crosstalk: not every place, the tracks' surroundings differ too much".into()) }
     results.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));

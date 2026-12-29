@@ -26,7 +26,7 @@ pub(super) fn zone(net: &str, layer: &str, x0: f64, y0: f64, x1: f64, y1: f64) -
 }
 /// The checks of a pair but its impedance, which has its own tests.
 fn shape(b: &extract::Pcb, text: &str) -> Report { check(b, &format!("auto off impedance\n{text}")) }
-fn rules(r: &Report) -> Vec<&str> { r.findings.iter().map(|f| f.rule.as_str()).collect() }
+pub(super) fn rules(r: &Report) -> Vec<&str> { r.findings.iter().map(|f| f.rule.as_str()).collect() }
 
 /// U1's supply pin at (10, 10), a capacitor `gap` mm along a track to its right.
 fn supplied(gap: f64) -> String {
@@ -330,7 +330,7 @@ fn pad_at(r: &str, x: f64, y: f64) -> String { part(r, x, y, &[("1", 0.0, 0.0, "
     let b = board(TWO, &supplied(12.0));
     assert!(check(&b, "auto off").idle());
     for off in ["auto off decap", "auto off decap U1", "auto off decap +3V3", "auto off decap /+3V3", "limit decap 12.5"] { assert!(check(&b, &format!("auto off supply\n{off}")).findings.is_empty(), "{off}") }
-    assert_eq!(check(&b, "auto off supply\nauto off decap U2").findings.len(), 1);
+    assert_eq!(rules(&check(&b, "auto off supply\nauto off decap U2")), ["decoupling", "rules"], "there is no U2, which is said");
     assert!(check(&board(TWO, &track("A", "F.Cu", 0.2, &[(0.0, 0.0), (1.0, 0.0)])), "").idle());
 }
 
@@ -363,7 +363,7 @@ fn pad_at(r: &str, x: f64, y: f64) -> String { part(r, x, y, &[("1", 0.0, 0.0, "
     for p in ps {
         let bytes = std::fs::read(&p).unwrap(); let t = std::time::Instant::now();
         let Some(b) = extract::pcb(&bytes) else { eprintln!("{}: not a board", p.display()); continue };
-        let read = t.elapsed(); let r = check_for(&b, &super::rules_text(&p).unwrap_or_default(), fab.as_ref());
+        let read = t.elapsed(); let r = check_for(&b, &super::rules_text(&p).ok().flatten().unwrap_or_default(), fab.as_ref());
         eprintln!("\n== {} ({} layers) read {read:?} checked {:?} {:?}", p.file_name().unwrap().to_string_lossy(), b.layers.len(), t.elapsed() - read, r.checked);
         for f in &r.findings { eprintln!("  {} {} | {} | {} | {}", f.severity, f.rule, f.title, f.detail, f.fix) }
     }
