@@ -770,7 +770,7 @@ pub async fn open_for_thread(hub: &Arc<Hub>, link: &str, far_th: &str, _key: &st
         }
         return Err("no KiCad board or schematic in remote project".into());
     };
-    let rt = super::ipc::runtime(hub).await;
+    let rt = super::newer::app_for(hub, &file).await.unwrap_or_default();
     let Some(bin) = open::program(&rt.cli, tool) else {
         if locked {
             let _ = hub.far_raw(link, "kicad.unlock", &json!({"project":project_id,"holder":holder})).await;
@@ -859,7 +859,7 @@ impl RpcHandler for RemoteKicadRpc {
                     let Some((tool, file)) = open::pick(&files) else {
                         return vec![json!({"t":"reply","id":id,"ok":false,"error":"no KiCad board or schematic in remote project"})];
                     };
-                    let rt = super::ipc::runtime(hub).await;
+                    let rt = super::newer::app_for(hub, &file).await.unwrap_or_default();
                     let Some(bin) = open::program(&rt.cli, tool) else {
                         return vec![json!({"t":"reply","id":id,"ok":false,"error":"KiCad is not installed on this machine"})];
                     };

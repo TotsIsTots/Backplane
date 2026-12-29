@@ -1991,11 +1991,13 @@ pub fn pane_key_from(attached: bool, cid: &str, connected: bool, conn: Option<u6
 fn gui_holding() -> &'static Mutex<std::collections::HashSet<String>> { static H: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new(); H.get_or_init(Default::default) }
 /// Whether the project's GUI KiCad is starting or closing (not ready, not gone): a headless KiCad must not be started for it now.
 pub fn gui_starting(pro: &str) -> bool { let k = norm_pro_key(pro); gui_holding().lock().unwrap().contains(&k) }
+/// Whether that start waits for the person's answer in the pane (another KiCad's lock, the newer file format): that can take hours.
+pub fn person_asked(pro: &str) -> bool { session_notes().lock().unwrap().get(&norm_pro_key(pro)).is_some_and(|n| n["asked"] == true) }
 fn put_route(s: &Session, tx: &mpsc::UnboundedSender<Msg>) {
     { let mut h = gui_holding().lock().unwrap(); let k = norm_pro_key(&s.pro);
       if s.state == "starting" || (s.closing && s.is_live()) { h.insert(k); } else { h.remove(&k); } }
     let k = norm_pro_key(&s.pro);
-    session_notes().lock().unwrap().insert(k, json!({"dialogs": s.dialogs, "notices": s.notices,
+    session_notes().lock().unwrap().insert(k, json!({"dialogs": s.dialogs, "notices": s.notices, "asked": s.lock_ask.is_object(),
         "dialogs_reported": !cfg!(windows) || s.caps.iter().any(|c| c == "embed-dialog-events")}));
     let k = norm_pro_key(&s.pro);
     open_frames().lock().unwrap().insert(k, s.frames.iter().map(|f| f.kind.clone()).collect());
@@ -3711,6 +3713,8 @@ impl Actor {
                 s.lock_ask = ask; let snap = s.clone();
                 self.lock_waits.insert(pro.clone(), answer);
                 self.publish(&snap, None);
+                // a caller that waits for the start (a restart) hears "starting" now: its connection takes one request at a time, the answer would never get in
+                self.finish_attach_waiters(&pro, Ok(snap.info_json()));
             }
             Msg::LockAnswer { pro, open } => {
                 let Some(answer) = self.lock_waits.remove(&pro) else { return };
@@ -5837,6 +5841,17 @@ mod tests {
         assert!(!crate::plat::proc::alive(old), "the old KiCad is gone");
         first.abort(); again.abort();
         if let Ok(p) = std::fs::read_to_string(&pidf) { if let Ok(p) = p.trim().parse::<u32>() { crate::plat::proc::kill_group(p, crate::plat::proc::KILL); } }
+    }
+
+    #[tokio::test] async fn a_question_to_the_person_frees_the_caller_that_waits_for_the_start() {
+        let (mut a, _home) = test_actor().await; let pro = "/p/a.kicad_pro".to_string();
+        a.sessions.insert(pro.clone(), Session::new(&pro, "/p", "fork", "PCB", 1, 0));
+        let ((reply, _r), (answer, mut said)) = (oneshot::channel(), oneshot::channel());
+        a.attach_waiters.entry(pro.clone()).or_default().push((1, reply));
+        a.handle(Msg::LockAsk { pro: pro.clone(), gen: 1, ask: json!({"file": "a", "format": true}), answer });
+        assert!(a.attach_waiters.is_empty() && a.sessions[&pro].lock_ask["format"] == true && person_asked(&pro) && said.try_recv().is_err(), "the question stands, nobody's request does");
+        a.handle(Msg::LockAnswer { pro: pro.clone(), open: true });
+        assert_eq!((said.try_recv(), a.sessions[&pro].lock_ask.clone(), person_asked(&pro)), (Ok(true), Value::Null, false));
     }
 
     #[test] fn idle_kicads_in_no_pane_close_after_the_idle_time() {

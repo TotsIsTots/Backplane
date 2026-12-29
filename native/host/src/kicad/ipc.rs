@@ -1786,8 +1786,8 @@ async fn run_scoped(hub: &Arc<Hub>, thread: Option<&str>, path: &str, ty: &str, 
     // retired (an agent's commit there finishes and is saved); else this waits for the editor and goes to it, or says to retry
     if !pro.is_empty() && super::embed::gui_starting(&pro) && !headless_active(&pro).await {
         let until = std::time::Instant::now() + GUI_WAIT;
-        while super::embed::gui_starting(&pro) && super::embed::gui_route(&pro).is_none() && std::time::Instant::now() < until { tokio::time::sleep(Duration::from_millis(250)).await; }
-        if super::embed::gui_route(&pro).is_none() && super::embed::gui_starting(&pro) { return Err(STARTING_IN_EDITOR.into()) }
+        while super::embed::gui_starting(&pro) && super::embed::gui_route(&pro).is_none() && !super::embed::person_asked(&pro) && std::time::Instant::now() < until { tokio::time::sleep(Duration::from_millis(250)).await; }
+        if super::embed::gui_route(&pro).is_none() && super::embed::gui_starting(&pro) { return Err(if super::embed::person_asked(&pro) { ASKED_IN_EDITOR } else { STARTING_IN_EDITOR }.into()) }
     }
     // a headless KiCad is never started beside the editor's KiCad for the same project (it would hold the project's and the document's locks:
     // bp.13 opens over them, bp.12.4 asks outside the pane): the hub's own edits go through the editor's KiCad (embed::open_hidden)
@@ -1987,6 +1987,7 @@ fn begin_unknown(o: &Value) -> bool { is_timeout_error(o) || (is_conn_error(o) &
 /// How long a request waits for the editor's KiCad that is starting for its project, and what it is told after.
 const GUI_WAIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 90 });
 pub const HEADLESS_BESIDE_EDITOR: &str = "the editor's KiCad has this project open: no second KiCad is started for it (it would hold the project's locks); the change goes through the editor's KiCad";
+pub const ASKED_IN_EDITOR: &str = "KiCad's editor in Backplane asks the person something about this project first (Open or Cancel) and waits for the answer: nothing was done. Try again once they have answered";
 pub const STARTING_IN_EDITOR: &str = "KiCad is starting in the editor for this project: retry in a moment (no second KiCad is started meanwhile: it would hold the project's lock)";
 /// Whether the project's headless KiCad is running (starting or ready).
 pub(crate) async fn headless_active(pro: &str) -> bool {

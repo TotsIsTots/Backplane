@@ -69,7 +69,7 @@ A debug client compiles its shaders at run time from the path of gpui's sources 
   - The question whether to open a board that is open elsewhere also comes when a board of the same name from another folder is open in stock KiCad and an
     old lock file was left: stock KiCad holds no lock on Windows, so its window title is what tells (`locks.rs` `window_with`).
   - A second stock KiCad gets no API pipe, so picks for its board go nowhere, and nothing says so.
-  - A save in Backplane's KiCad writes the board and every schematic sheet in its own newer format, which KiCad 10.0 refuses to open. The way back is
+  - A save in Backplane's KiCad writes the board, or every schematic sheet, in its own newer format, which KiCad 10.0 refuses to open. The way back is
     `kicad-cli project downgrade --target 10.0` ("Export project for KiCad 10...").
     The pane asks before it opens such a project (`docs/embedded-editors.md`, "The newer file format").
 - Tests skipped on Windows, each group with why: `scripts/ci-hub-windows-filter.sh`. "Debt" groups are to be ported; the others are Unix by design (Git sh's own pids and signals, symlinks and hard links, mode bits).

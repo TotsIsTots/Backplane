@@ -176,13 +176,16 @@ person started themselves, when it has the project's board open (`native/host/sr
 
 ## The newer file format
 
-A save in Backplane's KiCad writes the board and every sheet in a format no released KiCad opens. When the machine has another KiCad too and the project's
+A save in Backplane's KiCad writes what it saves (the board, or every sheet of the schematic) in a format no released KiCad opens. When the machine has another KiCad too and the project's
 board or root schematic is still in a released one's format (`native/host/src/kicad/newer.rs`):
 
 - The pane asks before the editor opens (`lock_ask` with `format: true`, answered by `editor.kicad.lock`): Open or Cancel. A yes is kept per project, in
   `<home>/kicad-newer/`, so it is asked once. Such a project is not warmed.
 - Until then a change through the hub (an agent's, a BOM edit, a plan's) is refused before KiCad is started, with words that say who can agree and where.
-  Reads, checks and simulations go on, and write no project file.
+  Reads, checks and simulations go on, and write no project file. A change KiCad would only hold in memory (a title block, a net class) is refused too, and a
+  copy that would go over a file the other KiCad opens.
+- While the question is not answered, a request for the project says so at once. "Open the KiCad app" starts the other KiCad until the yes, and so does opening a project of another machine
+  (`kicad/remote.rs`), whose copy here is never asked about.
 - KiCad Blood is not asked about.
 
 ## Size and layout

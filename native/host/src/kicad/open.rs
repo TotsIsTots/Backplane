@@ -127,15 +127,22 @@ pub async fn open(hub: &Arc<Hub>, thread: &str, key: &str) -> Result<String, Str
     if let Some((link, far_th)) = thread.split_once('~') {
         return super::remote::open_for_thread(hub, link, far_th, key).await;
     }
-    let rt = super::ipc::runtime(hub).await; let cli = rt.cli.clone();
+    let key = if key.is_empty() { super::watch::viewer_state(thread).1["key"].as_str().unwrap_or("").to_string() } else { key.to_string() };
+    let root = crate::files::root_of(hub, thread).await.map(|r| r.to_string_lossy().to_string()).unwrap_or_default();
+    // no viewer report: the thread's own design, if it has one
+    let what = { let (k, r) = (key.clone(), root.clone()); tokio::task::spawn_blocking(move || {
+        if !k.is_empty() { return shown(&k) }
+        pick(&project::read(&super::canonical::design_root(&r))).filter(|_| !r.is_empty()).ok_or_else(|| NOTHING.to_string())
+    }).await.unwrap_or_else(|e| Err(e.to_string())) };
+    // a project still in a released KiCad's format, and not agreed to: the person's own KiCad (newer.rs)
+    let rt = super::newer::app_for(hub, what.as_ref().map_or("", |w| w.1.as_str())).await?;
+    let cli = rt.cli.clone();
     // Backplane's own runtime: never its first-run wizard on a press of Open in KiCad (seed_first_run; a stock KiCad's is left as it is)
     if let Some(root) = super::libtables::config_root() { let v = rt.version.clone(); let _ = tokio::task::spawn_blocking(move || seed_first_run(&root, &v)).await; }
     // #1185: the person's own KiCad opens without the window geometry an older runtime's embedded KiCad saved (while no KiCad runs);
     // hold the launch permit until after KiCad is spawned so no deferred exit repair can overlap the launch.
     let mut launch = super::geomguard::begin_launch();
     let launch = { let (v, h) = (rt.version.clone(), hub.cfg.home.clone()); tokio::task::spawn_blocking(move || { super::geomguard::guard_for_launch(&mut launch, &v, &h); launch }).await.ok() };
-    let key = if key.is_empty() { super::watch::viewer_state(thread).1["key"].as_str().unwrap_or("").to_string() } else { key.to_string() };
-    let root = crate::files::root_of(hub, thread).await.map(|r| r.to_string_lossy().to_string()).unwrap_or_default();
     // an Altium project: what is on show (a .PcbDoc or .SchDoc, else the project) opens in the person's Altium
     if let Some(file) = altium_target(&key, &root) {
         let r = crate::files::altium::live::open_file(&file).await;
@@ -146,10 +153,7 @@ pub async fn open(hub: &Arc<Hub>, thread: &str, key: &str) -> Result<String, Str
     }
     let r = tokio::task::spawn_blocking(move || {
         let _launch = launch;
-        if !key.is_empty() { return shown(&key).and_then(|(tool, file)| run(&cli, tool, &file)) }
-        // no viewer report: the thread's own design, if it has one
-        let f = project::read(&super::canonical::design_root(&root));
-        match pick(&f) { Some((tool, file)) if !root.is_empty() => run(&cli, tool, &file), _ => Err(NOTHING.into()) }
+        what.and_then(|(tool, file)| run(&cli, tool, &file))
     }).await.unwrap_or_else(|e| Err(e.to_string()));
     let now = crate::agents::now_ms();
     let (tone, summary) = match &r { Ok(what) => ("info", format!("Opened {} in KiCad", what.split_once(' ').map_or(what.as_str(), |(_, f)| f))), Err(why) => ("warn", format!("Open in KiCad: {why}")) };
