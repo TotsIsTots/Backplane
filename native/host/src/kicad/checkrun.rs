@@ -1402,6 +1402,23 @@ async fn formal_after_drc(hub: &Arc<Hub>, pro: &str) {
 const BOARD_TIME: Duration = Duration::from_secs(300);
 /// What the proved checks found (None: no rules file asks for one; an error: it cannot be read), and the board checks (None: no board).
 type Looked = (Option<Result<Vec<super::checks::Finding>, ()>>, Option<super::formal::derive::Report>);
+/// How long a board file that cannot be read must stay as it is before that is said of it: until then it may be one KiCad is saving.
+const BOARD_WAIT: Duration = Duration::from_secs(2);
+/// The board of a file. Else whether the file is there, whole or not, and is not being written: it will not be read by waiting longer.
+fn whole_board(path: &Path, wait: Duration) -> Result<super::formal::extract::Pcb, bool> {
+    let look = || std::fs::read(path).map_err(|e| e.kind());
+    let mut was = look();
+    // (one written to for ever is not waited for: its next revision is looked at)
+    for _ in 0..5 {
+        // (an empty file, or a text of another kind, is not a board with nothing on it)
+        if let Some(b) = was.as_ref().ok().filter(|x| x.trim_ascii_start().starts_with(b"(kicad_pcb")).and_then(|x| super::formal::extract::pcb(x)) { return Ok(b) }
+        std::thread::sleep(wait);
+        let now = look();
+        if now == was { return Err(now != Err(std::io::ErrorKind::NotFound)) }
+        was = now;
+    }
+    Err(false)
+}
 async fn board_checks(hub: &Arc<Hub>, pro: &str) {
     use super::formal::{self, derive};
     // (boards of several projects a few at a time: each run takes some of the processor's cores)
@@ -1420,7 +1437,7 @@ async fn board_checks(hub: &Arc<Hub>, pro: &str) {
         let (rules, bad) = match formal::rules_text(&path) { Ok(r) => (r, None), Err(e) => (None, Some(e)) };
         let proved = if bad.is_some() { Some(Err(())) } else { rules.as_deref().is_some_and(derive::has_rules).then(|| Ok(kept(|| formal::check_file(&path)).unwrap_or_else(|| vec![super::checks::finding(formal::SOURCE, "error", "formal/input", "The checks stopped on an error in Backplane: none of the rules was proved", "")]))) };
         let report = kept(|| {
-            let mut b = formal::extract::pcb(&std::fs::read(&path).ok()?)?;
+            let mut b = match whole_board(&path, BOARD_WAIT) { Ok(b) => b, Err(there) => return there.then(derive::unreadable) };
             b.clock = formal::extract::Clock::of(BOARD_TIME);
             Some(derive::check_for(&b, rules.as_deref().unwrap_or(""), root.and_then(|r| fab_of(&home, &r)).as_ref()))
         }).unwrap_or_else(|| Some(derive::stopped()));
@@ -1437,7 +1454,7 @@ async fn board_checks(hub: &Arc<Hub>, pro: &str) {
             let _ = put_findings(hub, pro, derive::SOURCE, r.findings, meta, rev.clone()).await;
         }
         Some(_) => drop_source(hub, pro, derive::SOURCE).await,
-        None => {} // the board cannot be read just now (KiCad is saving it): what was found stays, and reads stale
+        None => {} // the board is gone, or is still being saved: what was found stays, and reads stale
     }
     { let mut m = state().lock().unwrap(); let Some(p) = m.get_mut(pro) else { return }; p.board.done = rev; save(hub, pro, p); }
 }
@@ -1798,9 +1815,16 @@ mod tests {
         std::fs::write(&rules, "\u{feff}limit decap 31\r\nauto off supply\r\nmoat 1 20 5 25 15\r\n").unwrap();
         formal_after_drc(&hub, &pro).await;
         assert_eq!(rows(derive::SOURCE), Some(vec![]), "checked, and nothing found"); assert_eq!(rows(formal::SOURCE), Some(vec!["moat".to_string()]));
+        // half written, and finished while it is looked at: as if it had been whole; never finished: that is said
+        let full = std::fs::read(&pcb).unwrap(); std::fs::write(&pcb, "(kicad_pcb").unwrap();
+        tokio::join!(formal_after_drc(&hub, &pro), async { tokio::time::sleep(BOARD_WAIT / 4).await; std::fs::write(&pcb, &full).unwrap() });
+        assert_eq!(rows(derive::SOURCE), Some(vec![]), "a board half written changes nothing");
         std::fs::write(&pcb, "(kicad_pcb").unwrap();
         formal_after_drc(&hub, &pro).await;
-        assert_eq!(rows(derive::SOURCE), Some(vec![]), "a board half written changes nothing");
+        assert_eq!(rows(derive::SOURCE), Some(vec!["unreadable".to_string()]), "a board that cannot be read is not passed over in silence");
+        std::fs::remove_file(&pcb).unwrap(); assert_eq!(whole_board(&pcb, Duration::ZERO).err(), Some(false));
+        for not in ["", "<<<<<<< HEAD\n(kicad_pcb)"] { std::fs::write(&pcb, not).unwrap(); assert_eq!(whole_board(&pcb, Duration::ZERO).err(), Some(true)) }
+        std::fs::write(&pcb, "(kicad_pcb").unwrap();
         std::fs::write(&rules, "# currents only\nauto off supply # none known\n").unwrap();
         formal_after_drc(&hub, &pro).await;
         assert_eq!(rows(formal::SOURCE), None, "no proved check is asked for, so none is shown as passed");

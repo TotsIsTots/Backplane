@@ -103,7 +103,8 @@ reference, places farther out than a board can be.
 They are of the board, its `.kicad_formal`, its fab and what that publishes, and Backplane's own version. When one of these changes they
 run again without a new DRC, and read stale until they have; a board saved while they run leaves them stale as well. A project's checks run one at a time. They have five minutes for
 a board. What is not through by then is not half reported: a warning names the checks that were not finished, and `auto off` can leave some
-out. A board file they cannot work through gives a warning, too, never an empty list.
+out. A board file they cannot work through gives a warning, too, never an empty list. So does one that cannot be read and stays so for two
+seconds (until then KiCad may be saving it). Boards of early KiCad 9, which left a bracket out of every teardrop, are read as KiCad reads them.
 
 ## Settings
 

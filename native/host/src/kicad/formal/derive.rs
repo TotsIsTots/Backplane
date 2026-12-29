@@ -1032,6 +1032,8 @@ pub(super) fn note(rule: &str, sev: &str, title: &str, detail: String, fix: &str
 
 /// In place of a report, when the checks failed on a board.
 pub fn stopped() -> Report { Report { findings: vec![note("stopped", "warning", "The board checks stopped on an error", "Something in this board file is more than Backplane can work through, so none of its board checks are done. DRC's results stand.".into(), "Report it with the board file, if it can be shared")], ..Default::default() } }
+/// In place of a report, for a board file that is there and is not one: cut short, a bracket missing, held by another program.
+pub fn unreadable() -> Report { Report { findings: vec![note("unreadable", "warning", "The board file cannot be read", "The file is damaged or cut short, or another program holds it, so none of its board checks are done. KiCad may still open it.".into(), "Open the board in KiCad and save it, which writes the file anew. If KiCad cannot open it either, go back to an older copy")], ..Default::default() } }
 /// The rules file is there and cannot be read.
 pub fn unread(why: &str) -> Finding { note("rules", "warning", "The .kicad_formal file cannot be read", format!("{why}. The checks ran without it."), "Close the program that holds the file, or correct who may read it") }
 

@@ -167,7 +167,8 @@ fn gcd(a: Z, b: Z) -> Z { if b == 0 { a } else { gcd(b, a % b) } }
 
 /// Read a .kicad_pcb. `None` when the file is not a finished board.
 pub fn pcb(bytes: &[u8]) -> Option<Pcb> {
-    let forms = sexpr::forms(bytes)?;
+    let whole = sexpr::mended(bytes);
+    let forms = sexpr::forms(&whole)?;
     let mut b = Pcb { nets: vec![String::new()], ids: HashMap::from([(String::new(), 0)]), thickness: 1_600_000, ..Default::default() };
     let mut table: HashMap<String, String> = HashMap::new();
     let mut edge_lines: Vec<(Pt, Pt)> = vec![];

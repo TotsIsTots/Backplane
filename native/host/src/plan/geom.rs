@@ -487,7 +487,8 @@ fn part_priority(r: &str) -> u8 {
 
 /// Parse a `.kicad_pcb` file's bytes into cached board floorplan geometry + pad nets.
 pub fn parse_board(bytes: &[u8]) -> Option<CachedBoard> {
-    let fs = sexpr::forms(bytes)?;
+    let whole = sexpr::mended(bytes);
+    let fs = sexpr::forms(&whole)?;
     let nets = board::nets(&fs);
     let copper_layers = parse_copper_layers(&fs);
 

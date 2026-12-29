@@ -565,6 +565,7 @@ fn scan_sheet_file(b: &[u8], mut i: usize) -> Option<(Option<String>, usize)> {
 
 /// A board's reference designators and net names.
 pub fn board_names(b: &[u8], refs: &mut BTreeSet<String>, nets: &mut BTreeSet<String>) {
+    let whole = super::sexpr::mended(b); let b = &*whole;
     let mut local_refs: Vec<String> = Vec::new();
     let mut local_nets: Vec<String> = Vec::new();
     let balanced = sx_scan_top(b, |head, after_head| {

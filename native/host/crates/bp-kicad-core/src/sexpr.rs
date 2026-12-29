@@ -33,6 +33,20 @@ pub fn forms(b: &[u8]) -> Option<Vec<&[u8]>> {
     if d != 0 || s { None } else { Some(out) }
 }
 
+/// A board's bytes with the bracket put back that early KiCad 9 left out of each teardrop: `(curved_edges no)filter_ratio 0.9)`. KiCad
+/// reads such a file without a word (and writes it right when it saves it); to `forms` it would never be finished.
+pub fn mended(b: &[u8]) -> Cow<'_, [u8]> {
+    const LEFT_OUT: &[u8] = b")filter_ratio ";
+    const AFTER: [&[u8]; 2] = [b"(curved_edges no", b"(curved_edges yes"];
+    let (mut out, mut from, mut i) = (vec![], 0, 0);
+    while let Some(k) = b[i..].iter().position(|c| *c == b')') {
+        let at = i + k; i = at + 1;
+        if b[at..].starts_with(LEFT_OUT) && AFTER.iter().any(|a| b[..at].ends_with(a)) { out.extend_from_slice(&b[from..i]); out.push(b'('); from = i }
+    }
+    if from == 0 { return Cow::Borrowed(b) }
+    out.extend_from_slice(&b[from..]); Cow::Owned(out)
+}
+
 /// Utf8.decode: a bad byte reads as U+FFFD; overlong forms pass, a surrogate or a value past U+10FFFF is U+FFFD.
 pub fn decode(bs: &[u8]) -> String {
     let (mut o, mut cp, mut owe) = (String::with_capacity(bs.len()), 0u32, 0u32);
@@ -118,6 +132,14 @@ mod tests {
         assert_eq!(f, vec![&b"(a 1)"[..], &br#"(b "x)(")"#[..], &b"(c (d))"[..]]);
         assert_eq!(forms(b"(a (b)"), None); assert_eq!(forms(b"(a \"b)"), None);
         assert_eq!(forms(b"").unwrap().len(), 0); assert_eq!(forms(br#"(a (b "\"") )"#).unwrap().len(), 1);
+    }
+    #[test] fn puts_back_the_bracket_early_kicad_9_left_out() {
+        let bad = br#"(kicad_pcb (via (teardrops (max_width 2) (curved_edges no)filter_ratio 0.9) (enabled yes))) (pad (teardrops (curved_edges yes)filter_ratio 0.8))) (net 1 "a)filter_ratio b"))"#;
+        assert_eq!(forms(bad), None);
+        let m = mended(bad); let f = forms(&m).unwrap(); assert_eq!(f.len(), 3);
+        assert_eq!((parse(f[0]).get("teardrops").attr("filter_ratio"), parse(f[1]).get("teardrops").attr("filter_ratio"), parse(f[2]).arg(1)), ("0.9", "0.8", "a)filter_ratio b"));
+        for fine in [&b"(a (curved_edges no)\n(filter_ratio 0.9))"[..], b"(a (b)", b"", b")", br#"(a "x)filter_ratio 1")"#] { assert!(matches!(mended(fine), Cow::Borrowed(x) if x == fine)) }
+        assert_eq!(forms(&mended(&bad[..80])), None, "one still being written stays unfinished");
     }
     #[test] fn parses_as_lx_and_tree() {
         let x = parse(br#"(seg (start 1 2.5) "a\nb\t\"c" tail"str"(end))"#);

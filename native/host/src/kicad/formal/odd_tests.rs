@@ -147,3 +147,13 @@ fn untyped(s: &str) -> String { let mut out = s.to_string(); while let Some(i) =
         if let Some(mut b) = extract::pcb(t.join(" ").as_bytes()) { b.clock = Clock::of(Duration::from_secs(1)); let _ = derive::check(&b, "load U1 +5V 500\nauto off tolerance\nauto off impedance"); }
     }
 }
+/// Early KiCad 9 left a bracket out of every teardrop: such a board is checked, and drawn, as the same one with it.
+#[test] fn a_board_of_early_kicad_9_is_read() {
+    let of = |gap: &str| { let drop = format!("(net \"USB_DP\") (teardrops (max_width 2) (curved_edges no){gap}filter_ratio 0.9) (enabled yes))");
+        let t = format!("(kicad_pcb (version 20241229) (general (thickness 1.6)) (layers {TWO}) {})", whole() + &via("USB_DP", 50.0, 35.0, "\"F.Cu\" \"B.Cu\"").replace("(net \"USB_DP\")", &drop)); assert!(t.contains(&drop)); t };
+    let (bad, good) = (of(""), of(" (")); assert!(super::super::sexpr::forms(bad.as_bytes()).is_none());
+    let found = |t: &str| derive::check(&extract::pcb(t.as_bytes()).unwrap(), LOAD).findings.iter().map(|f| (f.id.clone(), f.title.clone(), f.detail.clone())).collect::<Vec<_>>();
+    assert!(!found(&bad).is_empty() && found(&bad) == found(&good));
+    let drawn = |t: &str| match super::super::plotgen::of_bytes_at(0, t.as_bytes(), false, "") { super::super::plotgen::Read::Plot(p, _) => super::super::plotgen::lines(&p), _ => panic!("not drawn") };
+    assert!(drawn(&bad) == drawn(&good));
+}

@@ -537,8 +537,9 @@ pub(super) fn of_bytes_with(kind: u32, b: &[u8], fixed: bool, path: &str, settin
         p.thick = thick;
         return Read::Plot(Box::new(p), t)
     }
-    let Some(fs) = sexpr::forms(b) else { return if fixed { Read::Fail(UNREAD.into()) } else { Read::Half } };
     let is_board = (kind & 7) == 0 || (kind & 7) == NETCOLOR;
+    let whole = if is_board { sexpr::mended(b) } else { b.into() };
+    let Some(fs) = sexpr::forms(&whole) else { return if fixed { Read::Fail(UNREAD.into()) } else { Read::Half } };
     let (mut p, t) = if is_board { board_plot_kind(&fs, kind, path) } else { items_plot(sch_items_with(&fs, settings), kind) };
     p.thick = if is_board { thick(b) } else { 0 };
     Read::Plot(Box::new(p), t)
