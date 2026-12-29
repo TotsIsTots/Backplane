@@ -46,7 +46,7 @@ fn tar(a: &Path, d: &Path) -> Result<(), String> {
     if o.status.success() { Ok(()) } else { Err("the archive would not unpack".into()) }
 }
 fn feed() -> String { std::env::var("BACKPLANE_UPDATE_FEED").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| run::FEED.to_string()) }
-fn off() -> bool { std::env::var("BACKPLANE_NO_UPDATE").map_or(false, |v| v == "1") }
+fn off() -> bool { !crate::build_version::SELF_UPDATE || std::env::var("BACKPLANE_NO_UPDATE").map_or(false, |v| v == "1") }
 
 /// Verify a build directory carries a runnable desktop app before publishing or staging.
 pub fn app_present_in(dir: &Path) -> Result<(), String> {

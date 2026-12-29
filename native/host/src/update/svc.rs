@@ -12,9 +12,9 @@ const EVERY: u64 = 3600;
 /// A test hub never reads BACKPLANE_BUILDS: an agent's shell inherits the person's (the dev hub sets it), and a test hub would then take their builds folder for its
 /// own (update.check said "off", not "package", and the hourly check would look at the real builds). A test that wants one sets BACKPLANE_TEST_BUILDS.
 pub fn builds() -> Option<PathBuf> { std::env::var_os(if cfg!(test) { "BACKPLANE_TEST_BUILDS" } else { "BACKPLANE_BUILDS" }).filter(|v| !v.is_empty()).map(PathBuf::from) }
-/// `BACKPLANE_NO_UPDATE=1`, or a copy of a real log, which acts on nothing outside its home. A test build reads BACKPLANE_TEST_NO_UPDATE instead, for the same
+/// A build that never updates itself, `BACKPLANE_NO_UPDATE=1`, or a copy of a real log, which acts on nothing outside its home. A test build reads BACKPLANE_TEST_NO_UPDATE instead, for the same
 /// reason as `builds`: agent shells inherit BACKPLANE_NO_UPDATE=1 from the dev hub.
-pub(super) fn off() -> bool { crate::copy::on() || std::env::var(if cfg!(test) { "BACKPLANE_TEST_NO_UPDATE" } else { "BACKPLANE_NO_UPDATE" }).map_or(false, |v| v == "1") }
+pub(super) fn off() -> bool { !crate::build_version::SELF_UPDATE || crate::copy::on() || std::env::var(if cfg!(test) { "BACKPLANE_TEST_NO_UPDATE" } else { "BACKPLANE_NO_UPDATE" }).map_or(false, |v| v == "1") }
 /// The feed. A flag or the environment may change it, never a setting: any paired client can write a setting, and this names what a hub runs next. The signature still has to match.
 pub(crate) fn feed() -> String { std::env::var("BACKPLANE_UPDATE_FEED").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| run::FEED.to_string()) }
 

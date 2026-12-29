@@ -33,7 +33,7 @@ A hub the guard runs from a builds folder (`BACKPLANE_BUILDS`: `builds/<tag>/`, 
 | state | when |
 |---|---|
 | `package` | no `BACKPLANE_BUILDS`: a package install or a plain folder; its package manager updates it |
-| `off` | `BACKPLANE_NO_UPDATE=1`, or a copy of a real log (`copy::on`) |
+| `off` | `BACKPLANE_NO_UPDATE=1`, a build made with `BACKPLANE_BUILD_NO_UPDATE=1` (a fork's, which a release must not replace), or a copy of a real log (`copy::on`) |
 | `idle` / `checking` / `downloading` / `waiting` / `installing` / `failed` | a managed hub |
 | the app's own row (below) | a desktop app in a guarded install (`builds/<tag>/`, `CURRENT`, the guard at `<prefix>/backplane`) whose `launch.json` or `hubs.json` points to a hub on another machine: no guard runs on this machine, so the app keeps its own build (see "A desktop app on another machine's hub") |
 

@@ -58,7 +58,7 @@ fn set_primary_hub_key(k: &str) {
 pub fn installed() -> Option<Here> { INSTALLED.get().and_then(|o| o.clone()) }
 /// Where this app looks after its own build while connected to a remote hub; None when on a local hub or non-install.
 pub fn here() -> Option<Here> { if REMOTE_ACTIVE.load(Ordering::SeqCst) { installed() } else { None } }
-fn off() -> bool { std::env::var("BACKPLANE_NO_UPDATE").map_or(false, |v| v == "1") }
+fn off() -> bool { !crate::build_version::SELF_UPDATE || std::env::var("BACKPLANE_NO_UPDATE").map_or(false, |v| v == "1") }
 
 /// Whether this launch uses a hub on another machine: either through `launch.json` (no local hub, saved remote `url`) or through a paired
 /// non-loopback hub in `hubs.json` (`Start::Paired`). Special test/swatch/script modes and explicit `BACKPLANE_HOME` never self-update.
