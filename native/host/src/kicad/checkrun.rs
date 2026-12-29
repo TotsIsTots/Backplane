@@ -19,7 +19,7 @@
 //! person works in KiCad or an agent's turn holds the document). Results are kept in `<home>/cache/checks/` (never beside the design),
 //! so a restart shows the last result at once, fresh or stale. When this machine cannot take a run (memory) or is busy, and the setting
 //! `checks.remote` names another machine of the person's with the same KiCad build, the run goes there (`Remote`); never to a Boat.
-use super::{cad, embed, findings::{self as fd, Counts, Do, Finding, Sched}, ipc, kserve as ks, project};
+use super::{cad, canonical::one_spelling, embed, findings::{self as fd, Counts, Do, Finding, Sched}, ipc, kserve as ks, project};
 use crate::{api::{Caller, Fut, RpcHandler}, hub::{now_ms, Hub}};
 use serde_json::{json, Value};
 use std::{collections::{BTreeMap, HashMap}, path::{Path, PathBuf}, sync::{Arc, Mutex, OnceLock, Weak}, time::Duration};
@@ -352,7 +352,7 @@ pub fn edit_doc(ev: &Value) -> Option<usize> {
 }
 /// Canvas input delays background CLI work while the person is active.
 pub fn person_touched(pro: &str) {
-    PERSON.get_or_init(Default::default).lock().unwrap().insert(pro.to_string(), now_ms());
+    PERSON.get_or_init(Default::default).lock().unwrap().insert(one_spelling(pro), now_ms());
 }
 /// A requested check in KiCad waits for other clients using its task gate.
 const OTHERS_QUIET_MS: u64 = 1_500;
@@ -375,7 +375,7 @@ fn marker_clicked(pro: &str, ev: &Value) {
         // the row only, not the panel: opening it beside the editor narrowed KiCad and slid the canvas under the person's pointer (their
         // next press, meant for the board, landed on the panel: Hubble, real_use). The client selects it in an open Checks panel, else
         // shows its title on the strip's checks chip, and the panel opens on it when the chip (or its tab) is pressed.
-        let _ = hub.set_info(&format!("review.clicked.{}", ks::digest(&pro)), &json!({"id": id, "title": title, "at": now_ms()}).to_string()).await;
+        let _ = hub.set_info(&format!("review.clicked.{}", super::mgmt::digest(&pro)), &json!({"id": id, "title": title, "at": now_ms()}).to_string()).await;
         eprintln!("checks: KiCad's {kind} marker clicked: row {id}");
     });
 }
@@ -405,6 +405,7 @@ pub fn start(hub: &Arc<Hub>) {
 
 /// From the fork's events loop (embed.rs): the person acted in KiCad (a selection, an edit, a modified mark): runs wait QUIET_MS.
 pub fn on_event(pro: &str, ev: &Value) {
+    let pro = &one_spelling(pro);
     let ty = ev["type"].as_str().unwrap_or(""); let n = ev["type"].as_i64().unwrap_or(0);
     // Unsaved edits never advance the disk revision or request a check. Only a previous
     // editor result needs its state updated in the panel. Its counts stay unchanged.
@@ -455,7 +456,7 @@ fn disk_revs(f: &project::Files) -> (String, String) {
 }
 
 /// (ERC's, DRC's) revision on disk now of the project `pro`, as `kicad.checks.watch` gives a run's `rev`.
-pub(crate) fn revs_now(pro: &str) -> (String, String) { super::xprobe::files_of(pro).map(|f| disk_revs(&f)).unwrap_or_default() }
+pub(crate) fn revs_now(pro: &str) -> (String, String) { super::xprobe::files_of(&one_spelling(pro)).map(|f| disk_revs(&f)).unwrap_or_default() }
 /// `kicad.checks.watch` after a look at the files themselves. The loop sees a save only on its next round, seconds later; until then (and
 /// before its first round) the plain summary calls the run of the older files "fresh". For who must know: the design review.
 pub async fn watch_now(hub: &Arc<Hub>, pro: &str) -> Result<Value, String> {
@@ -614,7 +615,7 @@ pub fn open_findings(project: &str) -> (usize, bool) {
     let Ok(pro) = embed::resolve_pro(project) else { return (0, false) };
     open_findings_for_pro(&pro)
 }
-pub fn info_key(pro: &str) -> String { format!("kicad.checks.{}", ks::digest(pro)) }
+pub fn info_key(pro: &str) -> String { format!("kicad.checks.{}", super::mgmt::digest(pro)) }
 
 // The loop -----------------------------------------------------------------------------------------------------------------------
 
@@ -1394,13 +1395,15 @@ pub fn formal_finding(f: &super::checks::Finding) -> Finding {
 async fn named(hub: &Arc<Hub>, p: &Value) -> Result<String, String> {
     let raw = p["project"].as_str().or_else(|| p["path"].as_str()).unwrap_or("");
     if !crate::plat::fs::is_abs(raw) { return Err("project must be an absolute path (.kicad_pro, .kicad_pcb, .kicad_sch, or project folder)".into()) }
+    // one project however its path is spelled: its files' revisions hold their paths, and its results are kept and published under its own
+    let raw = &one_spelling(raw);
     // (looked for apart, files/reach.rs: a request asks this, on a hub worker)
     let at = raw.to_string();
     let files = crate::files::reach::apart(super::canonical::folder_of(raw), move || async move { super::xprobe::files_of(&at) }).await.map_err(|s| s.to_string())?
         .ok_or_else(|| format!("no KiCad project (.kicad_pro) found for {raw}"))?;
     let root = Path::new(&files.pro).parent().map(|d| d.to_string_lossy().to_string()).unwrap_or_default();
     if !super::known_root(hub, &root, "").await { return Err(format!("{} is not in a project this hub knows", files.pro)) }
-    let pro = files.pro.clone();
+    let pro = one_spelling(&files.pro);
     let fresh = {
         let mut m = state().lock().unwrap();
         let e = m.entry(pro.clone()).or_default();
@@ -1417,7 +1420,7 @@ async fn named(hub: &Arc<Hub>, p: &Value) -> Result<String, String> {
     }
     Ok(pro)
 }
-fn with<T>(pro: &str, f: impl FnOnce(&Proj) -> T) -> Option<T> { state().lock().unwrap().get(pro).map(f) }
+fn with<T>(pro: &str, f: impl FnOnce(&Proj) -> T) -> Option<T> { state().lock().unwrap().get(&one_spelling(pro)).map(f) }
 fn find(pro: &str, id: &str) -> Option<Finding> {
     with(pro, |p| all_findings(p, "").into_iter().find(|f| f.id == id)).flatten()
 }
@@ -1747,6 +1750,15 @@ mod tests {
         let said = || with(&pro, |x| x.ext.get(derive::SOURCE).and_then(|e| e.findings.iter().find(|f| f.rule == "stackup").map(|f| f.detail.clone()))).unwrap().unwrap_or_default();
         formal_after_drc(&hub, &pro).await;
         assert!(said().contains("so jlcpcb is taken") && said().contains("Made so: USB_D+/- "), "{}", said());
+        // Windows: the same project as git and KiCad spell it (`C:/`) has the same results and the same revisions, so no second run
+        #[cfg(windows)] {
+            let was = with(&pro, |x| x.files.clone()).unwrap();
+            let other = pro.replace('\\', "/"); assert_ne!(other, pro);
+            assert_eq!(named(&hub, &json!({"project": other})).await.unwrap(), pro);
+            assert_eq!(disk_revs(&with(&pro, |x| x.files.clone()).unwrap()), disk_revs(&was));
+            assert_eq!((info_key(&other), revs_now(&other), open_findings_for_pro(&other)), (info_key(&pro), revs_now(&pro), open_findings_for_pro(&pro)));
+            assert_eq!(super::super::mgmt::digest(&other), super::super::mgmt::digest(&pro));
+        }
         crate::fab::act(&hub, "", "p1", &json!({"action": "pick", "fab": "oshpark"})).await.unwrap();
         // (a minute and a half at most: the checks are slow in a debug build beside other tests)
         for _ in 0..1800 { if said().contains("oshpark-4layer") { break } tokio::time::sleep(std::time::Duration::from_millis(50)).await }

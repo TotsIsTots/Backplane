@@ -122,6 +122,15 @@ pub fn mac_apps(rel: &str) -> Vec<String> {
 }
 /// KiCad's command line inside its macOS bundle: the unified installer's KiCad/KiCad.app, or a bare KiCad.app.
 pub fn kicad_mac_clis() -> Vec<String> { ["KiCad/KiCad.app/Contents/MacOS/kicad-cli", "KiCad.app/Contents/MacOS/kicad-cli"].iter().flat_map(|r| mac_apps(r)).collect() }
+/// Windows: where KiCad's installer puts its versions (`KiCad\10.0\bin\kicad-cli.exe`), never on PATH: Program Files, or the user's own Programs.
+pub fn kicad_windows_dirs() -> Vec<std::path::PathBuf> {
+    if !cfg!(windows) { return vec![] }
+    kicad_dirs_in(["ProgramW6432", "ProgramFiles"].iter().filter_map(std::env::var_os).map(Into::into).collect(), std::env::var_os("LOCALAPPDATA").map(Into::into))
+}
+fn kicad_dirs_in(program_files: Vec<std::path::PathBuf>, local: Option<std::path::PathBuf>) -> Vec<std::path::PathBuf> {
+    let mut v: Vec<std::path::PathBuf> = program_files.into_iter().chain(local.map(|l| l.join("Programs"))).filter(|r| !r.as_os_str().is_empty()).map(|r| r.join("KiCad")).collect();
+    v.dedup(); v
+}
 /// FreeCAD.find: the `freecad.path` setting, BACKPLANE_FREECAD, the managed install under the hub's home, then FreeCAD's command names on PATH, then macOS's app
 /// The `freecad.path` setting (Settings > CAD), kept here by the watcher in ipc.rs so every launch of FreeCAD reads it without a hub in hand.
 static FC_SETTING: std::sync::RwLock<String> = std::sync::RwLock::new(String::new());
@@ -329,6 +338,11 @@ pub fn convert_streaming(tools: &[Mesher], src: &str, stage: &str, detail: Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn windows_kicad_is_looked_for_in_each_place_its_installer_uses_once() {
+        let pf = || std::path::PathBuf::from("pf");
+        assert_eq!(kicad_dirs_in(vec![pf(), pf()], Some("local".into())), [pf().join("KiCad"), Path::new("local").join("Programs").join("KiCad")]);
+        assert!(kicad_dirs_in(vec!["".into()], None).is_empty());
+    }
     #[test] fn equal_parts_stay_flat_only_when_the_hub_is_told() {
         assert_eq!([None, Some(""), Some("0"), Some("1")].map(flat_said), [false, false, false, true]);
         assert_eq!(parts_args("/s.parts", false), ["--parts", "/s.parts"]);

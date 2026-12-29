@@ -1251,18 +1251,18 @@ pub fn cad_status(env: &Env, ran: Option<&str>) -> (String, String) {
 }
 /// Where a runtime is looked for, as `places` reads them from this process (tests give their own).
 #[derive(Clone, Debug, Default)]
-pub struct Places { pub setting: Option<String>, pub env_cli: Option<PathBuf>, pub beside: Option<PathBuf>, pub data: String, pub hub_home: PathBuf, pub install: PathBuf, pub system: bool, pub path: Vec<PathBuf>, pub mac: Vec<PathBuf> }
+pub struct Places { pub setting: Option<String>, pub env_cli: Option<PathBuf>, pub beside: Option<PathBuf>, pub data: String, pub hub_home: PathBuf, pub install: PathBuf, pub system: bool, pub path: Vec<PathBuf>, pub mac: Vec<PathBuf>, pub windows: Vec<PathBuf> }
 pub fn places(hub_home: &Path, setting: Option<String>) -> Places {
     let user_home = crate::plat::dirs::home_or_empty();
     let data = std::env::var("XDG_DATA_HOME").ok().filter(|s| !s.is_empty()).unwrap_or(format!("{user_home}/.local/share"));
     Places { setting, env_cli: std::env::var_os("BACKPLANE_KICAD_CLI").filter(|s| !s.is_empty()).map(PathBuf::from), beside: std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("kicad/bin/kicad-cli"))),
         data, hub_home: hub_home.to_path_buf(), install: super::install::parent(hub_home),
-        // BACKPLANE_KICAD_NO_SYSTEM=1 (rigs that try Install KiCad on a machine that has one): the system's own copies (PATH, /usr/bin, the macOS app) are not looked at
+        // BACKPLANE_KICAD_NO_SYSTEM=1 (rigs that try Install KiCad on a machine that has one): the system's own copies (PATH, /usr/bin, the macOS app, Program Files) are not looked at
         system: std::env::var("BACKPLANE_KICAD_NO_SYSTEM").map_or(true, |v| v != "1"),
-        path: std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).filter(|d| !d.as_os_str().is_empty()).collect(), mac: super::stepglb::kicad_mac_clis().into_iter().map(PathBuf::from).collect() }
+        path: std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).filter(|d| !d.as_os_str().is_empty()).collect(), mac: super::stepglb::kicad_mac_clis().into_iter().map(PathBuf::from).collect(), windows: super::stepglb::kicad_windows_dirs() }
 }
 /// The runtime candidates in order (Rt.candidates, trimmed): the `kicad.path` setting, BACKPLANE_KICAD_CLI, beside the hub, the hub's own installs (newest first
-/// across its install folders), then the system's KiCad (PATH, /usr/bin, the macOS app). 0.14's home (`~/.backplane-bend/kicad`) is never looked in: what is left
+/// across its install folders), then the system's KiCad (PATH, /usr/bin, the macOS app, Windows' Program Files). 0.14's home (`~/.backplane-bend/kicad`) is never looked in: what is left
 /// there is a stale fork that must not win over the hub's own install.
 pub fn candidates(p: &Places) -> Vec<PathBuf> {
     let mut c: Vec<PathBuf> = vec![];
@@ -1278,6 +1278,7 @@ pub fn candidates(p: &Places) -> Vec<PathBuf> {
         for d in &p.path { c.push(d.join("kicad-cli")); c.push(d.join("kicad-cli.exe")) }
         c.push("/usr/bin/kicad-cli".into());
         c.extend(p.mac.iter().cloned()); // macOS: the app bundle, system-wide or in ~/Applications
+        c.extend(newest_in(&p.windows)); // Windows: the installer's folder for each version
     }
     c
 }
@@ -2167,6 +2168,17 @@ mod tests {
         assert!(found.ends_with("10.99.0-bp.6/bin/kicad-cli.exe"), "{found:?}");
     }
     use super::*;
+    #[test] fn windows_installed_kicad_is_found_newest_first_after_every_other() {
+        let base = crate::plat::tmp::dir("bp installed kicad"); let d = base.join("Program Files/KiCad");
+        for v in ["9.0", "10.0", "8.0"] { std::fs::create_dir_all(d.join(v).join("bin")).unwrap(); std::fs::write(d.join(v).join("bin/kicad-cli.exe"), "MZ").unwrap(); }
+        let places = Places { system: true, windows: vec![base.join("none/KiCad"), d.clone()], ..Default::default() };
+        let of = |p: &Places| candidates(p).into_iter().find(|c| c.starts_with(&*base) && c.is_file());
+        assert!(of(&places).is_some_and(|c| c.ends_with("10.0/bin/kicad-cli.exe")), "{:?}", of(&places));
+        let own = d.join("9.0/bin/kicad-cli.exe");
+        assert_eq!(of(&Places { path: vec![d.join("9.0/bin")], ..places.clone() }), Some(own.clone()), "the one on PATH first");
+        assert_eq!(of(&Places { setting: Some(own.to_string_lossy().into()), ..places.clone() }), Some(own), "the person's setting first");
+        assert_eq!(of(&Places { system: false, ..places }), None);
+    }
     #[test] fn legacy_takes_the_newest_regular_kicad_and_bloods_only_without_one() {
         let d = crate::plat::tmp::dir("legacy-pick");
         let put = |version: &str, name: &str| { let b = d.join("kicad").join(version).join("bin"); std::fs::create_dir_all(&b).unwrap(); let f = b.join(name); std::fs::write(&f, "").unwrap(); f };

@@ -55,8 +55,10 @@ pub fn ordered(ids: &[(&'static str, &'static str)]) -> Vec<(&'static str, &'sta
     v.dedup_by_key(|(id, _)| *id);
     v
 }
-pub fn state_key(pro: &str) -> String { format!("mgmt.state.{}", ks::digest(pro)) }
-pub fn data_key(panel: &str, pro: &str) -> String { format!("mgmt.{panel}.{}", ks::digest(pro)) }
+/// A project's digest here, the same however its path is spelled (Windows: `C:/p` and `C:\p` are one project).
+pub fn digest(pro: &str) -> String { ks::digest(&super::canonical::one_spelling(pro)) }
+pub fn state_key(pro: &str) -> String { format!("mgmt.state.{}", digest(pro)) }
+pub fn data_key(panel: &str, pro: &str) -> String { format!("mgmt.{panel}.{}", digest(pro)) }
 pub fn state_json(st: &St, pro: &str, panels: &[(&'static str, &'static str)]) -> Value {
     json!({"project": pro, "open": st.open, "side": st.side, "size": st.size_or_default(),
         "panels": panels.iter().map(|(id, l)| json!({"id": id, "label": l})).collect::<Vec<_>>()})
@@ -80,14 +82,14 @@ fn load(home: &std::path::Path) {
     let m: BTreeMap<String, St> = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
     *saved().lock().unwrap() = Saved { path, m };
 }
-pub fn state_of(pro: &str) -> St { saved().lock().unwrap().m.get(&ks::digest(pro)).cloned().unwrap_or_default() }
+pub fn state_of(pro: &str) -> St { saved().lock().unwrap().m.get(&digest(pro)).cloned().unwrap_or_default() }
 /// Whether a panel is open on the project now.
 pub fn is_open(pro: &str, panel: &str) -> bool { state_of(pro).open == panel }
 fn store(pro: &str, mut st: St) {
     st.project = pro.to_string(); st.at = super::ipc::now_s();
     let (path, text) = {
         let mut s = saved().lock().unwrap();
-        let me = ks::digest(pro);
+        let me = digest(pro);
         s.m.insert(me.clone(), st);
         // the oldest go first past the bound (never the one just saved)
         while s.m.len() > KEPT { if let Some(k) = s.m.iter().filter(|(k, _)| **k != me).min_by_key(|(_, v)| v.at).map(|(k, _)| k.clone()) { s.m.remove(&k); } else { break } }
@@ -137,14 +139,14 @@ impl RpcHandler for MgmtRpc {
                 store(&pro, now.clone());
                 let st = publish_state(hub, &pro).await;
                 if !now.open.is_empty() && now.open != was.open { if let Some(x) = ps.iter().find(|x| x.id() == now.open) { x.opened(hub, &pro) } }
-                return vec![json!({"t":"reply","id":id,"ok":true,"result":{"digest": ks::digest(&pro), "state": st}})]
+                return vec![json!({"t":"reply","id":id,"ok":true,"result":{"digest": digest(&pro), "state": st}})]
             }
             let st = publish_state(hub, &pro).await;
             for x in &ps { x.watch(hub, &pro) }
             // what each panel has published for the project so far (a client or phone that joins draws it at once)
             let info = hub.info_now();
             let data: serde_json::Map<String, Value> = ps.iter().filter_map(|x| info[data_key(x.id(), &pro)].as_str().and_then(|t| serde_json::from_str(t).ok()).map(|v| (x.id().to_string(), v))).collect();
-            vec![json!({"t":"reply","id":id,"ok":true,"result":{"digest": ks::digest(&pro), "project": pro, "state": st, "data": data}})]
+            vec![json!({"t":"reply","id":id,"ok":true,"result":{"digest": digest(&pro), "project": pro, "state": st, "data": data}})]
         })
     }
 }

@@ -71,7 +71,7 @@ pub fn on_event(pro: &str, ev: &Value) -> bool {
     let Some(ag) = crate::agents::handle() else { return true };
     let (hub, pro) = (ag.hub.clone(), pro.to_string());
     tokio::spawn(async move {
-        let _ = hub.set_info(&format!("review.clicked.{}", crate::files::kicad::kserve::digest(&pro)), &json!({"id": id, "title": title, "at": crate::hub::now_ms()}).to_string()).await;
+        let _ = hub.set_info(&format!("review.clicked.{}", crate::files::kicad::mgmt::digest(&pro)), &json!({"id": id, "title": title, "at": crate::hub::now_ms()}).to_string()).await;
     });
     true
 }

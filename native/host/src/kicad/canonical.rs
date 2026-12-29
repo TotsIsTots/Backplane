@@ -286,6 +286,16 @@ pub fn windows_key(p: &str) -> String {
     k
 }
 
+/// Windows: one spelling for a path a project's results are kept under, whoever gave it: git and KiCad say `C:/p/a.kicad_pro`, a folder picker `C:\p\a.kicad_pro`.
+/// Unlike `windows_key` it is the way the hub's own paths are written there (`\`), so what is kept already is still found. Elsewhere the path as it is.
+pub fn one_spelling(p: &str) -> String { one_spelling_in(p, cfg!(windows)) }
+fn one_spelling_in(p: &str, windows: bool) -> String {
+    if !windows { return p.to_string() }
+    let k = windows_key(p);
+    // (`/p` with no drive is not a Windows path: a far machine's, or a test's)
+    if k.as_bytes().get(1) == Some(&b':') || k.starts_with("//") { k.replace('/', "\\") } else { p.to_string() }
+}
+
 /// The named lock of one board or schematic: `kicad-<stem>-<pcb|sch>-<digest8>` (64 at most), of the file itself (`same_file`):
 /// two spellings of one board are one lock, so they can never let two writers in.
 pub fn doc_lock(doc: &str) -> String {
@@ -867,6 +877,15 @@ mod tests {
         assert!(write_blocked(&l, "t-holder", &name, doc).is_none());
         let free = write_blocked(&Lock::default(), "t-waiter", &name, doc).expect("writes hold the lock first");
         assert!(free.contains(&name) && free.contains("lock_acquire"), "{free}");
+    }
+
+    #[test] fn a_project_has_one_spelling_on_windows_and_its_own_elsewhere() {
+        for p in ["C:/work/My Board/a.kicad_pro", r"C:\work\My Board\a.kicad_pro", r"c:\work/My Board\a.kicad_pro", r"\\?\C:\work\My Board\a.kicad_pro"] {
+            assert_eq!(one_spelling_in(p, true), r"C:\work\My Board\a.kicad_pro");
+            assert_eq!(one_spelling_in(p, false), p);
+        }
+        assert_eq!(one_spelling_in("//nas/boards/a.kicad_pro", true), r"\\nas\boards\a.kicad_pro");
+        assert_eq!(one_spelling_in("/p/a.kicad_pro", true), "/p/a.kicad_pro");
     }
 
     #[test] fn the_document_lock_matches_kicad_main_py() {
