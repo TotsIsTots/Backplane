@@ -174,6 +174,17 @@ person started themselves, when it has the project's board open (`native/host/sr
   (the part's reference text, a track or pad of the zone's net).
 - Selecting and zooming only. It is no route for an agent's edits, checks in the editor, or the pane.
 
+## The newer file format
+
+A save in Backplane's KiCad writes the board and every sheet in a format no released KiCad opens. When the machine has another KiCad too and the project's
+board or root schematic is still in a released one's format (`native/host/src/kicad/newer.rs`):
+
+- The pane asks before the editor opens (`lock_ask` with `format: true`, answered by `editor.kicad.lock`): Open or Cancel. A yes is kept per project, in
+  `<home>/kicad-newer/`, so it is asked once. Such a project is not warmed.
+- Until then a change through the hub (an agent's, a BOM edit, a plan's) is refused before KiCad is started, with words that say who can agree and where.
+  Reads, checks and simulations go on, and write no project file.
+- KiCad Blood is not asked about.
+
 ## Size and layout
 - **Geometry is the client's job**, with no hub in the path. On every layout where the pane moves or changes size, the client moves and resizes the visible frame's child to the pane's rectangle in device pixels (`XMoveResizeWindow` / `SetWindowPos`). An X client may configure any window in its own tree. KiCad sees an ordinary `ConfigureNotify`/`WM_SIZE`. Several layouts in one frame send only the last size.
 - **DPI:**

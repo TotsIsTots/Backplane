@@ -3163,6 +3163,7 @@ gpui.c.kicad.open.again	Open the editor again	エディタをもう一度開く	
 gpui.c.kicad.starting.kicad	Starting KiCad…	KiCad を起動しています…	Iniciando KiCad…
 gpui.c.kicad.starting.slow	Starting KiCad: {what} ({secs} s)	KiCad を起動しています: {what}（{secs} 秒）	Iniciando KiCad: {what} ({secs} s)
 gpui.c.kicad.lock.ask	{file} is open in {holder}. Open it here anyway? Then either KiCad may save over the other's changes.	{file} は {holder} で開かれています。ここでも開きますか？ どちらの KiCad も、もう一方の変更を上書き保存する可能性があります。	{file} está abierto en {holder}. ¿Abrirlo aquí de todos modos? Entonces cualquiera de los dos KiCad podría guardar encima de los cambios del otro.
+gpui.c.kicad.format.ask	Saving here puts {file} into Backplane KiCad's newer file format. The other KiCad on this computer can then no longer open it. Export project for KiCad 10 makes a copy it can open. Open it here?	ここで保存すると、{file} は Backplane の KiCad の新しいファイル形式になり、このコンピューターのもう一方の KiCad では開けなくなります。「KiCad 10用にプロジェクトを書き出す」で、開けるコピーを作成できます。ここで開きますか？	Al guardar aquí, {file} pasa al formato de archivo más nuevo del KiCad de Backplane. El otro KiCad de este ordenador ya no podrá abrirlo. «Exportar proyecto para KiCad 10» crea una copia que sí puede abrir. ¿Abrirlo aquí?
 gpui.c.kicad.phase.handover	an agent's KiCad edit is being saved first	エージェントの KiCad 編集を先に保存しています	primero se guarda la edición de KiCad de un agente
 gpui.c.kicad.phase.none	waiting for KiCad to be started	KiCad の起動を待っています	esperando a que se inicie KiCad
 gpui.c.kicad.phase.spawned	KiCad is loading, its window not up yet	KiCad を読み込み中です（ウィンドウはまだ表示されていません）	KiCad está cargando, su ventana aún no aparece
@@ -8908,6 +8909,9 @@ gpui.press.moved	Some changes were not made: they were waiting for the hub you l
 
     /// gpui.c.kicad.lock.ask = {file} is open in {holder}. Open it here anyway? Then either KiCad may save over the other's changes.
     static func gpui_c_kicad_lock_ask(file: String, holder: String) -> String { f("gpui.c.kicad.lock.ask", ["file": file, "holder": holder]) }
+
+    /// gpui.c.kicad.format.ask = Saving here puts {file} into Backplane KiCad's newer file format. The other KiCad on this computer can then no longer open it. Export project for KiCad 10 makes a copy it can open. Open it here?
+    static func gpui_c_kicad_format_ask(file: String) -> String { f("gpui.c.kicad.format.ask", ["file": file]) }
 
     /// gpui.c.kicad.task.wait = KiCad is running {what}; the editor follows when it ends.
     static func gpui_c_kicad_task_wait(what: String) -> String { f("gpui.c.kicad.task.wait", ["what": what]) }

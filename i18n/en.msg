@@ -2484,6 +2484,7 @@ gpui.c.kicad.open.again = Open the editor again
 gpui.c.kicad.starting.kicad = Starting KiCad…
 gpui.c.kicad.starting.slow = Starting KiCad: {what} ({secs} s)
 gpui.c.kicad.lock.ask = {file} is open in {holder}. Open it here anyway? Then either KiCad may save over the other's changes.
+gpui.c.kicad.format.ask = Saving here puts {file} into Backplane KiCad's newer file format. The other KiCad on this computer can then no longer open it. Export project for KiCad 10 makes a copy it can open. Open it here?
 gpui.c.kicad.phase.handover = an agent's KiCad edit is being saved first
 gpui.c.kicad.phase.none = waiting for KiCad to be started
 gpui.c.kicad.phase.spawned = KiCad is loading, its window not up yet

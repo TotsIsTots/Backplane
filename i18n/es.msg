@@ -2485,6 +2485,7 @@ gpui.c.kicad.open.again = Abrir el editor de nuevo
 gpui.c.kicad.starting.kicad = Iniciando KiCad…
 gpui.c.kicad.starting.slow = Iniciando KiCad: {what} ({secs} s)
 gpui.c.kicad.lock.ask = {file} está abierto en {holder}. ¿Abrirlo aquí de todos modos? Entonces cualquiera de los dos KiCad podría guardar encima de los cambios del otro.
+gpui.c.kicad.format.ask = Al guardar aquí, {file} pasa al formato de archivo más nuevo del KiCad de Backplane. El otro KiCad de este ordenador ya no podrá abrirlo. «Exportar proyecto para KiCad 10» crea una copia que sí puede abrir. ¿Abrirlo aquí?
 gpui.c.kicad.phase.handover = primero se guarda la edición de KiCad de un agente
 gpui.c.kicad.phase.none = esperando a que se inicie KiCad
 gpui.c.kicad.phase.spawned = KiCad está cargando, su ventana aún no aparece

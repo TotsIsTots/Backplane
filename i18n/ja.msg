@@ -2507,6 +2507,7 @@ gpui.c.kicad.open.again = エディタをもう一度開く
 gpui.c.kicad.starting.kicad = KiCad を起動しています…
 gpui.c.kicad.starting.slow = KiCad を起動しています: {what}（{secs} 秒）
 gpui.c.kicad.lock.ask = {file} は {holder} で開かれています。ここでも開きますか？ どちらの KiCad も、もう一方の変更を上書き保存する可能性があります。
+gpui.c.kicad.format.ask = ここで保存すると、{file} は Backplane の KiCad の新しいファイル形式になり、このコンピューターのもう一方の KiCad では開けなくなります。「KiCad 10用にプロジェクトを書き出す」で、開けるコピーを作成できます。ここで開きますか？
 gpui.c.kicad.phase.handover = エージェントの KiCad 編集を先に保存しています
 gpui.c.kicad.phase.none = KiCad の起動を待っています
 gpui.c.kicad.phase.spawned = KiCad を読み込み中です（ウィンドウはまだ表示されていません）

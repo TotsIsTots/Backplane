@@ -37,7 +37,7 @@ pub fn stock_version(out: &str) -> Option<String> {
     (!rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit())).then(|| v.to_string())
 }
 /// Whether a kicad-cli is one of Backplane's runtimes (a manifest.json beside its bin/, or the runtime in use).
-fn ours(cli: &Path, runtime_cli: &str) -> bool {
+pub fn ours(cli: &Path, runtime_cli: &str) -> bool {
     let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     if !runtime_cli.is_empty() && canon(cli) == canon(Path::new(runtime_cli)) { return true }
     let c = canon(cli);

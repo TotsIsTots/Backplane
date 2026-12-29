@@ -67,6 +67,7 @@ pub mod comment;
 pub mod findings;
 pub mod checkrun;
 pub mod savegate;
+pub mod newer;
 pub mod edchecks;
 pub mod geomguard;
 pub mod formal;

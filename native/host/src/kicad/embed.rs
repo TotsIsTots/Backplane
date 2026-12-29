@@ -2550,7 +2550,8 @@ enum Msg {
     /// a gated request on `sock` waits on KiCad's task (`what`), or no longer ("")
     TaskWait { sock: String, what: String },
     StartPhase { pro: String, gen: u64, what: String },
-    /// a launch or a document open waits on the person: another live KiCad holds `ask.file` (locks.rs); `answer` gets true for Open anyway
+    /// a launch or a document open waits on the person: another live KiCad holds `ask.file` (locks.rs), or with `ask.format` a save would put
+    /// the project's files into a format the other KiCad here cannot open (newer.rs); `answer` gets true for Open
     LockAsk { pro: String, gen: u64, ask: Value, answer: oneshot::Sender<bool> },
     /// the person's answer from the pane (editor.kicad.lock)
     LockAnswer { pro: String, open: bool },
@@ -3133,6 +3134,7 @@ impl Actor {
         let caps = env.caps.clone();
         let version = sess.version.clone();
         let lock_docs = launch_docs(&files, &sess.active);
+        let kicad = env.clone();
         let mut launch = super::geomguard::begin_launch();
         tokio::spawn(async move {
             // Retire any headless kserve for this project before the GUI opens its files: it holds the project's lock while it runs (the
@@ -3154,6 +3156,17 @@ impl Actor {
                     let _ = me.send(Msg::StartFailed { pro: pro.clone(), gen, why: format!("Not opened: {} is open in another KiCad, and you chose Cancel", Path::new(&doc).file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default()) });
                     return;
                 }
+            }
+            // files another KiCad here still opens: a save in this one ends that, so the person says yes to it first, once per project (newer.rs)
+            let (h, k, p) = (home.clone(), kicad, pro.clone());
+            if mode_s == "fork" && tokio::task::spawn_blocking(move || super::newer::asks(&h, &k, &p)).await.unwrap_or(false) {
+                let (answer, rx) = oneshot::channel();
+                let ask = json!({"file": Path::new(&pro).file_stem().map(|f| f.to_string_lossy().to_string()).unwrap_or_default(), "path": pro, "holder": "", "format": true});
+                if me.send(Msg::LockAsk { pro: pro.clone(), gen, ask, answer }).is_err() || !rx.await.unwrap_or(false) {
+                    let _ = me.send(Msg::StartFailed { pro: pro.clone(), gen, why: "Not opened: you chose Cancel. The project's files are as they were".into() });
+                    return;
+                }
+                super::newer::agree(&home, &pro);
             }
             // #1185: window geometry an older runtime's embedded KiCad saved into the person's settings, repaired while no KiCad runs;
             // keep the launch permit held until spawn_gui_session actually spawns KiCad.
@@ -3693,7 +3706,8 @@ impl Actor {
             }
             Msg::LockAsk { pro, gen, ask, answer } => {
                 let Some(s) = self.sessions.get_mut(&pro).filter(|s| s.gen == gen) else { let _ = answer.send(false); return };
-                eprintln!("kicad embed: {pro}: {} is held by {}: the person is asked (Open anyway or Cancel)", ask["file"].as_str().unwrap_or(""), ask["holder"].as_str().unwrap_or(""));
+                if ask["format"] == true { eprintln!("kicad embed: {pro}: another KiCad here still opens its files: the person is asked before this one may save them (Open or Cancel)"); }
+                else { eprintln!("kicad embed: {pro}: {} is held by {}: the person is asked (Open anyway or Cancel)", ask["file"].as_str().unwrap_or(""), ask["holder"].as_str().unwrap_or("")); }
                 s.lock_ask = ask; let snap = s.clone();
                 self.lock_waits.insert(pro.clone(), answer);
                 self.publish(&snap, None);
@@ -5519,6 +5533,9 @@ impl RpcHandler for EmbedRpc {
                     if std::env::var("BACKPLANE_KICAD_WARM").is_ok_and(|v| v == "0") { return ok_reply(id, json!({"warm": false, "why": "off"})) }
                     let hardware = super::canonical::hardware(&resolved.root);
                     let locked = project_locked(&resolved.files);
+                    // not behind the person's back: Edit asks about the newer file format first (newer.rs), and a KiCad already up would skip that
+                    let (h, k, p2) = (hub.cfg.home.clone(), env.clone(), resolved.pro.clone());
+                    if tokio::task::spawn_blocking(move || super::newer::asks(&h, &k, &p2)).await.unwrap_or(false) { return ok_reply(id, json!({"warm": false, "why": "Edit asks about the file format first"})) }
                     let display = p["display"].as_str().unwrap_or("").to_string();
                     actor_tx.send(Msg::Warm {
                         client, pro: resolved.pro, root: resolved.root, files: resolved.files, frame: resolved.frame, display, hardware, locked, env, reply: tx,

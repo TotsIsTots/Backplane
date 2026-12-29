@@ -457,6 +457,7 @@ pub fn waiting_on(info: &Value, have_frame: bool, windows: bool) -> Option<Strin
     // another live KiCad holds a document this one is about to open: the person answers before it opens (Open anyway / Cancel)
     if let Some(a) = info["lock_ask"].as_object() {
         let g = |k: &str| a.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+        if format_asked(info) { return Some(crate::i18n::tf("gpui.c.kicad.format.ask", &[("file", g("file").into())])) }
         return Some(crate::i18n::tf("gpui.c.kicad.lock.ask", &[("file", g("file").into()), ("holder", g("holder").into())]));
     }
     match info["state"].as_str().unwrap_or("") {
@@ -752,6 +753,8 @@ pub fn handoff_holds(drawn_event: bool, drawn: bool, since_placed: std::time::Du
 pub fn try_again(info: &Value) -> bool { info["state"] == "failed" && !lock_asked(info) }
 /// The pane asks about another KiCad's lock (Open anyway / Cancel).
 pub fn lock_asked(info: &Value) -> bool { info["lock_ask"].is_object() }
+/// What it asks is the file format instead: a save here is one the other KiCad on this computer cannot open (Open / Cancel).
+pub fn format_asked(info: &Value) -> bool { info["lock_ask"]["format"] == true }
 /// KiCad closed unexpectedly after it was ready: the pane's one button opens the editor again (a new KiCad).
 pub fn open_again(info: &Value) -> bool { info["state"] == "closed_unexpectedly" }
 /// What the pane says when KiCad died after it was ready, by what is on disk (the hub's `autosaves`): saved files are as last saved;
@@ -2948,7 +2951,7 @@ impl Render for KicadPane {
                     .on_click(cx.listener(|this, _, _, cx| { this.reattach(); cx.notify(); }))))
                 .when(asked, |d| d.child(div().flex().flex_row().gap_2()
                     .child(crate::ui::with_rect(div().id("kicad-lock-open"), || "kicad:lock-open".to_string()).px_3().py_1().rounded_md().cursor_pointer()
-                        .bg(c("raise")).hover(|x| x.bg(c("line"))).text_color(c("text")).child(crate::i18n::trs("Open anyway"))
+                        .bg(c("raise")).hover(|x| x.bg(c("line"))).text_color(c("text")).child(if format_asked(&self.info) { crate::i18n::trs("Open") } else { crate::i18n::trs("Open anyway") })
                         .on_click(cx.listener(|this, _, _, cx| { this.rpc("editor.kicad.lock", json!({"project": this.project, "answer": "open"})); cx.notify(); })))
                     .child(crate::ui::with_rect(div().id("kicad-lock-cancel"), || "kicad:lock-cancel".to_string()).px_3().py_1().rounded_md().cursor_pointer()
                         .bg(c("raise")).hover(|x| x.bg(c("line"))).text_color(c("text")).child(crate::i18n::trs("Cancel"))
@@ -3187,6 +3190,10 @@ mod tests {
         assert!(!still_closing(41, &json!({"state": "failed", "pid": null})));
         assert!(!still_closing(41, &json!({"state": "starting", "pid": 57})), "another KiCad started: attach to it");
         assert!(waiting_on(&json!({"state": "closing"}), false, false).is_some_and(|w| w.contains("KiCad")), "the pane says KiCad is closing");
+        use super::{format_asked, lock_asked};
+        let asks = json!({"state": "starting", "lock_ask": {"file": "board-a", "holder": "", "format": true}});
+        assert!(lock_asked(&asks) && format_asked(&asks) && waiting_on(&asks, false, true).is_some_and(|w| w.contains("board-a") && w.contains("newer file format")), "the newer file format is asked about");
+        assert!(!format_asked(&json!({"lock_ask": {"file": "a.kicad_pcb", "holder": "pcbnew"}})) && !format_asked(&json!({"state": "ready"})));
         assert_eq!(waiting_on(&json!({"state": "starting", "waits_previous": true}), false, false), waiting_on(&json!({"state": "closing"}), false, false), "a start held for the KiCad before it says the same");
         assert!(waiting_on(&json!({"state": "closing", "closing_ask": "Save Changes?"}), false, false).is_some_and(|w| w.contains("Save Changes?")), "and what it waits on");
         assert!(super::waits_on_close(super::ShowBy::Deliberate), "the person's Edit waits and starts fresh");
